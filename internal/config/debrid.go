@@ -79,6 +79,32 @@ type Debrid struct {
 	// judged against an invented number. Never guess a provider's limit — the
 	// discipline that removed the fabricated DefaultAvailableSlots of 100.
 	MaxMagnets *int `json:"max_magnets,omitempty"`
+
+	// AcceptNewPlacements is the "migrate off this provider" switch. Set it to
+	// false to CLOSE the provider to new placements while it keeps serving
+	// everything it already holds.
+	//
+	// Closed means no path creates a new item on this account: the arr/API add
+	// chain skips it (and an arr pinned to it with fallback off is refused),
+	// capacity-hold admission never counts it, repair re-insertion never targets
+	// it, and a provider switch onto it is refused. Reads are untouched —
+	// streaming, link minting, refresh, the placements view and dropping a
+	// placement all keep working, and existing entries keep their active
+	// placement here until each one is moved.
+	//
+	// Why a separate switch: max_magnets 0 means UNLIMITED, so "set the cap to
+	// zero" would OPEN the provider, not close it.
+	//
+	// TRI-STATE like its neighbours: nil (absent) = open, today's behaviour;
+	// explicit true = open; explicit false = closed.
+	//
+	// HOT, unlike every other Debrid field. Clients capture their config.Debrid
+	// at construction, so client.Config() is STALE for this field; it is read
+	// live from the config singleton at each decision point (see
+	// Config.AcceptsNewPlacements), and clearHotFields drops it from the restart
+	// comparison so toggling it never restarts the process.
+	AcceptNewPlacements *bool `json:"accept_new_placements,omitempty"`
+
 	Priority                     int      `json:"priority,omitempty"`          // Lower values are tried first; defaults to config order
 	ConfigOrder                  int      `json:"-"`                           // Stable tie-breaker derived from debrids[] order
 	Limit                        int      `json:"limit,omitempty"`             // Maximum number of total torrents
@@ -107,6 +133,41 @@ type Debrid struct {
 // a save round-trip instead of being stripped by omitempty.
 func (d *Debrid) DownloadsUncached() bool {
 	return d.DownloadUncached != nil && *d.DownloadUncached
+}
+
+// AcceptsNewPlacements resolves the tri-state accept_new_placements: only an
+// explicit false closes the provider.
+//
+// ⚠️ Called on a client's captured config.Debrid this answers for the config
+// the client was BUILT with, which is stale for this hot field. Decision points
+// must use Config.AcceptsNewPlacements(name) on the live singleton instead.
+func (d *Debrid) AcceptsNewPlacements() bool {
+	return d.AcceptNewPlacements == nil || *d.AcceptNewPlacements
+}
+
+// AcceptsNewPlacements reports whether the provider registered under name is
+// open to NEW placements, read from the LIVE config.
+//
+// This is the one place the hot accept_new_placements field is read. c is the
+// config singleton, which ApplyRuntime rewrites in place, so a toggle saved
+// through the API is seen by the very next decision without a restart. The read
+// takes runtimeMu so it never observes a half-applied config.
+//
+// A provider absent from config, or a nil config, is OPEN: closing is an
+// explicit operator act, and "we could not find a setting" must never refuse an
+// add that today's behaviour would allow.
+func (c *Config) AcceptsNewPlacements(name string) bool {
+	if c == nil {
+		return true
+	}
+	runtimeMu.RLock()
+	defer runtimeMu.RUnlock()
+	for i := range c.Debrids {
+		if c.Debrids[i].Name == name {
+			return c.Debrids[i].AcceptsNewPlacements()
+		}
+	}
+	return true
 }
 
 // MagnetCap resolves the stored-item cap for this provider.
