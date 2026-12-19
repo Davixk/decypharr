@@ -1238,6 +1238,26 @@ func clearHotFields(c *Config) {
 	// a restart. Everything else in Usenet stays restart-required.
 	c.Usenet.AvailabilitySamplePercent = 0
 	c.Usenet.ImportAvailabilitySamplePercent = 0
+
+	// Debrids are cold — each client is constructed from its block — with ONE
+	// exception: accept_new_placements is read live, per decision, via
+	// Config.AcceptsNewPlacements, never from a client's captured copy. Closing
+	// a provider is the move an operator makes mid-migration, and restarting
+	// production to make it would interrupt every stream the provider is still
+	// serving. Every OTHER Debrid field stays in the comparison.
+	//
+	// ⚠️ COPY THE SLICE FIRST. The caller passes a shallow struct copy of the
+	// live config, so c.Debrids still shares its backing array with the
+	// singleton; clearing the field in place would silently reopen every closed
+	// provider in the running process on each comparison.
+	if len(c.Debrids) > 0 {
+		debrids := make([]Debrid, len(c.Debrids))
+		copy(debrids, c.Debrids)
+		for i := range debrids {
+			debrids[i].AcceptNewPlacements = nil
+		}
+		c.Debrids = debrids
+	}
 }
 
 // RequiresRestart reports whether applying n on top of c needs a full service
