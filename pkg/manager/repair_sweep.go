@@ -83,14 +83,18 @@ type candidate struct {
 // healCache is the per-sweep memo. It started as the auto-heal memo — per-infohash
 // re-insert results, so duplicate torrent sightings don't trigger repeated
 // re-inserts (a stored nil means "healed"; a non-nil error means "previously
-// failed") — and also carries the placement refresh a sweep asks of a provider
-// when OUR record has a gap (refreshes), at most once per entry.
+// failed") — and also carries the two other things a sweep must do at most once:
+// the placement refresh asked of a provider when OUR record has a gap
+// (refreshes), and the case-insensitive index of main-store keys (caseIndex).
 type healCache struct {
 	sf      singleflight.Group
 	results *xsync.Map[string, error] // infohash -> heal error (nil if healed)
 
 	refreshSF singleflight.Group
 	refreshes *xsync.Map[string, error] // row key -> placement refresh error (nil if refreshed)
+
+	caseOnce  sync.Once
+	caseIndex map[string][]string // strings.ToLower(key) -> every main-store key in that casing family
 }
 
 func newHealCache() *healCache {
@@ -141,6 +145,48 @@ func (c *healCache) refreshOnce(key string, refresh func() error) error {
 	return err
 }
 
+// caseVariants returns every main-store key that equals hash case-insensitively
+// but is not hash itself, sorted for determinism. The index is built once per
+// sweep, lazily, and only when an exact lookup has already missed — a library
+// with no case twins never pays for it. A nil cache scans on demand.
+func (c *healCache) caseVariants(s *storage.Storage, hash string) []string {
+	var index map[string][]string
+	if c == nil {
+		index = buildCaseIndex(s)
+	} else {
+		c.caseOnce.Do(func() { c.caseIndex = buildCaseIndex(s) })
+		index = c.caseIndex
+	}
+	var out []string
+	for _, key := range index[strings.ToLower(hash)] {
+		if key != hash && strings.EqualFold(key, hash) {
+			out = append(out, key)
+		}
+	}
+	return out
+}
+
+// buildCaseIndex walks the main store's in-memory key index (ForEachMeta: no
+// disk reads, no decode) and groups keys by lower-cased form.
+func buildCaseIndex(s *storage.Storage) map[string][]string {
+	index := make(map[string][]string)
+	if s == nil {
+		return index
+	}
+	_ = s.ForEachMeta(func(meta *storage.EntryMetaInfo) error {
+		if meta == nil || meta.InfoHash == "" || strings.HasPrefix(meta.InfoHash, "__") {
+			return nil
+		}
+		lower := strings.ToLower(meta.InfoHash)
+		index[lower] = append(index[lower], meta.InfoHash)
+		return nil
+	})
+	for _, keys := range index {
+		sort.Strings(keys)
+	}
+	return index
+}
+
 // fileResult is the outcome of probing one file in an entry.
 type fileResult struct {
 	name     string
@@ -149,7 +195,18 @@ type fileResult struct {
 	healthy  bool
 	broken   bool
 	reason   string // populated only when broken or unknown
+	// caseVariant is set when the file's InfoHash had no exact main-store row
+	// and the probe resolved it to a row stored under another casing; infoHash
+	// then holds that row's key. tagCaseVariant folds it into reason once the
+	// probe (and any re-probe) is final, so the retry and gap logic still see
+	// the plain verdict reason.
+	caseVariant bool
 }
+
+// reasonCaseVariant tags a file whose InfoHash only matched its entry row
+// case-insensitively. On a healthy file it is the whole reason; on a broken or
+// unknown one it prefixes the verdict reason so neither is lost.
+const reasonCaseVariant = "case_variant"
 
 // Our-own-metadata gap reasons. Each says OUR record lacks something — the
 // active placement, the placement's entry for this filename, or any Link/Id on
@@ -208,6 +265,20 @@ func placementGapReason(entry *storage.Entry, name string) string {
 		return reasonPlacementLinkMissing
 	}
 	return ""
+}
+
+// tagCaseVariant applies reasonCaseVariant to a final result.
+func tagCaseVariant(res fileResult) fileResult {
+	if !res.caseVariant {
+		return res
+	}
+	switch {
+	case res.reason == "" || res.healthy:
+		res.reason = reasonCaseVariant
+	default:
+		res.reason = reasonCaseVariant + ":" + res.reason
+	}
+	return res
 }
 
 // Component names used as EntryHealth.ActionSkips keys.
@@ -603,10 +674,13 @@ func (r *Repair) probeEntry(ctx context.Context, runID string, c *candidate, hea
 		return r.recordStructurallyEmptyEntry(h, c.item)
 	}
 
-	results := r.probeFiles(ctx, c.item, names, opts, previous)
+	results := r.probeFiles(ctx, c.item, names, opts, previous, heal)
 	// A gap in OUR record is not a verdict: ask the provider to refill the
 	// placement (once per entry per sweep) and let a re-probe decide.
 	results = r.refreshMetadataGaps(ctx, c.item, results, opts, previous, heal)
+	for i := range results {
+		results[i] = tagCaseVariant(results[i])
+	}
 	var attempt repairAttempt
 	if repair {
 		// REPAIR component: re-acquire dead items across providers. On success
@@ -752,7 +826,7 @@ func (r *Repair) downgradeUnverifiableHealth(name string) {
 
 // probeFiles fans per-file probes inside a single entry, capped at
 // repairFilesPerEntry concurrent workers.
-func (r *Repair) probeFiles(ctx context.Context, item *storage.EntryItem, names []string, opts RepairRunOptions, prior storage.HealthStatus) []fileResult {
+func (r *Repair) probeFiles(ctx context.Context, item *storage.EntryItem, names []string, opts RepairRunOptions, prior storage.HealthStatus, memo *healCache) []fileResult {
 	results := make([]fileResult, len(names))
 	payloadProbe := selectPayloadProbeFiles(item, names)
 	g, gctx := errgroup.WithContext(ctx)
@@ -763,7 +837,7 @@ func (r *Repair) probeFiles(ctx context.Context, item *storage.EntryItem, names 
 				results[i] = fileResult{name: name, reason: "context_cancelled"}
 				return nil
 			}
-			results[i] = r.probeFileWithRetry(gctx, item, name, opts, payloadProbe[name], prior)
+			results[i] = r.probeFileWithRetry(gctx, item, name, opts, payloadProbe[name], prior, memo)
 			return nil
 		})
 	}
@@ -848,7 +922,7 @@ func (r *Repair) refreshMetadataGaps(ctx context.Context, item *storage.EntryIte
 			continue
 		}
 		for _, i := range indices {
-			results[i] = classifyAfterRefresh(r.probeFileWithRetry(ctx, item, results[i].name, opts, payloadProbe[results[i].name], prior))
+			results[i] = classifyAfterRefresh(r.probeFileWithRetry(ctx, item, results[i].name, opts, payloadProbe[results[i].name], prior, memo))
 		}
 		log.Debug().Msg("CHECK: re-probed after refreshing a placement gap from the provider")
 	}
@@ -1059,8 +1133,8 @@ func probeReasonIsRetryable(reason string) bool {
 //
 // It never retries a verdict. Healthy and broken are answers; re-asking would
 // only manufacture a chance to disagree with one already in hand.
-func (r *Repair) probeFileWithRetry(ctx context.Context, item *storage.EntryItem, name string, opts RepairRunOptions, payloadProbe bool, prior storage.HealthStatus) fileResult {
-	res := r.probeFile(ctx, item, name, opts, payloadProbe, prior)
+func (r *Repair) probeFileWithRetry(ctx context.Context, item *storage.EntryItem, name string, opts RepairRunOptions, payloadProbe bool, prior storage.HealthStatus, memo *healCache) fileResult {
+	res := r.probeFile(ctx, item, name, opts, payloadProbe, prior, memo)
 	if !opts.Targeted {
 		return res
 	}
@@ -1080,12 +1154,33 @@ func (r *Repair) probeFileWithRetry(ctx context.Context, item *storage.EntryItem
 			Str("reason", res.reason).
 			Int("attempt", attempt+2).
 			Msg("Targeted check could not reach a verdict; retrying before reporting unknown")
-		res = r.probeFile(ctx, item, name, opts, payloadProbe, prior)
+		res = r.probeFile(ctx, item, name, opts, payloadProbe, prior, memo)
 	}
 	return res
 }
 
-func (r *Repair) probeFile(ctx context.Context, item *storage.EntryItem, name string, opts RepairRunOptions, payloadProbe bool, prior storage.HealthStatus) fileResult {
+// lookupProbeEntry resolves a file's InfoHash to its main-store row.
+//
+// The exact lookup is case-sensitive, and the store holds case-twin rows (one
+// hash stored under two casings). A file whose InfoHash differs only in case
+// from its row's key used to be condemned `entry_not_found` — broken, and
+// therefore deletable — while its row was alive. On an exact miss this consults
+// the sweep's case index (built once, from the in-memory key scan) and returns
+// the first live row in another casing, with its key and caseVariant=true. Only
+// a hash with no row in ANY casing comes back nil.
+func (r *Repair) lookupProbeEntry(hash string, memo *healCache) (entry *storage.Entry, key string, caseVariant bool) {
+	if e, err := r.manager.GetEntry(hash); err == nil && e != nil {
+		return e, hash, false
+	}
+	for _, variant := range memo.caseVariants(r.manager.storage, hash) {
+		if e, err := r.manager.GetEntry(variant); err == nil && e != nil {
+			return e, variant, true
+		}
+	}
+	return nil, "", false
+}
+
+func (r *Repair) probeFile(ctx context.Context, item *storage.EntryItem, name string, opts RepairRunOptions, payloadProbe bool, prior storage.HealthStatus, memo *healCache) fileResult {
 	file := item.Files[name]
 	res := fileResult{name: name}
 
@@ -1101,14 +1196,28 @@ func (r *Repair) probeFile(ctx context.Context, item *storage.EntryItem, name st
 	}
 	res.infoHash = file.InfoHash
 
-	entry, err := r.manager.GetEntry(file.InfoHash)
-	if err != nil || entry == nil {
-		// Same reasoning: the entry item still lists this file, but the entry
-		// row it points at is gone, so there is no placement, no link and no
-		// segment map behind it. Nothing can serve it.
+	entry, key, caseVariant := r.lookupProbeEntry(file.InfoHash, memo)
+	if entry == nil {
+		// Same reasoning: the entry item still lists this file, but no entry
+		// row exists for its hash in ANY casing, so there is no placement, no
+		// link and no segment map behind it. Nothing can serve it.
 		res.broken = true
 		res.reason = "entry_not_found"
 		return res
+	}
+	if caseVariant {
+		// Probe the row that actually exists, and carry ITS key: REPAIR, PRUNE
+		// and the placement refresh all look the row up by res.infoHash, and the
+		// file's own casing would miss it exactly as the probe used to.
+		res.infoHash = key
+		res.caseVariant = true
+		r.logger.Info().
+			Str("component", "CHECK").
+			Str("entry", item.Name).
+			Str("file", name).
+			Str("file_infohash", file.InfoHash).
+			Str("row_infohash", key).
+			Msg("CHECK: file's infohash matches its entry row only case-insensitively; probing that row (reason case_variant)")
 	}
 	res.protocol = entry.Protocol
 	if !repairProtocolMatches(r.effectiveProtocolScope(opts), entry.Protocol) {
@@ -1955,8 +2064,9 @@ func metadataGapBrokenReason(h *storage.EntryHealth) string {
 		return ""
 	}
 	for _, bf := range h.BrokenFiles {
-		if isMetadataGapReason(bf.Reason) {
-			return bf.Reason
+		reason := strings.TrimPrefix(bf.Reason, reasonCaseVariant+":")
+		if isMetadataGapReason(reason) {
+			return reason
 		}
 	}
 	return ""
