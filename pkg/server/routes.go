@@ -111,6 +111,10 @@ func (s *Server) WebRoutes() http.Handler {
 			r.Post("/torrents/{hash}/switch", s.handleSwitchProvider)
 			r.Get("/migrations/{id}", s.handleGetMigration)
 
+			// Operator maintenance. Clears Bad on an EXPLICIT infohash list only
+			// (no "clear all"); dry_run defaults to true. See api_maintenance.go.
+			r.Post("/maintenance/clear-bad", s.handleClearBad)
+
 			// Browse - WebDAV-style hierarchical file browser
 			r.Route("/browse", func(r chi.Router) {
 				// Hierarchical browse endpoints
