@@ -55,6 +55,17 @@ var ErrAvailabilityIndeterminate = &Error{
 	Code:    "availability_indeterminate",
 }
 
+// ErrProviderFileMappingMismatch means the provider HOLDS the torrent but our
+// mapping of its links to files is wrong or incomplete: the link we hold for a
+// file resolves to a different file, or the provider gave fewer links than
+// selected files. It is a statement about OUR bookkeeping, never about the
+// content, so callers MUST NOT treat it as "provider has no such file" and MUST
+// NOT act destructively on it. Providers wrap it with %w.
+var ErrProviderFileMappingMismatch = &Error{
+	Message: "Provider file mapping mismatch",
+	Code:    "provider_file_mapping_mismatch",
+}
+
 // ErrAvailableSlotsUnknown means the provider does NOT report how many
 // concurrent slots remain, so no prospective admission decision can be made for
 // it. Callers must fall back to the retrospective signal — submit, and let the

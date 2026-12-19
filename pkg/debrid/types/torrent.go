@@ -53,6 +53,18 @@ type Torrent struct {
 	// read the ABSENCE of a hash from an enumeration as anything at all.
 	ProviderDead bool `json:"provider_dead,omitempty"`
 
+	// MappingMismatch is non-empty when the provider holds this torrent but its
+	// links could not be mapped one-to-one onto the selected files. Files then
+	// lacks (or only partially covers) the selected files, and that absence
+	// means "our mapping failed", NOT "the provider has no such file". One of
+	// the MappingMismatch* reasons. UnmappedFiles names the selected files that
+	// got no individual mapping.
+	//
+	// Set by the provider's file mapping (RealDebrid.getSelectedFiles). Not
+	// persisted: callers that need it read it off a fresh provider response.
+	MappingMismatch string   `json:"mapping_mismatch,omitempty"`
+	UnmappedFiles   []string `json:"unmapped_files,omitempty"`
+
 	Added time.Time `json:"added"`
 	Progress         float64         `json:"progress"`
 	Speed            int64           `json:"speed"`
@@ -69,6 +81,19 @@ type Torrent struct {
 
 	sync.Mutex
 }
+
+// Torrent.MappingMismatch reasons.
+const (
+	// MappingMismatchSelectedExceedsLinks: a downloaded torrent has more
+	// selected files than links, so there is no way to tell which link is
+	// which file.
+	MappingMismatchSelectedExceedsLinks = "selected_exceeds_links"
+	// MappingMismatchPackedArchive: the provider packed several selected
+	// files into ONE archive link and some or all of them could not be mapped
+	// to a byte range inside it (unpacking disabled, unsupported format, or a
+	// compressed/encrypted/split entry).
+	MappingMismatchPackedArchive = "packed_archive_unmapped"
+)
 
 func (t *Torrent) GetSize() int64 {
 	if t.Size == 0 {
@@ -97,6 +122,8 @@ func (t *Torrent) Copy() *Torrent {
 		Status:           t.Status,
 		ProviderStatus:   t.ProviderStatus,
 		ProviderDead:     t.ProviderDead,
+		MappingMismatch:  t.MappingMismatch,
+		UnmappedFiles:    append([]string(nil), t.UnmappedFiles...),
 		Added:            t.Added,
 		Progress:         t.Progress,
 		Speed:            t.Speed,
