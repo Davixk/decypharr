@@ -38,10 +38,7 @@ func (s *Server) LoginHandler(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if config.VerifyAuth(credentials.Username, credentials.Password) {
-		session, _ := s.cookie.Get(r, "auth-session")
-		session.Values["authenticated"] = true
-		session.Values["username"] = credentials.Username
-		if err := session.Save(r, w); err != nil {
+		if err := s.startSession(w, r, credentials.Username); err != nil {
 			http.Error(w, "Error saving session", http.StatusInternalServerError)
 			return
 		}
@@ -106,10 +103,7 @@ func (s *Server) RegisterHandler(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Create a session
-	session, _ := s.cookie.Get(r, "auth-session")
-	session.Values["authenticated"] = true
-	session.Values["username"] = username
-	if err := session.Save(r, w); err != nil {
+	if err := s.startSession(w, r, username); err != nil {
 		http.Error(w, "Error saving session", http.StatusInternalServerError)
 		return
 	}

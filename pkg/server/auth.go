@@ -24,6 +24,35 @@ func (s *Server) skipAuthHandler(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, "/", http.StatusSeeOther)
 }
 
+// startSession issues the browser session cookie, bound to the current auth
+// version so a later credential change invalidates it.
+func (s *Server) startSession(w http.ResponseWriter, r *http.Request, username string) error {
+	version := ""
+	if auth := config.Get().GetAuth(); auth != nil {
+		version = auth.SessionVersion
+	}
+	session, _ := s.cookie.Get(r, "auth-session")
+	session.Values["authenticated"] = true
+	session.Values["username"] = username
+	session.Values["auth_version"] = version
+	return session.Save(r, w)
+}
+
+// validSession reports whether the request carries a session cookie that
+// verifies under the session secret and was issued under the current auth
+// version.
+func (s *Server) validSession(r *http.Request, cfg *config.Config) bool {
+	session, err := s.cookie.Get(r, "auth-session")
+	if err != nil {
+		return false
+	}
+	authenticated, _ := session.Values["authenticated"].(bool)
+	version, hasVersion := session.Values["auth_version"].(string)
+	current := cfg.GetAuth()
+	return authenticated && hasVersion && current != nil && current.SessionVersion != "" &&
+		version == current.SessionVersion
+}
+
 // isValidAPIToken checks if the request contains a valid API token
 func (s *Server) isValidAPIToken(r *http.Request) bool {
 	// Check Authorization header for Bearer token

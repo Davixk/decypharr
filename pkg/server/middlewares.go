@@ -36,11 +36,10 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 			return
 		}
 
-		// Fall back to session authentication
-		session, _ := s.cookie.Get(r, "auth-session")
-		auth, ok := session.Values["authenticated"].(bool)
-
-		if !ok || !auth {
+		// Fall back to session authentication. A session counts only if its
+		// cookie verifies under the session secret AND it was issued under the
+		// current auth version, so a credential change logs it out.
+		if !s.validSession(r, cfg) {
 			if isAPI {
 				s.sendJSONError(w, "Authentication required. Please provide a valid API token in the Authorization header (Bearer <token>) or authenticate via session cookies.", http.StatusUnauthorized)
 			} else {

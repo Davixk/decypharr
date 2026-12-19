@@ -69,6 +69,20 @@ type Server struct {
 	restartFunc  func()
 }
 
+// newCookieStore builds the session cookie store, signed with the
+// per-installation session secret. HttpOnly keeps the cookie away from page
+// scripts; SameSite=Lax keeps it off cross-site POSTs.
+func newCookieStore(secret string) *sessions.CookieStore {
+	store := sessions.NewCookieStore([]byte(secret))
+	store.Options = &sessions.Options{
+		Path:     "/",
+		MaxAge:   86400 * 7,
+		HttpOnly: true,
+		SameSite: http.SameSiteLaxMode,
+	}
+	return store
+}
+
 func New(mgr *manager.Manager) *Server {
 	l := logger.New("http")
 	r := chi.NewRouter()
@@ -92,12 +106,7 @@ func New(mgr *manager.Manager) *Server {
 		"templates/register.html",
 		"templates/setup.html",
 	))
-	cookieStore := sessions.NewCookieStore([]byte(cfg.SecretKey()))
-	cookieStore.Options = &sessions.Options{
-		Path:     "/",
-		MaxAge:   86400 * 7,
-		HttpOnly: false,
-	}
+	cookieStore := newCookieStore(cfg.SecretKey())
 
 	statsCollector := stats.New(mgr)
 

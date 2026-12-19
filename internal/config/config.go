@@ -180,9 +180,13 @@ type CustomFolders struct {
 }
 
 type Auth struct {
-	Username string `json:"username,omitempty"`
-	Password string `json:"password,omitempty"`
-	APIToken string `json:"api_token,omitempty"`
+	// SessionVersion is re-minted on every SaveAuth. Browser sessions carry the
+	// version they were issued under, so changing the password or the API
+	// token logs every existing session out.
+	SessionVersion string `json:"session_version,omitempty"`
+	Username       string `json:"username,omitempty"`
+	Password       string `json:"password,omitempty"`
+	APIToken       string `json:"api_token,omitempty"`
 }
 
 // RepairSource selects where the health checker enumerates entries from.
@@ -441,6 +445,12 @@ func (r RepairConfig) RepairEnabled() bool {
 }
 
 type Config struct {
+	// SessionSecret signs the web UI session cookie and the qBittorrent SID.
+	// Generated per installation on first load and persisted, so sessions
+	// survive a restart. DECYPHARR_SECRET_KEY overrides it. Never sent to the
+	// frontend and never taken from a config update.
+	SessionSecret string `json:"session_secret,omitempty"`
+
 	// server
 	BindAddress string `json:"bind_address,omitempty"`
 	URLBase     string `json:"url_base,omitempty"`
@@ -665,8 +675,20 @@ func (c *Config) loadConfig() error {
 		return fmt.Errorf("error parsing config JSON: %w", err)
 	}
 
+	hadSessionSecret := c.SessionSecret != ""
+
 	// Set defaults for any missing values
 	c.setDefaults()
+
+	// Persist a newly generated session secret, or every restart would log
+	// every session out. This runs before the environment overrides so they
+	// are not baked into config.json. A failed write is not fatal: sessions
+	// then last until the next restart.
+	if !hadSessionSecret {
+		if err := c.Save(); err != nil {
+			_, _ = fmt.Fprintf(os.Stderr, "WARNING: could not persist the session secret: %v\n", err)
+		}
+	}
 
 	// Apply environment variable overrides
 	c.applyEnvOverrides()
@@ -754,7 +776,7 @@ func (c *Config) GetMaxFileSize() int64 {
 }
 
 func (c *Config) SecretKey() string {
-	return cmp.Or(getEnv("SECRET_KEY"), "\"wqj(v%lj*!-+kf@4&i95rhh_!5_px5qnuwqbr%cjrvrozz_r*(\"")
+	return cmp.Or(getEnv("SECRET_KEY"), c.SessionSecret)
 }
 
 func (c *Config) GetAuth() *Auth {
@@ -773,13 +795,35 @@ func (c *Config) GetAuth() *Auth {
 	return c.Auth
 }
 
+// SaveAuth persists auth.json (mode 0600) and re-mints the session version,
+// which logs out every browser session issued under the previous one.
 func (c *Config) SaveAuth(auth *Auth) error {
-	c.Auth = auth
-	data, err := json.Marshal(auth)
+	if auth == nil {
+		return errors.New("authentication settings are required")
+	}
+	updated := *auth
+	updated.SessionVersion = rand.Text()
+	data, err := json.Marshal(&updated)
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(c.AuthFile(), data, 0644)
+	if err := writePrivateFile(c.AuthFile(), data); err != nil {
+		return err
+	}
+	c.Auth = &updated
+	return nil
+}
+
+// writePrivateFile writes data with mode 0600. config.json and auth.json hold
+// debrid API keys, the session secret and the password hash. os.WriteFile only
+// applies the mode when it creates the file, so an existing file is tightened
+// first. Failing to tighten it (a file owned by another user) is reported but
+// does not block the write.
+func writePrivateFile(path string, data []byte) error {
+	if err := os.Chmod(path, 0600); err != nil && !errors.Is(err, os.ErrNotExist) {
+		_, _ = fmt.Fprintf(os.Stderr, "WARNING: could not restrict %s to 0600: %v\n", path, err)
+	}
+	return os.WriteFile(path, data, 0600)
 }
 
 // NeedsAuth reports whether auth is enabled but no credential has been set up
@@ -855,6 +899,11 @@ func (c *Config) migrateNotifications() {
 }
 
 func (c *Config) setDefaults() {
+	if c.SessionSecret == "" {
+		var key [32]byte
+		_, _ = rand.Read(key[:])
+		c.SessionSecret = hex.EncodeToString(key[:])
+	}
 	// Migrate deprecated fields to Manager (backward compatibility)
 	c.migrateQBitTorrentToManager()
 	c.migrateNotifications()
@@ -1044,6 +1093,10 @@ func (c *Config) setDefaults() {
 				// Save the updated auth config
 				_ = c.SaveAuth(c.Auth)
 			}
+		} else if c.Auth.SessionVersion == "" {
+			// An auth.json from before session versions: mint one, so a
+			// session must carry a real version to be accepted.
+			_ = c.SaveAuth(c.Auth)
 		}
 	}
 
@@ -1080,7 +1133,7 @@ func (c *Config) Save() error {
 	if err != nil {
 		return err
 	}
-	if err := os.WriteFile(c.JsonFile(), data, 0644); err != nil {
+	if err := writePrivateFile(c.JsonFile(), data); err != nil {
 		fmt.Printf("Failed to write config file: %v\n", err)
 		return err
 	}
