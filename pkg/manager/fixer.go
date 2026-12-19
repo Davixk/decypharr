@@ -297,14 +297,61 @@ func (f *Fixer) FixTorrent(ctx context.Context, entry *storage.Entry, skipCurren
 		return result, result.Error
 	}
 
-	// EVERY DEBRID THAT WAS TRIED RETURNED A CONTENT VERDICT.
+	// 🔴 A SKIPPED PROVIDER IS NOT A CONFIRMATION.
+	//
+	// "Every debrid that was TRIED said gone" is not "every debrid says gone".
+	// The attempt order skips providers that cannot be asked without creating a
+	// placement — one closed to new placements (accept_new_placements=false),
+	// the active one under skipCurrent — and none of them stated anything. Read
+	// as confirmations, closing AllDebrid would turn RealDebrid's word alone
+	// into a durable Bad: one provider's verdict condemning the entry, the exact
+	// class this fork refuses everywhere else.
+	//
+	// So the verdict needs an AFFIRMATIVE gone-answer from EVERY configured
+	// provider, and the per-debrid marker is precisely that record: it is
+	// written only when a provider stated the content is gone (this run or an
+	// earlier one), never for a skip, a refusal or a timeout. Any provider
+	// without one leaves the outcome inconclusive — no Bad, no condemnation.
+	//
+	// A closed provider is never asked here: the only question the fixer can
+	// put to a provider is a resubmission, and that is a placement.
+	var unconfirmed []string
+	for _, name := range f.providerOrder {
+		if !f.IsFailedToReinsert(entry.InfoHash, name) {
+			unconfirmed = append(unconfirmed, name)
+		}
+	}
+	if len(unconfirmed) > 0 {
+		// lastErr IS a content verdict here, so it is rendered with %v and never
+		// wrapped. customerror.IsContentTakedown walks every wrapped branch, so a
+		// wrapped takedown would make this NOT-a-verdict classify as a confirmed
+		// legal takedown to any caller that asks.
+		resultErr := fmt.Errorf("%w: re-insertion of %s reached no verdict: %s never confirmed the content is gone (skipped, not asked); the providers asked said: %v",
+			customerror.HosterUnavailableError, entry.InfoHash, strings.Join(unconfirmed, ", "), lastErr)
+		f.manager.logger.Warn().
+			Err(lastErr).
+			Str("infohash", entry.InfoHash).
+			Int("attempts", totalAttempts).
+			Strs("unconfirmed", unconfirmed).
+			Msg("Every provider asked said the content is gone, but not every configured provider was asked; entry left unmarked")
+		result := &FixResult{
+			Success:       false,
+			Error:         resultErr,
+			AttemptsCount: totalAttempts,
+		}
+		req.result <- result
+		return result, result.Error
+	}
+
+	// EVERY CONFIGURED DEBRID RETURNED A CONTENT VERDICT.
 	//
 	// Reaching here now means something much stronger than it used to: not "the
-	// attempts failed" but "every provider asked stated the bytes are gone or
-	// legally removed". Nothing else gets this far — an answered transient and
-	// our own ceiling both set `inconclusive` above and returned already. That
-	// is what makes the durable Bad flag below a correct verdict rather than a
-	// record of a bad afternoon.
+	// attempts failed" but "every configured provider stated the bytes are gone
+	// or legally removed". Nothing else gets this far — an answered transient
+	// and our own ceiling both set `inconclusive` above, and a provider that was
+	// skipped rather than asked stops the verdict just above. That is what makes
+	// the durable Bad flag below a correct verdict rather than a record of a bad
+	// afternoon.
 	f.manager.logger.Error().
 		Err(lastErr).
 		Str("infohash", entry.InfoHash).
@@ -370,14 +417,6 @@ func (f *Fixer) MoveTorrent(entry *storage.Entry, debridName string, reinsert bo
 	if client == nil {
 		return false, fmt.Errorf("debrid client %s not found", debridName)
 	}
-	// Never TARGET a closed provider, from any caller (repair re-insertion or a
-	// provider switch). Checked before anything else so a closed provider is
-	// not even touched: re-submitting the broken active placement there is
-	// exactly the repair traffic that kept growing a provider being migrated
-	// off, and repointing an entry at it would undo the migration.
-	if !f.manager.acceptsNewPlacements(debridName) {
-		return false, fmt.Errorf("re-insertion target %q is %w", debridName, ErrProviderClosed)
-	}
 
 	// reinsertMu keeps re-insertions serialized exactly as they were when they
 	// ran under copyEntryMu. That serialization was incidental, not designed,
@@ -394,6 +433,20 @@ func (f *Fixer) MoveTorrent(entry *storage.Entry, debridName string, reinsert bo
 	expected, oldTargetID, activated, err := f.prepareMove(entry, debridName, reinsert)
 	if err != nil || activated {
 		return activated, err
+	}
+
+	// 🛑 NEVER SUBMIT TO A CLOSED PROVIDER, from any caller.
+	//
+	// The gate sits HERE, after prepareMove and before the magnet is built,
+	// because that is the exact boundary between serving and creating.
+	// prepareMove may already have ACTIVATED a completed copy the target holds:
+	// that submits nothing, takes no slot, and serving from a copy we already
+	// have beats leaving the entry broken, so it is allowed on a closed
+	// provider. Everything below creates a new item on the target — reinsert,
+	// or a target with no completed copy — and re-submitting there is exactly
+	// the repair traffic that kept growing a provider being migrated off.
+	if !f.manager.acceptsNewPlacements(debridName) {
+		return false, fmt.Errorf("re-insertion target %q is %w; only an existing completed copy may be activated there", debridName, ErrProviderClosed)
 	}
 
 	// Construct magnet
@@ -605,12 +658,14 @@ func wrapProviderCleanupError(provider, id, action string, err error) error {
 // Priority: current active debrid first, then others in config order
 // If skipCurrent is true, current active debrid is skipped
 //
-// A provider closed to new placements is never in the order, INCLUDING when it
-// is the entry's current active provider: re-inserting there is a new
-// submission like any other. The closure is read live, per repair, so a toggle
-// applies to the next attempt without a restart. With every candidate closed
-// the order is empty and FixTorrent reports a zero-attempt failure, which is
-// never read as a verdict about the content.
+// A provider closed to new placements is in the order ONLY when the attempt
+// there can be an ACTIVATION: it is not the entry's active provider (FixTorrent
+// re-inserts on the active one, which is a submission) and the entry already
+// holds a completed copy on it, which MoveTorrent activates without submitting.
+// Otherwise it is skipped — and a skipped provider is never counted as having
+// confirmed the content gone (see FixTorrent). MoveTorrent's own gate refuses
+// any submit regardless, so a copy that vanished since this snapshot cannot
+// turn into a placement. The closure is read live, per repair.
 func (f *Fixer) buildAttemptOrder(torrent *storage.Entry, skipCurrent bool) []string {
 	order := make([]string, 0, len(f.providerOrder))
 
@@ -619,13 +674,26 @@ func (f *Fixer) buildAttemptOrder(torrent *storage.Entry, skipCurrent bool) []st
 		if debridName == torrent.ActiveProvider && skipCurrent {
 			continue
 		}
-		if !f.manager.acceptsNewPlacements(debridName) {
+		if !f.manager.acceptsNewPlacements(debridName) && !activatableCopy(torrent, debridName) {
 			continue
 		}
 		order = append(order, debridName)
 	}
 
 	return order
+}
+
+// activatableCopy reports whether a repair attempt on provider can be served by
+// ACTIVATING a copy the entry already holds there, with no submission: the
+// provider is not the active one (FixTorrent always re-inserts on that) and its
+// placement is completed — the same test prepareMove applies before it
+// activates.
+func activatableCopy(entry *storage.Entry, provider string) bool {
+	if entry == nil || provider == entry.ActiveProvider {
+		return false
+	}
+	placement := entry.Providers[provider]
+	return placement != nil && placement.ID != "" && placement.Status == types.TorrentStatusDownloaded
 }
 
 // failureMarkerKey is the ONE place the marker key shape is spelled out.

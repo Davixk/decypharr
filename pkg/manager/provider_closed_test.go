@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/sirrobot01/decypharr/internal/config"
+	"github.com/sirrobot01/decypharr/internal/customerror"
 	"github.com/sirrobot01/decypharr/pkg/arr"
 	debrid "github.com/sirrobot01/decypharr/pkg/debrid/common"
 	debridTypes "github.com/sirrobot01/decypharr/pkg/debrid/types"
@@ -297,26 +298,285 @@ func TestReinsertionNeverTargetsAClosedProvider(t *testing.T) {
 	}
 }
 
-func TestMoveTorrentRefusesAClosedTarget(t *testing.T) {
+// countingSubmit returns a submit func that records how often it ran and
+// answers with result/err.
+func countingSubmit(result func() (*debridTypes.Torrent, error)) (func(*debridTypes.Torrent) (*debridTypes.Torrent, error), func() int) {
+	var mu sync.Mutex
+	n := 0
+	return func(*debridTypes.Torrent) (*debridTypes.Torrent, error) {
+			mu.Lock()
+			n++
+			mu.Unlock()
+			return result()
+		}, func() int {
+			mu.Lock()
+			defer mu.Unlock()
+			return n
+		}
+}
+
+// withPlacement adds a placement on provider to entry, in the given status.
+func withPlacement(entry *storage.Entry, provider, id string, status debridTypes.TorrentStatus) *storage.Entry {
+	entry.Providers[provider] = &storage.ProviderEntry{
+		Provider: provider,
+		ID:       id,
+		Status:   status,
+		Files: map[string]*storage.ProviderFile{
+			"Movie.mkv": {Id: "file-" + id, Link: "https://example.invalid/" + id},
+		},
+	}
+	return entry
+}
+
+// Every way of reaching SubmitMagnet on a closed target is refused: a forced
+// re-insert (even over a completed copy), a target with no copy, and a target
+// whose copy is not complete (prepareMove only activates downloaded copies).
+func TestMoveTorrentNeverSubmitsToAClosedTarget(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		copy     debridTypes.TorrentStatus // "" = no copy on the target
+		reinsert bool
+	}{
+		{"forced re-insert, no copy", "", true},
+		{"forced re-insert over a completed copy", debridTypes.TorrentStatusDownloaded, true},
+		{"no copy", "", false},
+		{"incomplete copy", debridTypes.TorrentStatusDownloading, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := newProviderLifecycleManager(t)
+			m.config = placementConfig("target")
+			hash := strings.Repeat("d", 40)
+			entry := lifecycleEntry(hash, "source", "source-old")
+			if tc.copy != "" {
+				withPlacement(entry, "target", "target-copy", tc.copy)
+			}
+			snapshot := persistLifecycleEntry(t, m, entry)
+			submit, submits := countingSubmit(func() (*debridTypes.Torrent, error) {
+				return completedRemote(hash, "target", "target-new"), nil
+			})
+			m.clients.Store("source", &lifecycleDebridClient{name: "source"})
+			m.clients.Store("target", &lifecycleDebridClient{name: "target", submit: submit})
+
+			ok, err := m.fixer.MoveTorrent(snapshot, "target", tc.reinsert)
+			if ok || !errors.Is(err, ErrProviderClosed) {
+				t.Fatalf("MoveTorrent onto a closed target = (%v, %v), want ErrProviderClosed", ok, err)
+			}
+			if n := submits(); n != 0 {
+				t.Fatalf("a closed target received %d submissions", n)
+			}
+			current, _ := m.storage.Get(hash)
+			if current.ActiveProvider != "source" {
+				t.Fatalf("active provider moved to %q on a refused move", current.ActiveProvider)
+			}
+		})
+	}
+}
+
+// ACTIVATING a completed copy the entry already holds is not a placement: it
+// submits nothing and takes no slot, so it is allowed on a closed provider.
+func TestMoveTorrentActivatesAnExistingCopyOnAClosedTarget(t *testing.T) {
 	m := newProviderLifecycleManager(t)
 	m.config = placementConfig("target")
 	hash := strings.Repeat("d", 40)
-	snapshot := persistLifecycleEntry(t, m, lifecycleEntry(hash, "source", "source-old"))
-	submitted := false
-	target := &lifecycleDebridClient{name: "target"}
-	target.submit = func(*debridTypes.Torrent) (*debridTypes.Torrent, error) {
-		submitted = true
+	entry := withPlacement(lifecycleEntry(hash, "source", "source-old"), "target", "target-copy", debridTypes.TorrentStatusDownloaded)
+	snapshot := persistLifecycleEntry(t, m, entry)
+	submit, submits := countingSubmit(func() (*debridTypes.Torrent, error) {
 		return completedRemote(hash, "target", "target-new"), nil
-	}
+	})
 	m.clients.Store("source", &lifecycleDebridClient{name: "source"})
-	m.clients.Store("target", target)
+	m.clients.Store("target", &lifecycleDebridClient{name: "target", submit: submit})
 
-	ok, err := m.fixer.MoveTorrent(snapshot, "target", true)
-	if ok || !errors.Is(err, ErrProviderClosed) {
-		t.Fatalf("MoveTorrent onto a closed target = (%v, %v), want ErrProviderClosed", ok, err)
+	ok, err := m.fixer.MoveTorrent(snapshot, "target", false)
+	if !ok || err != nil {
+		t.Fatalf("activating an existing copy on a closed provider = (%v, %v), want success", ok, err)
 	}
-	if submitted {
-		t.Fatal("a closed target received a submission")
+	if n := submits(); n != 0 {
+		t.Fatalf("activation submitted %d times; activating a held copy must create nothing", n)
+	}
+	current, _ := m.storage.Get(hash)
+	if current.ActiveProvider != "target" || current.Providers["target"].ID != "target-copy" {
+		t.Fatalf("active=%q target=%+v; want the existing copy activated", current.ActiveProvider, current.Providers["target"])
+	}
+}
+
+// End to end through repair: the active provider is broken and refusing, and
+// the closed provider already holds a completed copy. Serving from that copy
+// beats a broken entry.
+func TestRepairActivatesAnExistingCopyOnAClosedProvider(t *testing.T) {
+	m := newProviderLifecycleManager(t)
+	m.config = placementConfig("ad")
+	m.fixer.providerOrder = []string{"ad", "rd"}
+	hash := strings.Repeat("6", 40)
+	entry := withPlacement(lifecycleEntry(hash, "rd", "rd-old"), "ad", "ad-copy", debridTypes.TorrentStatusDownloaded)
+	snapshot := persistLifecycleEntry(t, m, entry)
+
+	adSubmit, adSubmits := countingSubmit(func() (*debridTypes.Torrent, error) {
+		return completedRemote(hash, "ad", "ad-new"), nil
+	})
+	rdSubmit, _ := countingSubmit(func() (*debridTypes.Torrent, error) {
+		return nil, fmt.Errorf("realdebrid API error: Status: 503 || Code: 19")
+	})
+	m.clients.Store("ad", &lifecycleDebridClient{name: "ad", submit: adSubmit})
+	m.clients.Store("rd", &lifecycleDebridClient{name: "rd", submit: rdSubmit})
+
+	res, err := m.fixer.FixTorrent(context.Background(), snapshot, false)
+	if err != nil || res == nil || !res.Success || res.NewDebrid != "ad" {
+		t.Fatalf("FixTorrent = (%+v, %v), want success by activating the existing ad copy", res, err)
+	}
+	if n := adSubmits(); n != 0 {
+		t.Fatalf("the closed provider received %d submissions; only activation is allowed", n)
+	}
+	current, _ := m.storage.Get(hash)
+	if current.ActiveProvider != "ad" || current.Bad {
+		t.Fatalf("active=%q bad=%v; want the held ad copy serving", current.ActiveProvider, current.Bad)
+	}
+}
+
+func TestAttemptOrderAdmitsAClosedProviderOnlyForActivation(t *testing.T) {
+	m := newProviderLifecycleManager(t)
+	m.config = placementConfig("ad", "target")
+	m.fixer.providerOrder = []string{"ad", "target", "rd"}
+
+	// ad: closed AND active (repair would re-insert there) -> out, even
+	//     though it holds a completed copy.
+	// target: closed, not active, copy still downloading -> out.
+	// rd: open -> in.
+	entry := lifecycleEntry(strings.Repeat("5", 40), "ad", "ad-old")
+	withPlacement(entry, "target", "target-copy", debridTypes.TorrentStatusDownloading)
+	if order := m.fixer.buildAttemptOrder(entry, false); strings.Join(order, ",") != "rd" {
+		t.Fatalf("attempt order = %v, want [rd]", order)
+	}
+
+	// target's copy completes -> now activatable, so it is in.
+	entry.Providers["target"].Status = debridTypes.TorrentStatusDownloaded
+	if order := m.fixer.buildAttemptOrder(entry, false); strings.Join(order, ",") != "target,rd" {
+		t.Fatalf("attempt order = %v, want [target rd]", order)
+	}
+}
+
+// ---- a skipped provider is never a "confirmed gone" ----
+
+func goneSubmit() func(*debridTypes.Torrent) (*debridTypes.Torrent, error) {
+	return func(*debridTypes.Torrent) (*debridTypes.Torrent, error) {
+		return nil, customerror.NewContentGoneError(fmt.Errorf("the provider says the content is gone"))
+	}
+}
+
+func takedownSubmit() func(*debridTypes.Torrent) (*debridTypes.Torrent, error) {
+	return func(*debridTypes.Torrent) (*debridTypes.Torrent, error) {
+		return nil, customerror.NewContentTakedownError(fmt.Errorf("infringing_file (code 35)"))
+	}
+}
+
+func assertNotCondemned(t *testing.T, m *Manager, hash string, res *FixResult, err error, unconfirmed string) {
+	t.Helper()
+	if err == nil || res == nil || res.Success {
+		t.Fatalf("FixTorrent = (%+v, %v), want a failed repair", res, err)
+	}
+	if customerror.IsContentPermanentlyGone(err) || customerror.IsContentTakedown(err) {
+		t.Fatalf("a verdict missing a provider's answer was reported as permanent: %v", err)
+	}
+	if !customerror.IsRetriableError(err) {
+		t.Fatalf("an inconclusive repair was reported as non-retryable: %v", err)
+	}
+	if !strings.Contains(err.Error(), unconfirmed+" never confirmed") {
+		t.Fatalf("error does not name the unasked provider %q: %v", unconfirmed, err)
+	}
+	current, getErr := m.storage.Get(hash)
+	if getErr != nil {
+		t.Fatalf("Get: %v", getErr)
+	}
+	if current.Bad {
+		t.Fatalf("entry condemned (Bad) while %q was skipped and never asked; one provider's word became a durable verdict", unconfirmed)
+	}
+}
+
+// 🔴 The case that motivated the rule: AllDebrid closed and active, RealDebrid
+// says gone. Before the rule, AD's skip read as agreement and the entry was
+// marked Bad on RealDebrid's word alone.
+func TestClosedActiveProviderNeverCountsAsConfirmedGone(t *testing.T) {
+	m := newProviderLifecycleManager(t)
+	m.config = placementConfig("ad")
+	m.fixer.providerOrder = []string{"ad", "rd"}
+	hash := strings.Repeat("4", 40)
+	snapshot := persistLifecycleEntry(t, m, lifecycleEntry(hash, "ad", "ad-old"))
+	adSubmit, adSubmits := countingSubmit(func() (*debridTypes.Torrent, error) {
+		return nil, customerror.NewContentGoneError(fmt.Errorf("must never be asked"))
+	})
+	m.clients.Store("ad", &lifecycleDebridClient{name: "ad", submit: adSubmit})
+	m.clients.Store("rd", &lifecycleDebridClient{name: "rd", submit: goneSubmit()})
+
+	res, err := m.fixer.FixTorrent(context.Background(), snapshot, false)
+
+	assertNotCondemned(t, m, hash, res, err, "ad")
+	if n := adSubmits(); n != 0 {
+		t.Fatalf("the closed provider was asked by resubmission %d times", n)
+	}
+	if !m.fixer.IsFailedToReinsert(hash, "rd") {
+		t.Fatal("rd's own gone answer was not recorded; it is still evidence, just not enough on its own")
+	}
+	if m.fixer.IsFailedToReinsert(hash, "ad") {
+		t.Fatal("a skipped provider was recorded as having confirmed the content gone")
+	}
+}
+
+// Same rule when the closed provider is not the active one and holds no copy,
+// for both kinds of content verdict the open provider can give. The takedown
+// case also pins that the inconclusive result never CARRIES the verdict: a
+// wrapped takedown would classify as one to customerror.IsContentTakedown.
+func TestClosedProviderWithoutACopyNeverCountsAsConfirmedGone(t *testing.T) {
+	for name, answer := range map[string]func(*debridTypes.Torrent) (*debridTypes.Torrent, error){
+		"rd says gone":       goneSubmit(),
+		"rd says taken down": takedownSubmit(),
+	} {
+		t.Run(name, func(t *testing.T) {
+			m := newProviderLifecycleManager(t)
+			m.config = placementConfig("ad")
+			m.fixer.providerOrder = []string{"ad", "rd"}
+			hash := strings.Repeat("3", 40)
+			snapshot := persistLifecycleEntry(t, m, lifecycleEntry(hash, "rd", "rd-old"))
+			m.clients.Store("ad", &lifecycleDebridClient{name: "ad"})
+			m.clients.Store("rd", &lifecycleDebridClient{name: "rd", submit: answer})
+
+			res, err := m.fixer.FixTorrent(context.Background(), snapshot, false)
+
+			assertNotCondemned(t, m, hash, res, err, "ad")
+		})
+	}
+}
+
+// The rule must not make the verdict unreachable: when every configured
+// provider HAS confirmed — now, or earlier (its marker) — the entry is still
+// condemned, closed or not.
+func TestEveryConfiguredProviderConfirmingStillCondemns(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		closed []string
+		prior  string // provider whose gone-answer was recorded by an earlier run
+	}{
+		{"both open, both say gone", nil, ""},
+		{"closed provider confirmed gone earlier", []string{"ad"}, "ad"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := newProviderLifecycleManager(t)
+			m.config = placementConfig(tc.closed...)
+			m.fixer.providerOrder = []string{"ad", "rd"}
+			hash := strings.Repeat("2", 40)
+			snapshot := persistLifecycleEntry(t, m, lifecycleEntry(hash, "rd", "rd-old"))
+			if tc.prior != "" {
+				m.fixer.failedToReinsert.Store(failureMarkerKey(hash, tc.prior), struct{}{})
+			}
+			m.clients.Store("ad", &lifecycleDebridClient{name: "ad", submit: goneSubmit()})
+			m.clients.Store("rd", &lifecycleDebridClient{name: "rd", submit: goneSubmit()})
+
+			if res, err := m.fixer.FixTorrent(context.Background(), snapshot, false); err == nil || res.Success {
+				t.Fatalf("FixTorrent = (%+v, %v), want a failed repair", res, err)
+			}
+			current, _ := m.storage.Get(hash)
+			if !current.Bad {
+				t.Fatal("every configured provider confirmed the content gone, yet the entry was not condemned")
+			}
+		})
 	}
 }
 
