@@ -32,7 +32,31 @@ const (
 	// resolution may be waiting on has itself given up, so anything still
 	// blocked here is a leak, not work.
 	backgroundResolveBudget = 5 * time.Minute
+
+	// NO VALIDATION VERDICT LIVES FOR THE LIFE OF THE PROCESS.
+	//
+	// The memo used to be a bare map with no expiry, reset only by the nightly
+	// Clear job. A HEAD that failed once was therefore answered from the memo for
+	// up to a day, and since the account cache kept handing back the same URL,
+	// the nightly reset changed nothing either: the next HEAD failed the same
+	// way. Measured in production as "failed to get download link: 404" once a
+	// minute, for hours, on content that was alive, until a restart.
+	//
+	// validationFailureTTL bounds how long a failure short-circuits reads. It is
+	// short because a failure that is still real costs only one more HEAD to
+	// rediscover. validationSuccessTTL bounds how long a URL is trusted without
+	// a HEAD, so a link that dies after validation is eventually re-checked even
+	// if no read ever fails on it.
+	validationFailureTTL = 60 * time.Second
+	validationSuccessTTL = 10 * time.Minute
 )
+
+// validationResult is one memoised HEAD verdict and the moment it stops
+// counting. err == nil means the URL served.
+type validationResult struct {
+	err     error
+	expires time.Time
+}
 
 var (
 	emptyDownloadLink = types.DownloadLink{}
@@ -134,7 +158,9 @@ func Pruner(fn func(entry *storage.Entry) error) EntryPruner {
 type ResolveCeiling func() time.Duration
 
 type Service struct {
-	validated      *xsync.Map[string, error]
+	validated      *xsync.Map[string, validationResult]
+	successTTL     time.Duration
+	failureTTL     time.Duration
 	singleflight   singleflight.Group
 	clients        *xsync.Map[string, debrid.Client]
 	entryRefresher EntryRefresher
@@ -165,7 +191,9 @@ func New(
 	logger zerolog.Logger,
 ) *Service {
 	return &Service{
-		validated:      xsync.NewMap[string, error](),
+		validated:      xsync.NewMap[string, validationResult](),
+		successTTL:     validationSuccessTTL,
+		failureTTL:     validationFailureTTL,
 		clients:        clients,
 		entryRefresher: entryRefresher,
 		repairer:       entryReinsert,
@@ -330,7 +358,7 @@ func (s *Service) fetchAndValidate(ctx context.Context, entry *storage.Entry, fi
 
 	// Is link already validated
 	// Check if we've already validated this link
-	if validationErr, exists := s.validated.Load(link.DownloadLink); exists {
+	if validationErr, exists := s.loadValidation(link.DownloadLink); exists {
 		if validationErr == nil {
 			return link, nil // Already validated successfully
 		}
@@ -338,7 +366,7 @@ func (s *Service) fetchAndValidate(ctx context.Context, entry *storage.Entry, fi
 		if linkErr := GetLinkError(validationErr); linkErr != nil {
 			if linkErr.ShouldRefetch() {
 				// Invalidate and refetch
-				return s.invalidateAndRefetch(ctx, entry, link, attempt)
+				return s.invalidateAndRefetch(ctx, entry, filename, link, attempt)
 			}
 		}
 		return emptyDownloadLink, validationErr
@@ -365,7 +393,7 @@ func (s *Service) fetchAndValidate(ctx context.Context, entry *storage.Entry, fi
 				}
 			} else if linkErr.ShouldRefetch() {
 				// Invalidate and refetch
-				return s.invalidateAndRefetch(ctx, entry, link, attempt)
+				return s.invalidateAndRefetch(ctx, entry, filename, link, attempt)
 			} else if linkErr.ShouldRetry() {
 				// The link is fine, so a new one would only spend provider
 				// budget. Nothing is memoised, so the next read checks again.
@@ -375,7 +403,7 @@ func (s *Service) fetchAndValidate(ctx context.Context, entry *storage.Entry, fi
 	}
 
 	// Store validation result
-	s.validated.Store(link.DownloadLink, validationErr)
+	s.storeValidation(link.DownloadLink, validationErr)
 
 	if validationErr == nil {
 		return link, nil
@@ -930,24 +958,149 @@ func (s *Service) disableLinkAccount(link types.DownloadLink, linkErr *Error) er
 	return nil
 }
 
-// invalidateAndRefetch removes a link from both validation tracking and account cache
-func (s *Service) invalidateAndRefetch(ctx context.Context, entry *storage.Entry, link types.DownloadLink, attempt int) (types.DownloadLink, error) {
-	// Remove from validation tracking
-	s.validated.Delete(link.DownloadLink)
-
-	// Remove from account cache
-	if link.Debrid == "" {
-		return emptyDownloadLink, fmt.Errorf("invalid link")
+// loadValidation returns the memoised verdict for url, if one exists and has
+// not expired. An expired verdict is dropped, and only if it is still the one
+// that was read, so a fresh verdict stored concurrently is never lost.
+func (s *Service) loadValidation(url string) (error, bool) {
+	res, ok := s.validated.Load(url)
+	if !ok {
+		return nil, false
 	}
+	if time.Now().Before(res.expires) {
+		return res.err, true
+	}
+	s.validated.Compute(url, func(current validationResult, loaded bool) (validationResult, xsync.ComputeOp) {
+		if loaded && !time.Now().Before(current.expires) {
+			return current, xsync.DeleteOp
+		}
+		return current, xsync.CancelOp
+	})
+	return nil, false
+}
 
+// storeValidation memoises a HEAD verdict with a bounded lifetime.
+//
+// A refetchable verdict is NEVER stored. It means "this URL is used up, mint
+// another", and memoising it is how one expired URL became a failure served for
+// hours: the verdict outlived the URL it described, and the next mint, which may
+// well return a working URL, was never asked for. A retryable verdict is not
+// stored either (see fetchAndValidate): it says nothing about the URL.
+func (s *Service) storeValidation(url string, validationErr error) {
+	if url == "" {
+		return
+	}
+	ttl := s.successTTL
+	if validationErr != nil {
+		if linkErr := GetLinkError(validationErr); linkErr != nil && (linkErr.ShouldRefetch() || linkErr.ShouldRetry()) {
+			return
+		}
+		ttl = s.failureTTL
+	}
+	if ttl <= 0 {
+		return
+	}
+	s.validated.Store(url, validationResult{err: validationErr, expires: time.Now().Add(ttl)})
+}
+
+// Invalidate forgets a minted download URL everywhere this process caches it:
+// the validation memo here and the provider account's link cache. The next
+// GetLink for that file mints a new URL and validates it.
+//
+// It is NOT a verdict about the content. It is what the stream path calls when
+// the CDN refuses a URL we already handed out (404/403), which debrid CDNs do
+// for expired and rotated links as routinely as for anything else. Nothing
+// here touches the entry, its health or its Bad flag.
+func (s *Service) Invalidate(link types.DownloadLink) {
+	if link.DownloadLink != "" {
+		s.validated.Delete(link.DownloadLink)
+	}
+	if link.Debrid == "" {
+		return
+	}
 	client, err := s.getClient(link.Debrid)
 	if err != nil {
+		return
+	}
+	if err := client.DeleteLink(link); err != nil {
+		// The account cache entry is dropped before the provider call, so a
+		// failure here only means the provider still lists the old link.
+		s.logger.Debug().Err(err).
+			Str("debrid", link.Debrid).
+			Str("filename", link.Filename).
+			Msg("Provider-side delete of an invalidated download link failed; local caches are already cleared")
+	}
+}
+
+// invalidateAndRefetch replaces a minted URL the CDN refused with a fresh one,
+// and proves the fresh one serves before handing it out.
+//
+// 🔴 A REFUSED URL IS NOT DEAD CONTENT. Debrid CDNs answer 404/403/410 for an
+// expired or rotated link exactly as they would for a deleted file, and the
+// stream path already treats only 410 as a verdict (see stream.go). So the most
+// this function ever concludes is "could not get a working URL right now",
+// returned as RETRYABLE. It never calls the re-insertion, bad-marking,
+// reacquire or prune hooks on the strength of a HEAD.
+//
+// Bounded: one fresh mint and one HEAD per call. The only re-entries into
+// fetchAndValidate go through retryWithRefreshedInput and handleBadLink, and
+// both advance attempt, which MaxReinsertionAttempt caps.
+func (s *Service) invalidateAndRefetch(ctx context.Context, entry *storage.Entry, filename string, link types.DownloadLink, attempt int) (types.DownloadLink, error) {
+	if link.Debrid == "" {
+		s.validated.Delete(link.DownloadLink)
+		return emptyDownloadLink, fmt.Errorf("invalid link")
+	}
+	if _, err := s.getClient(link.Debrid); err != nil {
+		s.validated.Delete(link.DownloadLink)
 		return emptyDownloadLink, err
 	}
+	s.Invalidate(link)
 
-	_ = client.DeleteLink(link) // This might fail, doesnt matter
+	fresh, err := s.fetchLink(ctx, entry, filename, attempt)
+	if err != nil {
+		// With the cached URL gone this is exactly the mint a cold cache (or a
+		// restart) would make, so it takes exactly the path a cold read takes:
+		// the stale-input check first, then the ordinary classifier. The refused
+		// HEAD itself contributes nothing to that verdict.
+		if dl, retryErr, handled := s.retryWithRefreshedInput(ctx, err, entry, filename, attempt); handled {
+			return dl, retryErr
+		}
+		return s.handleBadLink(ctx, err, entry, filename, fresh, attempt)
+	}
 
-	return s.fetchLink(ctx, entry, link.Filename, attempt)
+	validationErr := s.validateLink(ctx, &fresh)
+	if validationErr == nil {
+		s.storeValidation(fresh.DownloadLink, nil)
+		return fresh, nil
+	}
+
+	linkErr := GetLinkError(validationErr)
+	if linkErr == nil || !linkErr.ShouldRefetch() {
+		// Not a refusal of the URL (throttle, outage, account limit, ...).
+		// Report it as it is; storeValidation decides whether it may be memoised.
+		s.storeValidation(fresh.DownloadLink, validationErr)
+		return emptyDownloadLink, validationErr
+	}
+
+	// The fresh URL was refused too. Do not keep it in either cache.
+	s.Invalidate(fresh)
+
+	// The provider's own file link may have rotated, in which case every URL
+	// minted from our stored copy is refused. Re-reading it is the one thing
+	// that can still turn this read into bytes.
+	if dl, retryErr, handled := s.retryWithRefreshedInput(ctx, validationErr, entry, filename, attempt); handled {
+		return dl, retryErr
+	}
+
+	s.logger.Warn().
+		Str("infohash", entry.InfoHash).
+		Str("name", entry.Name).
+		Str("filename", filename).
+		Str("code", linkErr.Code).
+		Msg("A freshly minted download link was refused by the CDN too; failing this read as retryable, entry untouched")
+	return emptyDownloadLink, NewRetryableError(
+		fmt.Errorf("download link for %s still refused after a fresh mint: %w", filename, validationErr),
+		linkErr.Code,
+	)
 }
 
 // Clear removes all validation tracking entries
