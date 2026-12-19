@@ -9,6 +9,65 @@ import (
 	"github.com/sirrobot01/decypharr/pkg/storage"
 )
 
+// persistLinkRefresh writes a provider file link the link service has just
+// re-read from the provider back to storage. It rewrites ONLY that placement
+// file's Link and Id, on the main row and on the queue row if there is one, and
+// never touches Bad or any other field.
+//
+// 🔴 It exists because the link service used to persist a refreshed link
+// through its one "saver" hook, and that hook was wired to persistLinkEntryBad.
+// Every successful stale-link refresh therefore marked the stored entry Bad: the
+// read in hand succeeded, and the next reload of the entry refused every read
+// with 410 and made it prune-eligible. A link refresh is a statement about how
+// to reach the bytes, never about whether they exist.
+//
+// A lifecycle that has moved on (delete/re-add, a different placement) is not
+// an error: the refreshed link belongs to the old one and is simply dropped.
+func (m *Manager) persistLinkRefresh(snapshot *storage.Entry, provider, filename string) error {
+	if snapshot == nil {
+		return fmt.Errorf("entry is nil")
+	}
+	placement := snapshot.Providers[provider]
+	if placement == nil || placement.Files[filename] == nil {
+		return fmt.Errorf("no placement file %q on provider %s for entry %s", filename, provider, snapshot.InfoHash)
+	}
+	refreshed := placement.Files[filename]
+	link, id, placementID := refreshed.Link, refreshed.Id, placement.ID
+
+	rewrite := func(current *storage.Entry) (bool, error) {
+		stored := current.Providers[provider]
+		if stored == nil || stored.ID != placementID {
+			return false, nil
+		}
+		file := stored.Files[filename]
+		if file == nil || (file.Link == link && file.Id == id) {
+			return false, nil
+		}
+		file.Link = link
+		file.Id = id
+		return true, nil
+	}
+
+	var errs []error
+	if _, _, err := m.storage.MutateEntrySnapshot(snapshot, rewrite); err != nil {
+		if errors.Is(err, storage.ErrStaleEntryGeneration) {
+			m.logger.Debug().Err(err).Str("infohash", snapshot.InfoHash).Str("filename", filename).
+				Msg("Refreshed provider link belongs to an older lifecycle of this entry; not persisting it")
+		} else {
+			errs = append(errs, fmt.Errorf("persist refreshed link on main entry: %w", err))
+		}
+	}
+	if _, _, err := m.storage.MutateQueuedSnapshot(snapshot, rewrite); err != nil {
+		if errors.Is(err, storage.ErrStaleEntryGeneration) {
+			m.logger.Debug().Err(err).Str("infohash", snapshot.InfoHash).Str("filename", filename).
+				Msg("Refreshed provider link belongs to an older lifecycle of this queue entry; not persisting it")
+		} else {
+			errs = append(errs, fmt.Errorf("persist refreshed link on queue entry: %w", err))
+		}
+	}
+	return errors.Join(errs...)
+}
+
 func (m *Manager) persistLinkEntryBad(snapshot *storage.Entry) error {
 	if snapshot == nil {
 		return fmt.Errorf("entry is nil")

@@ -160,8 +160,12 @@ func (s *Service) refreshPlacementLink(entry *storage.Entry, filename string) (b
 	if remoteFile.Id != "" {
 		placementFile.Id = remoteFile.Id
 	}
-	if s.entrySaver != nil {
-		if err := s.entrySaver(entry); err != nil {
+	// 🔴 THROUGH THE LINK PERSISTER, NEVER THE BAD-MARKER. This used to call the
+	// service's single "saver" hook, which production wires to the function that
+	// sets Bad = true: every successful refresh condemned the stored entry, and
+	// the next reload refused every read of content that had just served.
+	if s.linkPersister != nil {
+		if err := s.linkPersister(entry, entry.ActiveProvider, filename); err != nil {
 			// The in-memory entry now carries the fresh link, so the retry will
 			// still work; only the persistence failed. Say so rather than
 			// failing the read over it.

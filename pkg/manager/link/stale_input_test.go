@@ -90,11 +90,17 @@ func TestAStaleStoredLinkIsRefreshedRatherThanFailingTheRead(t *testing.T) {
 	t.Cleanup(srv.Close)
 	client := &rotatingLinkClient{currentLink: "https://example.invalid/ROTATED", served: srv.URL}
 
-	var saved atomic.Int32
+	var saved, markedBad atomic.Int32
+	var persistedFor string
 	svc := newLinkService(t, &client.countingClient, nil, func(*storage.Entry) error {
-		saved.Add(1)
+		markedBad.Add(1)
 		return nil
 	})
+	svc.linkPersister = func(_ *storage.Entry, provider, filename string) error {
+		saved.Add(1)
+		persistedFor = provider + "/" + filename
+		return nil
+	}
 	svc.clients.Store("provider", client)
 
 	dl, err := svc.GetLink(context.Background(), entry, "Movie.mkv")
@@ -119,6 +125,17 @@ func TestAStaleStoredLinkIsRefreshedRatherThanFailingTheRead(t *testing.T) {
 	}
 	if saved.Load() == 0 {
 		t.Fatal("the refreshed link was never persisted, so it is lost on restart")
+	}
+	if persistedFor != "provider/Movie.mkv" {
+		t.Fatalf("link persisted for %q, want provider/Movie.mkv", persistedFor)
+	}
+	// 🔴 The bad-marker is a content verdict. A link refresh used to be
+	// "persisted" through it, which condemned every entry whose link rotated.
+	if got := markedBad.Load(); got != 0 {
+		t.Fatalf("a stale-link refresh called the bad-marker %d times; a refreshed link is not a verdict", got)
+	}
+	if entry.Bad {
+		t.Fatal("a stale-link refresh marked the in-memory entry Bad")
 	}
 }
 

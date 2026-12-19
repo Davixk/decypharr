@@ -43,7 +43,22 @@ var (
 // than applying an old provider response to it.
 type EntryRefresher func(expected *storage.Entry) (*storage.Entry, error)
 type EntryRepairer func(ctx context.Context, entry *storage.Entry) error
-type EntrySaver func(entry *storage.Entry) error
+
+// EntryBadMarker durably condemns an entry (sets and persists Bad). It is called
+// from exactly one place, markEntryBad, and only on an unambiguous content
+// verdict. It is NOT a general-purpose saver: in production it is wired to
+// persistLinkEntryBad, which writes Bad = true and nothing else, so any caller
+// using it to "save" something else condemns the entry instead.
+type EntryBadMarker func(entry *storage.Entry) error
+
+// EntryLinkPersister writes back the provider file link (Link and Id) for one
+// file of one placement after the link service re-read it from the provider. It
+// must touch nothing else on the stored row.
+//
+// Its signature differs from EntryBadMarker on purpose: the two used to share
+// one hook, and that is how a link refresh came to mark live entries Bad.
+// Distinct signatures make a miswire in New a compile error.
+type EntryLinkPersister func(entry *storage.Entry, provider, filename string) error
 
 // EntryReacquirer re-inserts an entry on providers OTHER than the one it is
 // currently active on.
@@ -83,7 +98,8 @@ type Service struct {
 	entryRefresher EntryRefresher
 	repairer       EntryRepairer
 	reacquirer     EntryReacquirer
-	entrySaver     EntrySaver
+	badMarker      EntryBadMarker
+	linkPersister  EntryLinkPersister
 	pruner         EntryPruner
 	takedowns      takedownLedger
 	httpClient     *http.Client
@@ -98,7 +114,8 @@ func New(
 	entryRefresher EntryRefresher,
 	entryReinsert EntryRepairer,
 	entryReacquire EntryReacquirer,
-	entrySaver EntrySaver,
+	badMarker EntryBadMarker,
+	linkPersister EntryLinkPersister,
 	entryPruner EntryPruner,
 	httpClient *http.Client,
 	retries int,
@@ -111,7 +128,8 @@ func New(
 		entryRefresher: entryRefresher,
 		repairer:       entryReinsert,
 		reacquirer:     entryReacquire,
-		entrySaver:     entrySaver,
+		badMarker:      badMarker,
+		linkPersister:  linkPersister,
 		pruner:         entryPruner,
 		httpClient:     httpClient,
 		retries:        retries,
@@ -585,8 +603,8 @@ func (s *Service) condemnTakenDownEntry(entry *storage.Entry, filename string, d
 // for setting it is a provider stating the content itself is gone.
 func (s *Service) markEntryBad(entry *storage.Entry, filename string, attempt int, reason string) {
 	entry.Bad = true
-	if s.entrySaver != nil {
-		if err := s.entrySaver(entry); err != nil {
+	if s.badMarker != nil {
+		if err := s.badMarker(entry); err != nil {
 			s.logger.Warn().
 				Err(err).
 				Str("infohash", entry.InfoHash).

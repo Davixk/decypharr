@@ -271,6 +271,7 @@ func TestTakedownReacquiredOnAnotherDebridIsNotCondemned(t *testing.T) {
 			return nil
 		},
 		func(*storage.Entry) error { return nil },
+		nil,
 		func(*storage.Entry) error { pruned.Add(1); return nil },
 		validator.Client(), 0,
 		func() time.Duration { return 30 * time.Second }, zerolog.Nop(),
