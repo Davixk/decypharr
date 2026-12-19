@@ -306,6 +306,10 @@ func (s *Service) fetchAndValidate(ctx context.Context, entry *storage.Entry, fi
 			} else if linkErr.ShouldRefetch() {
 				// Invalidate and refetch
 				return s.invalidateAndRefetch(ctx, entry, link, attempt)
+			} else if linkErr.ShouldRetry() {
+				// The link is fine, so a new one would only spend provider
+				// budget. Nothing is memoised, so the next read checks again.
+				return emptyDownloadLink, linkErr
 			}
 		}
 	}
