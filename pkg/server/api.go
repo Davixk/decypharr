@@ -21,7 +21,6 @@ import (
 	"github.com/sirrobot01/decypharr/pkg/storage"
 	"github.com/sirrobot01/decypharr/pkg/version"
 	"github.com/sourcegraph/conc/iter"
-	"golang.org/x/crypto/bcrypt"
 )
 
 type mountCacheCleaner interface {
@@ -1535,10 +1534,12 @@ func (s *Server) handleUpdateAuth(w http.ResponseWriter, r *http.Request) {
 
 	// Check if trying to disable authentication (both empty)
 	if req.Username == "" && req.Password == "" {
-		// Disable authentication
+		// Disable authentication. The API token is cleared with the
+		// credentials so re-enabling auth later never silently restores it.
 		cfg.UseAuth = false
 		auth.Username = ""
 		auth.Password = ""
+		auth.APIToken = ""
 		if err := cfg.SaveAuth(auth); err != nil {
 			s.logger.Error().Err(err).Msg("Failed to save auth config")
 			http.Error(w, "Failed to save authentication settings", http.StatusInternalServerError)
@@ -1570,21 +1571,7 @@ func (s *Server) handleUpdateAuth(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Hash the password
-	hashedPassword, err := bcrypt.GenerateFromPassword([]byte(req.Password), bcrypt.DefaultCost)
-	if err != nil {
-		s.logger.Error().Err(err).Msg("Failed to hash password")
-		http.Error(w, "Failed to process password", http.StatusInternalServerError)
-		return
-	}
-
-	// Update auth settings
-	auth.Username = req.Username
-	auth.Password = string(hashedPassword)
-	cfg.UseAuth = true
-
-	// Save auth config
-	if err := cfg.SaveAuth(auth); err != nil {
+	if err := cfg.SetCredentials(req.Username, req.Password); err != nil {
 		s.logger.Error().Err(err).Msg("Failed to save auth config")
 		http.Error(w, "Failed to save authentication settings", http.StatusInternalServerError)
 		return
