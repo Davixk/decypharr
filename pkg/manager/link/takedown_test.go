@@ -254,8 +254,8 @@ func TestTakedownReacquiredOnAnotherDebridIsNotCondemned(t *testing.T) {
 	clients.Store("provider", client)
 
 	pruned := atomic.Int32{}
-	svc := New(clients, nil, nil,
-		func(_ context.Context, e *storage.Entry) error {
+	svc := New(clients, nil, EntryRepairer{},
+		Reacquirer(func(_ context.Context, e *storage.Entry) error {
 			// Stands in for FixTorrent(skipCurrent=true) landing the entry on a
 			// debrid that still serves it.
 			client.err = nil
@@ -269,10 +269,10 @@ func TestTakedownReacquiredOnAnotherDebridIsNotCondemned(t *testing.T) {
 			}
 			e.Bad = false
 			return nil
-		},
-		func(*storage.Entry) error { return nil },
+		}),
+		BadMarker(func(*storage.Entry) error { return nil }),
 		nil,
-		func(*storage.Entry) error { pruned.Add(1); return nil },
+		Pruner(func(*storage.Entry) error { pruned.Add(1); return nil }),
 		validator.Client(), 0,
 		func() time.Duration { return 30 * time.Second }, zerolog.Nop(),
 	)

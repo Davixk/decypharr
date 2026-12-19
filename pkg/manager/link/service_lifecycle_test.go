@@ -37,11 +37,11 @@ func TestPlacementRefreshPreservesQueueWorkflowFields(t *testing.T) {
 			}
 			return refreshed, nil
 		},
+		EntryRepairer{},
+		EntryReacquirer{},
+		EntryBadMarker{},
 		nil,
-		nil,
-		nil,
-		nil,
-		nil,
+		EntryPruner{},
 		http.DefaultClient,
 		0,
 		nil, // these drive getPlacementFile directly; no ceiling is involved
@@ -76,11 +76,11 @@ func TestPlacementRefreshErrorDoesNotMutateCaller(t *testing.T) {
 		func(*storage.Entry) (*storage.Entry, error) {
 			return nil, fmt.Errorf("%w for main entry %s", storage.ErrStaleEntryGeneration, hash)
 		},
+		EntryRepairer{},
+		EntryReacquirer{},
+		EntryBadMarker{},
 		nil,
-		nil,
-		nil,
-		nil,
-		nil,
+		EntryPruner{},
 		http.DefaultClient,
 		0,
 		nil, // these drive getPlacementFile directly; no ceiling is involved
