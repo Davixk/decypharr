@@ -34,7 +34,71 @@ import (
 // manages those explicitly. Key matching prefers the exact JSON name and falls
 // back to a case-insensitive match, mirroring the JSON decoder.
 func (c *Config) PreserveMissingSections(src *Config, body []byte) error {
-	return preserveMissingFields(reflect.ValueOf(c).Elem(), reflect.ValueOf(src).Elem(), body)
+	if err := preserveMissingFields(reflect.ValueOf(c).Elem(), reflect.ValueOf(src).Elem(), body); err != nil {
+		return err
+	}
+	return c.mergePostedDebridsByName(src, body)
+}
+
+// mergePostedDebridsByName fills, for each SUBMITTED provider, the keys its
+// object left out from the live provider with the SAME NAME.
+//
+// 🔴 WHY. A posted array still replaces the stored one wholesale (see
+// mergeMissingFields), and the web settings page posts the whole `debrids`
+// list, but it has never collected every Debrid field: `workers`,
+// `add_rate_limit` and `limit` are not on the form. Every UI save therefore
+// silently deleted them from every provider, and, because Debrids is a cold
+// section, restarted the process doing it. Measured: production carries
+// `workers: 400` on both providers, and the owner saves from that page.
+//
+// Name is the identity here, never position: element-merging by index would
+// graft one provider's api key onto another. The list semantics are kept:
+//   - a provider omitted from the posted list is still removed;
+//   - a posted provider with no live namesake (new, or renamed) is taken as
+//     posted, with nothing inherited;
+//   - a key the client DID send, including an explicit zero or empty value,
+//     still overwrites.
+//
+// Only keys a client never mentioned are inherited, so a client that knows
+// fewer fields than the server can no longer erase the ones it doesn't know.
+func (c *Config) mergePostedDebridsByName(src *Config, body []byte) error {
+	var posted map[string]any
+	if err := json.Unmarshal(body, &posted); err != nil {
+		return err
+	}
+	raw, ok := posted["debrids"]
+	if !ok {
+		for key, value := range posted {
+			if strings.EqualFold(key, "debrids") {
+				raw, ok = value, true
+				break
+			}
+		}
+	}
+	list, isList := raw.([]any)
+	if !ok || !isList || src == nil {
+		return nil
+	}
+
+	live := make(map[string]int, len(src.Debrids))
+	for i, d := range src.Debrids {
+		if d.Name != "" {
+			live[d.Name] = i
+		}
+	}
+	for i := range c.Debrids {
+		if i >= len(list) {
+			break
+		}
+		object, isObject := list[i].(map[string]any)
+		name := c.Debrids[i].Name
+		j, found := live[name]
+		if !isObject || name == "" || !found {
+			continue
+		}
+		mergeMissingFields(reflect.ValueOf(&c.Debrids[i]).Elem(), reflect.ValueOf(src.Debrids[j]), object)
+	}
+	return nil
 }
 
 // PreserveMissingFields is the RepairConfig-level equivalent of
