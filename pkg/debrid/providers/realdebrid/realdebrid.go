@@ -302,9 +302,28 @@ func (r *RealDebrid) doPostFormWithClient(client *request.Client, fullURL string
 	return resp, nil
 }
 
+// getSelectedFiles maps RealDebrid's links onto the selected files.
+//
+// 🔴 AN ABSENT FILE HERE MUST NEVER LOOK LIKE "THE PROVIDER HAS NO SUCH FILE".
+//
+// Two shapes used to drop selected files without a word:
+//
+//   - more selected files than links returned an EMPTY map, silently, so a
+//     torrent RealDebrid holds and serves read as having no files at all;
+//   - several selected files packed into ONE archive link (RealDebrid does
+//     this) became a single synthetic "<name>.rar", so an entry exposing the
+//     real filenames matched nothing.
+//
+// Both made live content unservable, and repair then deleted it while the
+// provider still held it (production specimen: torrent O6BBRWR7GWAP2, an .avi
+// and a .fra.ac3, both selected, one link). Every such case now sets
+// t.MappingMismatch and t.UnmappedFiles and logs a WARN, so a caller can tell
+// "our mapping failed" from "the provider dropped it".
 func (r *RealDebrid) getSelectedFiles(t *types.Torrent, data torrentInfo) (map[string]types.File, error) {
 	files := make(map[string]types.File)
 	selectedFiles := make([]types.File, 0)
+	t.MappingMismatch = ""
+	t.UnmappedFiles = nil
 
 	for _, f := range data.Files {
 		if f.Selected == 1 {
@@ -327,19 +346,63 @@ func (r *RealDebrid) getSelectedFiles(t *types.Torrent, data torrentInfo) (map[s
 		return r.handleRarArchive(t, data, selectedFiles)
 	}
 
-	// Standard case - map files to links
 	if len(selectedFiles) > len(data.Links) {
+		// Links only exist once RealDebrid has the content, so a torrent still
+		// downloading legitimately has fewer (usually zero). Only a downloaded
+		// torrent with missing links is a mismatch.
+		if data.Status == "downloaded" {
+			r.recordMappingMismatch(t, data, types.MappingMismatchSelectedExceedsLinks, selectedFiles)
+		}
 		return files, nil
 	}
 
+	// POSITIONAL. /torrents/info carries no per-link file identifier, and
+	// validating each link up front would cost one /unrestrict call per file
+	// per sync. RealDebrid emits one link per selected file in file order, and
+	// fetchDownloadLink checks the unrestricted filename and size against the
+	// file at mint time, which catches a mis-assignment before any byte of the
+	// wrong file is served.
+	if len(data.Links) > len(selectedFiles) {
+		r.logger.Warn().
+			Str("infohash", data.Hash).
+			Str("torrent_id", t.Id).
+			Int("selected", len(selectedFiles)).
+			Int("links", len(data.Links)).
+			Msg("RealDebrid returned more links than selected files; positional mapping may be misaligned")
+	}
 	for i, f := range selectedFiles {
-		if i < len(data.Links) {
-			f.Link = data.Links[i]
-			files[f.Name] = f
-		}
+		f.Link = data.Links[i]
+		files[f.Name] = f
 	}
 
 	return files, nil
+}
+
+// recordMappingMismatch marks t as held-but-unmapped and logs it. unmapped are
+// the selected files that got no individual mapping.
+func (r *RealDebrid) recordMappingMismatch(t *types.Torrent, data torrentInfo, reason string, unmapped []types.File) {
+	names := make([]string, 0, len(unmapped))
+	for _, f := range unmapped {
+		names = append(names, f.Name)
+	}
+	t.MappingMismatch = reason
+	t.UnmappedFiles = names
+
+	selected := 0
+	for _, f := range data.Files {
+		if f.Selected == 1 {
+			selected++
+		}
+	}
+	r.logger.Warn().
+		Str("infohash", data.Hash).
+		Str("torrent_id", t.Id).
+		Str("name", t.Name).
+		Str("reason", reason).
+		Int("selected", selected).
+		Int("links", len(data.Links)).
+		Strs("unmapped_files", names).
+		Msg("RealDebrid holds this torrent but its links do not map onto the selected files")
 }
 
 func (r *RealDebrid) handleRarFallback(t *types.Torrent, data torrentInfo) map[string]types.File {
@@ -359,72 +422,117 @@ func (r *RealDebrid) handleRarFallback(t *types.Torrent, data torrentInfo) map[s
 	return files
 }
 
-// handleRarArchive processes RAR archives with multiple files
+// rarNameReplacer mirrors RealDebrid's substitution of special characters with
+// '_' in the paths it writes into its archives.
+var rarNameReplacer = strings.NewReplacer("|", "_", "\"", "_", "\\", "_", "?", "_", "*", "_", ":", "_", "<", "_", ">", "_")
+
+// handleRarArchive maps a torrent whose selected files RealDebrid packed into a
+// single archive link.
+//
+// 🔴 THE WHOLE-ARCHIVE "<name>.rar" IS ALWAYS PRESENT, AND INNER FILES ARE ONLY
+// EVER ADDED NEXT TO IT.
+//
+// The placement's file set is REPLACED on every provider refresh while the
+// entry's file set is only merged into, and repair scores an entry file the
+// placement lacks as broken. This used to return EITHER the synthetic .rar OR
+// the unpacked files, so switching between the two (turning unpack_rar on, a
+// header read failing once, an unpack that newly succeeds) dropped a name from
+// the placement. That stranded it in the entry, still listed in the mount,
+// unreadable, scored broken, and fatal to any symlink pointing at it. With the
+// archive always present and inner files strictly additive, no name a
+// placement has ever exposed for this torrent can leave it.
+//
+// Inner files are mapped only when unpack_rar is on AND the reader can prove
+// the entry's bytes are its content: stored, unencrypted, not split across
+// volumes (rar.File.Streamable). Every selected file that is not mapped is
+// reported via t.MappingMismatch / t.UnmappedFiles.
 func (r *RealDebrid) handleRarArchive(t *types.Torrent, data torrentInfo, selectedFiles []types.File) (map[string]types.File, error) {
+	files := r.handleRarFallback(t, data)
+
+	mapped := 0
+	if r.config.UnpackRar {
+		mapped = r.mapRarInnerFiles(t, data, selectedFiles, files)
+	}
+
+	if mapped < len(selectedFiles) {
+		unmapped := make([]types.File, 0, len(selectedFiles)-mapped)
+		for _, f := range selectedFiles {
+			if m, ok := files[f.Name]; !ok || m.ByteRange == nil {
+				unmapped = append(unmapped, f)
+			}
+		}
+		r.recordMappingMismatch(t, data, types.MappingMismatchPackedArchive, unmapped)
+	}
+	return files, nil
+}
+
+// mapRarInnerFiles reads the archive's headers and adds each selected file whose
+// entry is streamable to files, as a byte range inside the single link. It
+// returns how many selected files it mapped. Any failure leaves files as it was.
+func (r *RealDebrid) mapRarInnerFiles(t *types.Torrent, data torrentInfo, selectedFiles []types.File, files map[string]types.File) int {
 	// This will block if 2 RAR operations are already in progress
 	r.rarSemaphore <- struct{}{}
 	defer func() {
 		<-r.rarSemaphore
 	}()
 
-	files := make(map[string]types.File)
+	log := r.logger.With().Str("infohash", data.Hash).Str("torrent_id", t.Id).Str("name", t.Name).Logger()
 
-	if !r.config.UnpackRar {
-		r.logger.Debug().Msgf("RAR file detected, but unpacking is disabled: %s. Falling back to single file representation.", t.Name)
-		return r.handleRarFallback(t, data), nil
-	}
-
-	r.logger.Info().Msgf("RAR file detected, unpacking: %s", t.Name)
 	linkFile := &types.File{TorrentId: t.Id, Link: data.Links[0]}
 	downloadLinkObj, err := r.GetDownloadLink(t.Id, linkFile)
-
 	if err != nil {
-		r.logger.Debug().Err(err).Msgf("Error getting download link for RAR file: %s. Falling back to single file representation.", t.Name)
-		return r.handleRarFallback(t, data), nil
+		log.Warn().Err(err).Msg("Packed archive: could not mint its download link; inner files left unmapped")
+		return 0
 	}
 
-	dlLink := downloadLinkObj.DownloadLink
-	reader, err := rar.NewReader(dlLink)
-
+	reader, err := rar.NewReader(downloadLinkObj.DownloadLink)
 	if err != nil {
-		r.logger.Debug().Err(err).Msgf("Error creating RAR reader for %s. Falling back to single file representation.", t.Name)
-		return r.handleRarFallback(t, data), nil
+		log.Warn().Err(err).Msg("Packed archive: could not open it as RAR4; inner files left unmapped")
+		return 0
 	}
 
 	rarFiles, err := reader.GetFiles()
-
 	if err != nil {
-		r.logger.Debug().Err(err).Msgf("Error reading RAR files for %s. Falling back to single file representation.", t.Name)
-		return r.handleRarFallback(t, data), nil
+		log.Warn().Err(err).Msg("Packed archive: could not read its headers; inner files left unmapped")
+		return 0
 	}
 
-	// Create lookup map for faster matching
-	fileMap := make(map[string]*types.File)
+	selectedByName := make(map[string]*types.File, len(selectedFiles))
 	for i := range selectedFiles {
-		// RD converts special chars to '_' for RAR file paths
-		safeName := strings.NewReplacer("|", "_", "\"", "_", "\\", "_", "?", "_", "*", "_", ":", "_", "<", "_", ">", "_").Replace(selectedFiles[i].Name)
-		fileMap[safeName] = &selectedFiles[i]
+		selectedByName[rarNameReplacer.Replace(selectedFiles[i].Name)] = &selectedFiles[i]
 	}
 
 	now := time.Now()
-
+	mapped := 0
 	for _, rarFile := range rarFiles {
-		if file, exists := fileMap[rarFile.Name()]; exists {
-			file.IsRar = true
-			file.ByteRange = rarFile.ByteRange()
-			file.Link = data.Links[0]
-			file.Generated = now
-			files[file.Name] = *file
-		} else if !rarFile.IsDirectory {
-			r.logger.Warn().Msgf("RAR file %s not found in torrent files", rarFile.Name())
+		selected, exists := selectedByName[rarFile.Name()]
+		if !exists {
+			if !rarFile.IsDirectory {
+				log.Warn().Str("archive_entry", rarFile.Path).Msg("Packed archive entry matches no selected file")
+			}
+			continue
 		}
+		if err := rarFile.Streamable(); err != nil {
+			log.Warn().Err(err).Str("file", selected.Name).
+				Msg("Packed archive entry cannot be served from the archive bytes; left unmapped")
+			continue
+		}
+		if _, taken := files[selected.Name]; taken {
+			// Only the synthetic archive name can be here already. Never
+			// replace it: a name already exposed must keep resolving.
+			log.Warn().Str("file", selected.Name).Msg("Packed archive entry collides with the archive name; left unmapped")
+			continue
+		}
+		file := *selected
+		file.IsRar = true
+		file.ByteRange = rarFile.ByteRange()
+		file.Link = data.Links[0]
+		file.Generated = now
+		files[file.Name] = file
+		mapped++
 	}
-	if len(files) == 0 {
-		r.logger.Warn().Msgf("No valid files found in RAR archive for torrent: %s", t.Name)
-		return r.handleRarFallback(t, data), nil
-	}
-	r.logger.Info().Msgf("Unpacked RAR archive for torrent: %s with %d files", t.Name, len(files))
-	return files, nil
+	log.Info().Int("mapped", mapped).Int("selected", len(selectedFiles)).Msg("Packed archive unpacked")
+	return mapped
 }
 
 func (r *RealDebrid) getTorrentFiles(t *types.Torrent, data torrentInfo) map[string]types.File {
@@ -1050,6 +1158,9 @@ func (r *RealDebrid) fetchDownloadLink(account *account.Account, id string, file
 	if data.Download == "" {
 		return emptyLink, fmt.Errorf("realdebrid API error: download link not found")
 	}
+	if err := r.checkMintedFile(id, file, data); err != nil {
+		return emptyLink, err
+	}
 	now := time.Now()
 	dl := types.DownloadLink{
 		Debrid:       r.config.Name,
@@ -1062,6 +1173,54 @@ func (r *RealDebrid) fetchDownloadLink(account *account.Account, id string, file
 		ExpiresAt:    now.Add(r.autoExpiresLinksAfter),
 	}
 	return dl, nil
+}
+
+// checkMintedFile validates the positional link-to-file mapping at the one
+// moment RealDebrid tells us what a link really is: unrestricting it returns
+// the file's name and size, at no extra API cost.
+//
+// A link that resolves to a file with BOTH a different size and a different
+// name is a mis-assignment, and serving it would hand a player the wrong file.
+// It returns types.ErrProviderFileMappingMismatch, which says nothing about the
+// content. A single difference only logs: RealDebrid rewrites some characters
+// in names, and a size alone is too weak to refuse a read on.
+//
+// Skipped where the link is legitimately not the file: an inner file of a
+// packed archive (ByteRange set), the whole-archive alias (.rar), and callers
+// that did not say what they expect (no name or no size).
+func (r *RealDebrid) checkMintedFile(torrentID string, file *types.File, data UnrestrictResponse) error {
+	if file == nil || file.ByteRange != nil || file.Name == "" || file.Size <= 0 || data.Filesize <= 0 {
+		return nil
+	}
+	if strings.EqualFold(filepath.Ext(file.Name), ".rar") {
+		return nil
+	}
+	sizeMatches := data.Filesize == file.Size
+	nameMatches := data.Filename == "" || strings.EqualFold(
+		rarNameReplacer.Replace(filepath.Base(data.Filename)),
+		rarNameReplacer.Replace(filepath.Base(file.Name)),
+	)
+	if sizeMatches && nameMatches {
+		return nil
+	}
+	event := r.logger.Warn()
+	if !sizeMatches && !nameMatches {
+		event = r.logger.Error()
+	}
+	event.
+		Str("torrent_id", torrentID).
+		Str("file", file.Name).
+		Int64("file_size", file.Size).
+		Str("link_filename", data.Filename).
+		Int64("link_filesize", data.Filesize).
+		Bool("size_matches", sizeMatches).
+		Bool("name_matches", nameMatches).
+		Msg("RealDebrid link resolves to a different file than mapped")
+	if !sizeMatches && !nameMatches {
+		return fmt.Errorf("%w: realdebrid torrent %s: link for %q (%d bytes) resolves to %q (%d bytes)",
+			types.ErrProviderFileMappingMismatch, torrentID, file.Name, file.Size, data.Filename, data.Filesize)
+	}
+	return nil
 }
 
 func (r *RealDebrid) GetDownloadLink(id string, file *types.File) (types.DownloadLink, error) {
