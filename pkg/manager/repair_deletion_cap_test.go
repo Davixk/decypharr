@@ -86,9 +86,9 @@ func newRepairCapFixture(t *testing.T, maxDeletions int) (*Manager, *Repair, *fa
 	t.Helper()
 	m := newActionLifecycleFixture(t, 2)
 
-	// Provider client so torrent probes resolve; entries carry no placement, so
-	// probeTorrentFile reports "missing_provider_link" (broken) without a real
-	// CheckFile, and DeleteEntry has no placement to tear down.
+	// Provider client so torrent probes resolve. Seeded entries carry a
+	// deadProviderPlacement, so the probe genuinely asks this provider and gets a
+	// definitive "no download link" answer.
 	m.clients = xsync.NewMap[string, debrid.Client]()
 	m.clients.Store("prov", &fakeDebridClient{cfg: config.Debrid{Name: "prov"}})
 
@@ -107,8 +107,32 @@ func newRepairCapFixture(t *testing.T, maxDeletions int) (*Manager, *Repair, *fa
 	return m, r, arrSrv, buf
 }
 
+// deadProviderPlacement is the active placement the sweep fixtures give their
+// "dead" entries: one linked file, so the probe really asks the provider. The
+// fixture provider (fakeDebridClient) then mints an EMPTY download link, which
+// is a definitive provider verdict — EmptyDownloadLinkError ->
+// provider_payload_missing on the cheap path, empty_download_link on the
+// escalated one; broken either way.
+//
+// These fixtures used to carry NO placement and lean on `missing_provider_link`
+// to stand in for death. That was a verdict about OUR record, not the content,
+// and it is no longer a verdict at all (see refreshMetadataGaps).
+func deadProviderPlacement(hash string) map[string]*storage.ProviderEntry {
+	return map[string]*storage.ProviderEntry{
+		"prov": {
+			Provider: "prov",
+			ID:       "placement-" + hash,
+			Status:   debridTypes.TorrentStatusDownloaded,
+			Files: map[string]*storage.ProviderFile{
+				"file.mkv": {Id: "f1", Link: "https://provider.invalid/" + hash, Path: "/file.mkv"},
+			},
+		},
+	}
+}
+
 // seedBrokenEntry persists a fully-broken single-file entry: a main-store row
-// (so DeleteEntry can remove it) plus a broken EntryHealth carrying the Arr
+// (so DeleteEntry can remove it) whose provider answers it dead (see
+// deadProviderPlacement), plus a broken EntryHealth carrying the Arr
 // identifiers the heal path needs to delete + re-search.
 func seedBrokenEntry(t *testing.T, m *Manager, hash, name string) {
 	t.Helper()
@@ -119,6 +143,7 @@ func seedBrokenEntry(t *testing.T, m *Manager, hash, name string) {
 		Name:           name,
 		SavePath:       t.TempDir(),
 		ActiveProvider: "prov",
+		Providers:      deadProviderPlacement(hash),
 		Status:         debridTypes.TorrentStatusDownloaded,
 		IsComplete:     true,
 		AddedOn:        now,
