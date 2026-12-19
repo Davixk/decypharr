@@ -1307,14 +1307,45 @@ func (r *Repair) readTorrentPayload(ctx context.Context, entry *storage.Entry, f
 	if placementFile == nil {
 		return 0, fmt.Errorf("placement file %q not found", name)
 	}
-	downloadLink, err := client.GetDownloadLink(placement.ID, torrentProbeFile(placementFile, file))
+	probeFile := torrentProbeFile(placementFile, file)
+	downloadLink, err := client.GetDownloadLink(placement.ID, probeFile)
 	if err != nil {
 		return 0, err
 	}
 	if downloadLink.Empty() {
 		return 0, debridTypes.EmptyDownloadLinkError
 	}
-	return r.readPayloadFromURL(ctx, entry, file, name, downloadLink.DownloadLink)
+	n, readErr := r.readPayloadFromURL(ctx, entry, file, name, downloadLink.DownloadLink)
+	status, refused := upstreamLinkRefusal(readErr)
+	if !refused || n > 0 || ctx.Err() != nil {
+		return n, readErr
+	}
+
+	// 🔴 THE CACHED URL WAS REFUSED, WHICH MEASURES OUR CACHE, NOT THE PROVIDER.
+	//
+	// GetDownloadLink answers from the account's link cache, so the URL just read
+	// may be one the CDN expired hours ago. A 404/403 from it is the CDN refusing
+	// the URL, not a statement about the content (stream.go treats only 410 as
+	// dead), so drop it and ask the provider once for a current URL.
+	//
+	// Still directly through the client, never linkService: a CHECK must not
+	// trigger re-insertion as a side effect. And conservative on failure: if the
+	// re-mint itself fails, the probe reports the ORIGINAL refusal (indeterminate)
+	// rather than the re-mint's error, so a re-mint can only ever turn this
+	// probe healthy or let the fresh URL's own bytes decide. It cannot turn a
+	// refused cached URL into a broken verdict.
+	_ = client.DeleteLink(downloadLink)
+	fresh, mintErr := client.GetDownloadLink(placement.ID, probeFile)
+	if mintErr != nil || fresh.Empty() {
+		r.logger.Debug().Err(mintErr).
+			Str("component", "CHECK").
+			Str("infohash", entry.InfoHash).
+			Str("filename", name).
+			Int("status", status).
+			Msg("Cached download link was refused and re-minting it failed; probe stays indeterminate")
+		return n, readErr
+	}
+	return r.readPayloadFromURL(ctx, entry, file, name, fresh.DownloadLink)
 }
 
 // readPayloadFromURL transfers a bounded window at each sampled offset through
