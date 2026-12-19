@@ -80,16 +80,24 @@ type candidate struct {
 	contentMap map[string]arr.ContentFile // file_name -> Arr metadata when source=arr
 }
 
-// healCache memoizes per-infohash auto-heal results within one sweep so
-// duplicate torrent sightings don't trigger repeated re-inserts. A stored
-// nil means "healed"; a non-nil error means "previously failed".
+// healCache is the per-sweep memo. It started as the auto-heal memo — per-infohash
+// re-insert results, so duplicate torrent sightings don't trigger repeated
+// re-inserts (a stored nil means "healed"; a non-nil error means "previously
+// failed") — and also carries the placement refresh a sweep asks of a provider
+// when OUR record has a gap (refreshes), at most once per entry.
 type healCache struct {
 	sf      singleflight.Group
 	results *xsync.Map[string, error] // infohash -> heal error (nil if healed)
+
+	refreshSF singleflight.Group
+	refreshes *xsync.Map[string, error] // row key -> placement refresh error (nil if refreshed)
 }
 
 func newHealCache() *healCache {
-	return &healCache{results: xsync.NewMap[string, error]()}
+	return &healCache{
+		results:   xsync.NewMap[string, error](),
+		refreshes: xsync.NewMap[string, error](),
+	}
 }
 
 // do runs fix at most once per infohash, deduplicating concurrent callers via
@@ -112,6 +120,27 @@ func (c *healCache) do(infoHash string, fix func() error) error {
 	return err
 }
 
+// refreshOnce runs refresh at most once per row key per sweep, with the same
+// singleflight + memo discipline as do. A nil cache (no sweep context) simply
+// runs refresh.
+func (c *healCache) refreshOnce(key string, refresh func() error) error {
+	if c == nil || key == "" {
+		return refresh()
+	}
+	if v, ok := c.refreshes.Load(key); ok {
+		return v
+	}
+	_, err, _ := c.refreshSF.Do(key, func() (any, error) {
+		if v, ok := c.refreshes.Load(key); ok {
+			return nil, v
+		}
+		err := refresh()
+		c.refreshes.Store(key, err)
+		return nil, err
+	})
+	return err
+}
+
 // fileResult is the outcome of probing one file in an entry.
 type fileResult struct {
 	name     string
@@ -120,6 +149,65 @@ type fileResult struct {
 	healthy  bool
 	broken   bool
 	reason   string // populated only when broken or unknown
+}
+
+// Our-own-metadata gap reasons. Each says OUR record lacks something — the
+// active placement, the placement's entry for this filename, or any Link/Id on
+// it — and none of them asked a provider anything. They are therefore never a
+// death verdict: always inconclusive, and the trigger for one placement refresh
+// and re-probe per entry per sweep (refreshMetadataGaps).
+const (
+	reasonPlacementNotFound     = "placement_not_found"
+	reasonPlacementFileNotFound = "placement_file_not_found"
+	reasonPlacementLinkMissing  = "placement_link_missing"
+
+	// reasonLegacyMissingProviderLink is what the previous probe algorithm
+	// recorded, as BROKEN, for all three gap shapes above. The probe no longer
+	// emits it; it survives only on stored health records, which the
+	// destructive pipeline refuses to act on (see actOnDeadEntry).
+	reasonLegacyMissingProviderLink = "missing_provider_link"
+
+	// Outcomes of a re-probe after a SUCCESSFUL refresh (classifyAfterRefresh).
+	// reasonProviderNoLinkAfterRefresh is a provider verdict and broken;
+	// reasonProviderFileMappingMismatch is our mapping and inconclusive. Neither
+	// is a metadata-gap reason: they are answers, and must not re-trigger a
+	// refresh or be filtered by the destructive guard.
+	reasonProviderNoLinkAfterRefresh  = "provider_no_link_after_refresh"
+	reasonProviderFileMappingMismatch = "provider_file_mapping_mismatch"
+
+	// reasonMetadataGapVerdict: PRUNE / ARR-DELETE declined because a broken
+	// file's recorded reason is a gap in our own metadata, not a provider
+	// verdict. The entry stays broken-and-due, so the next CHECK re-probes it.
+	reasonMetadataGapVerdict = "metadata_gap_not_a_verdict"
+)
+
+// isMetadataGapReason reports whether reason says only that OUR record is
+// incomplete.
+func isMetadataGapReason(reason string) bool {
+	switch reason {
+	case reasonPlacementNotFound, reasonPlacementFileNotFound, reasonPlacementLinkMissing, reasonLegacyMissingProviderLink:
+		return true
+	}
+	return false
+}
+
+// placementGapReason returns "" when the active placement holds a usable
+// Link/Id for name, otherwise the precise gap. It is the ONE definition both
+// torrent probe paths use, so they cannot classify the same record differently
+// again (one path used to call these shapes broken and the other inconclusive).
+func placementGapReason(entry *storage.Entry, name string) string {
+	placement := entry.GetActiveProvider()
+	if placement == nil {
+		return reasonPlacementNotFound
+	}
+	placementFile := placement.Files[name]
+	if placementFile == nil {
+		return reasonPlacementFileNotFound
+	}
+	if placementFile.Link == "" && placementFile.Id == "" {
+		return reasonPlacementLinkMissing
+	}
+	return ""
 }
 
 // Component names used as EntryHealth.ActionSkips keys.
@@ -516,6 +604,9 @@ func (r *Repair) probeEntry(ctx context.Context, runID string, c *candidate, hea
 	}
 
 	results := r.probeFiles(ctx, c.item, names, opts, previous)
+	// A gap in OUR record is not a verdict: ask the provider to refill the
+	// placement (once per entry per sweep) and let a re-probe decide.
+	results = r.refreshMetadataGaps(ctx, c.item, results, opts, previous, heal)
 	var attempt repairAttempt
 	if repair {
 		// REPAIR component: re-acquire dead items across providers. On success
@@ -678,6 +769,152 @@ func (r *Repair) probeFiles(ctx context.Context, item *storage.EntryItem, names 
 	}
 	_ = g.Wait()
 	return results
+}
+
+// refreshMetadataGaps turns "our record has a gap" into a real answer where it
+// can, and leaves it inconclusive where it cannot.
+//
+// 🛑 WHY THIS EXISTS. The CheckFile path used to record `missing_provider_link`
+// — BROKEN, so PRUNE- and ARR-DELETE-eligible — whenever the active placement,
+// its entry for this filename, or that entry's Link/Id was missing from OUR
+// record. No provider was asked. In production that was the single largest
+// broken reason (74 files in one health snapshot), and with prune and arr_delete
+// on and arr_search off, a broken verdict deletes the entry and the arr's file
+// record with nothing to re-acquire it. The read path, faced with the same gap,
+// refreshes the placement from the provider (link service getPlacementFile ->
+// entryRefresher, which is Manager.refreshTorrent); this does the same.
+//
+// Per row key (the main-store entry the file resolved to), at most ONE refresh
+// per sweep, memoised on the sweep's healCache so sibling folders sharing a
+// torrent don't each ask. After a successful refresh every gap file of that row
+// is re-probed once, and only the re-probe's verdict counts
+// (classifyAfterRefresh):
+//
+//	link now present                   -> whatever the provider says (usually healthy)
+//	file present, still no Link/Id     -> BROKEN, provider_no_link_after_refresh:
+//	                                      the provider's current answer has no
+//	                                      link for it (the read path, which does
+//	                                      the same refresh, fails it too)
+//	file absent from the placement     -> inconclusive, provider_file_mapping_mismatch:
+//	                                      the provider holds the torrent but its
+//	                                      file set does not map onto our names
+//	                                      (e.g. RealDebrid packing files into one
+//	                                      synthetic .rar) — our mapping, not the
+//	                                      content
+//
+// A failed refresh (provider error, torrent no longer listed, no placement id
+// to ask about, or a placement that is not `downloaded`) leaves the gap results
+// exactly as they were: inconclusive. Absence from the provider's listing is
+// the refresh loop's call, behind its own removal guard, never repair's.
+func (r *Repair) refreshMetadataGaps(ctx context.Context, item *storage.EntryItem, results []fileResult, opts RepairRunOptions, prior storage.HealthStatus, memo *healCache) []fileResult {
+	gaps := make(map[string][]int)
+	for i, res := range results {
+		if res.healthy || res.broken || res.infoHash == "" || !isMetadataGapReason(res.reason) {
+			continue
+		}
+		gaps[res.infoHash] = append(gaps[res.infoHash], i)
+	}
+	if len(gaps) == 0 {
+		return results
+	}
+
+	names := make([]string, len(results))
+	for i, res := range results {
+		names[i] = res.name
+	}
+	payloadProbe := selectPayloadProbeFiles(item, names)
+
+	keys := make([]string, 0, len(gaps))
+	for key := range gaps {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+
+	for _, key := range keys {
+		if ctx.Err() != nil {
+			return results
+		}
+		indices := gaps[key]
+		log := r.logger.With().
+			Str("component", "CHECK").
+			Str("entry", item.Name).
+			Str("infohash", key).
+			Str("reason", results[indices[0]].reason).
+			Int("files", len(indices)).
+			Logger()
+		if err := memo.refreshOnce(key, func() error { return r.refreshPlacement(key) }); err != nil {
+			log.Info().Err(err).Msg("CHECK: our placement record has a gap and the provider refresh did not fill it; " +
+				"leaving the file(s) inconclusive (a gap in our own metadata is never a death verdict)")
+			continue
+		}
+		for _, i := range indices {
+			results[i] = classifyAfterRefresh(r.probeFileWithRetry(ctx, item, results[i].name, opts, payloadProbe[results[i].name], prior))
+		}
+		log.Debug().Msg("CHECK: re-probed after refreshing a placement gap from the provider")
+	}
+	return results
+}
+
+// classifyAfterRefresh interprets a re-probe that ran against a freshly
+// refreshed, `downloaded` placement. Only a residual gap is reinterpreted;
+// every real verdict passes through untouched.
+func classifyAfterRefresh(res fileResult) fileResult {
+	if res.healthy || res.broken {
+		return res
+	}
+	switch res.reason {
+	case reasonPlacementLinkMissing:
+		// The provider was just asked, listed this exact file, and gave it no
+		// Link and no Id. That is the provider's answer, not a gap in ours.
+		res.broken = true
+		res.reason = reasonProviderNoLinkAfterRefresh
+	case reasonPlacementFileNotFound:
+		// The provider holds the torrent, downloaded, but none of its files is
+		// ours by name. Content alive, mapping broken: never a death verdict.
+		res.reason = reasonProviderFileMappingMismatch
+	}
+	return res
+}
+
+// errRefreshedPlacementNotReady: the provider answered, but its placement is
+// not `downloaded`, so a missing link says nothing yet (a torrent still
+// downloading has no links by design).
+var errRefreshedPlacementNotReady = errors.New("refreshed placement is not downloaded")
+
+// refreshPlacement asks the active provider for this row's torrent and merges
+// the answer into the stored placement, through the exact refresher the read
+// path uses (Manager.refreshTorrent). It never deletes anything: a provider that
+// no longer has the torrent is an error here, and the caller stays inconclusive.
+// It succeeds only when the refreshed active placement is `downloaded`, because
+// only then can a re-probe's residual gap be read as the provider's answer.
+func (r *Repair) refreshPlacement(key string) error {
+	entry, err := r.manager.GetEntry(key)
+	if err != nil {
+		return fmt.Errorf("load entry %s: %w", key, err)
+	}
+	if entry == nil {
+		return fmt.Errorf("entry %s not found", key)
+	}
+	if entry.ActiveProvider == "" {
+		// refreshTorrent treats this as a no-op success; nothing was asked, so
+		// nothing was learned.
+		return fmt.Errorf("entry %s has no active provider to refresh from", key)
+	}
+	updated, err := r.manager.refreshTorrent(entry)
+	if err != nil {
+		return err
+	}
+	if updated == nil {
+		return fmt.Errorf("refresh of %s returned no entry", key)
+	}
+	placement := updated.GetActiveProvider()
+	if placement == nil {
+		return fmt.Errorf("refresh of %s left no active placement", key)
+	}
+	if placement.Status != debridTypes.TorrentStatusDownloaded {
+		return fmt.Errorf("%w: %s is %q", errRefreshedPlacementNotReady, key, placement.Status)
+	}
+	return nil
 }
 
 // selectPayloadProbeFiles picks which files get the expensive "move real bytes"
@@ -998,29 +1235,15 @@ func entryIsProbeSuspect(entry *storage.Entry, prior storage.HealthStatus) bool 
 // canEscalateProbe reports whether the conclusive probe is even POSSIBLE for
 // this file — it needs a provider placement with something to unrestrict.
 //
-// 🛑 WITHOUT THIS, THE ESCALATION DOWNGRADES VERDICTS INSTEAD OF SHARPENING
-// THEM, and only a full sweep run caught it. An entry with no placement is
-// unservable, and the cheap path says so: no link means `missing_provider_link`,
-// which is BROKEN and therefore actionable. Routed to the unrestrict path the
-// same entry answers `placement_not_found`, which is a NON-VERDICT — so a
-// durably dead entry silently became `unknown`, stopped being prune-eligible,
-// and would have sat in the library forever. Eight sweep tests failed on it,
-// every deletion-cap test among them.
-//
-// An upgrade that cannot run must fall back to the old behaviour, never to a
-// worse one. This keeps the change strictly additive: entries that CAN be
-// escalated get a better answer, every other entry gets exactly the answer it
-// got before.
+// History: this gate was added when the two paths disagreed about a placement
+// gap — the cheap path called it broken (`missing_provider_link`), the
+// unrestrict path called it a non-verdict — so routing a gap to the unrestrict
+// path silently changed its verdict. Both paths now classify every gap
+// identically and inconclusively (placementGapReason), because a gap in OUR
+// record says nothing about the content; the gate remains so an escalation is
+// only spent where there is a link to unrestrict.
 func canEscalateProbe(entry *storage.Entry, name string) bool {
-	placement := entry.GetActiveProvider()
-	if placement == nil {
-		return false
-	}
-	placementFile := placement.Files[name]
-	if placementFile == nil {
-		return false
-	}
-	return placementFile.Link != "" || placementFile.Id != ""
+	return placementGapReason(entry, name) == ""
 }
 
 func (r *Repair) probeTorrentFile(ctx context.Context, entry *storage.Entry, file *storage.File, name string, res fileResult, opts RepairRunOptions, payloadProbe bool, prior storage.HealthStatus) fileResult {
@@ -1068,12 +1291,15 @@ func (r *Repair) probeTorrentFile(ctx context.Context, entry *storage.Entry, fil
 		res.reason = "provider_check_unsupported"
 		return res
 	}
-	link := linkOf(entry, name)
-	if link == "" {
-		res.broken = true
-		res.reason = "missing_provider_link"
+	// 🛑 A GAP IN OUR OWN RECORD IS NOT A VERDICT. No provider has been asked
+	// anything yet, so this cannot be broken: it is inconclusive with the precise
+	// gap, and refreshMetadataGaps asks the provider to refill the placement and
+	// re-probes. It used to be broken/`missing_provider_link` — deletable.
+	if gap := placementGapReason(entry, name); gap != "" {
+		res.reason = gap
 		return res
 	}
+	link := linkOf(entry, name)
 	err := client.CheckFile(ctx, file.InfoHash, link)
 	switch {
 	case err == nil:
@@ -1165,21 +1391,16 @@ func (r *Repair) suspectConfirmsTakedown(ctx context.Context, entry *storage.Ent
 }
 
 func (r *Repair) probeTorrentFileByUnrestrict(ctx context.Context, entry *storage.Entry, file *storage.File, name string, res fileResult, client debrid.Client, payloadProbe bool) fileResult {
+	// Same rule as the CheckFile path, from the same helper: every gap in our
+	// own placement record — including an entry with neither Link nor Id, which
+	// this path alone used to call broken — is inconclusive until a refreshed
+	// placement lets a re-probe ask the provider.
+	if gap := placementGapReason(entry, name); gap != "" {
+		res.reason = gap
+		return res
+	}
 	placement := entry.GetActiveProvider()
-	if placement == nil {
-		res.reason = "placement_not_found"
-		return res
-	}
 	placementFile := placement.Files[name]
-	if placementFile == nil {
-		res.reason = "placement_file_not_found"
-		return res
-	}
-	if placementFile.Link == "" && placementFile.Id == "" {
-		res.broken = true
-		res.reason = "missing_provider_link"
-		return res
-	}
 
 	downloadLink, err := client.GetDownloadLink(placement.ID, torrentProbeFile(placementFile, file))
 	if err == nil && !downloadLink.Empty() {
@@ -1726,6 +1947,45 @@ func pruneIneligibleReason(h *storage.EntryHealth) string {
 // pruneEligible reports whether PRUNE may delete this entry decypharr-side.
 func pruneEligible(h *storage.EntryHealth) bool { return pruneIneligibleReason(h) == "" }
 
+// metadataGapBrokenReason returns the first broken file reason that is a gap in
+// our own metadata (see isMetadataGapReason), or "" when every broken file rests
+// on a real verdict.
+func metadataGapBrokenReason(h *storage.EntryHealth) string {
+	if h == nil {
+		return ""
+	}
+	for _, bf := range h.BrokenFiles {
+		if isMetadataGapReason(bf.Reason) {
+			return bf.Reason
+		}
+	}
+	return ""
+}
+
+// brokenFileReasons is the sorted, de-duplicated set of broken-file reasons on a
+// health record — what every destructive log line carries, so a deletion can be
+// attributed after the fact. The health record is dropped on prune, so the log
+// line is the only durable trace of WHY.
+func brokenFileReasons(h *storage.EntryHealth) []string {
+	if h == nil {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(h.BrokenFiles))
+	out := make([]string, 0, len(h.BrokenFiles))
+	for _, bf := range h.BrokenFiles {
+		if bf.Reason == "" {
+			continue
+		}
+		if _, ok := seen[bf.Reason]; ok {
+			continue
+		}
+		seen[bf.Reason] = struct{}{}
+		out = append(out, bf.Reason)
+	}
+	sort.Strings(out)
+	return out
+}
+
 // actOnDeadEntry runs the destructive pipeline for one dead item after CHECK
 // found it dead and REPAIR (if enabled) failed to re-acquire it. PRUNE and
 // ARR-DELETE are INDEPENDENT and individually knob-gated — ARR-DELETE is not gated
@@ -1739,6 +1999,33 @@ func pruneEligible(h *storage.EntryHealth) bool { return pruneIneligibleReason(h
 // (arrDeleteDeadEntry) touches the arr.
 func (r *Repair) actOnDeadEntry(ctx context.Context, run *storage.RepairRun, statsMu *sync.Mutex, name string, h *storage.EntryHealth, actions repairActions, budget *repairDeletionBudget) {
 	if h == nil || h.Status != storage.HealthBroken {
+		return
+	}
+
+	// 🛑 A STORED BROKEN VERDICT THAT RESTS ON OUR OWN METADATA GAP IS NOT ONE.
+	// The probe no longer produces these, but records written by the previous
+	// algorithm (`missing_provider_link`, recorded broken) are still on disk, and
+	// the batch paths — FixBroken and the stop-schedule post-stop pass — act on
+	// stored records WITHOUT re-probing. Refuse here, at the one choke point every
+	// destructive path goes through; the entry stays broken and always-due, so
+	// the next CHECK re-probes it under the current rules.
+	if gap := metadataGapBrokenReason(h); gap != "" {
+		pruneSkip, arrSkip := "", ""
+		if actions.prune {
+			pruneSkip = reasonMetadataGapVerdict
+		}
+		if actions.arrDelete {
+			arrSkip = reasonMetadataGapVerdict
+		}
+		if pruneSkip != "" || arrSkip != "" {
+			r.logger.Info().Str("component", "PRUNE").Str("entry", name).
+				Str("failure_reason", h.FailureReason).
+				Strs("broken_reasons", brokenFileReasons(h)).
+				Str("gap_reason", gap).
+				Msg("PRUNE/ARR-DELETE: declined — the broken verdict rests on a gap in our own placement record, " +
+					"not on any provider answer; leaving it for the next CHECK to re-probe")
+		}
+		r.recordActionSkips(run, statsMu, h, pruneSkip, arrSkip)
 		return
 	}
 
@@ -1822,7 +2109,9 @@ func (r *Repair) recordActionSkips(run *storage.RepairRun, statsMu *sync.Mutex, 
 	h.SetActionSkip(componentArrDelete, arrSkip)
 
 	countPrune := pruneSkip != "" && pruneSkip != reasonDeletionCapReached
-	countRegrab := arrSkip != "" && arrSkip != reasonDeletionCapReached
+	// ArrSkippedNoLink counts exactly that; a metadata-gap refusal is not a
+	// missing arr link and would misreport one.
+	countRegrab := arrSkip != "" && arrSkip != reasonDeletionCapReached && arrSkip != reasonMetadataGapVerdict
 	if (countPrune || countRegrab) && run != nil && statsMu != nil {
 		statsMu.Lock()
 		if countPrune {

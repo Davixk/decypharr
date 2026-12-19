@@ -217,23 +217,22 @@ func TestNonSuspectEntryKeepsTheCheapProbe(t *testing.T) {
 	}
 }
 
-// 🛑 AN UPGRADE THAT CANNOT RUN FALLS BACK — IT MUST NOT DOWNGRADE.
+// AN ESCALATION THAT CANNOT RUN SPENDS NOTHING, AND A GAP IS STILL NOT A VERDICT.
 //
-// This is the regression the first cut shipped, caught by a full sweep run
-// rather than by reasoning. An entry with no usable placement is unservable, and
-// the cheap path says exactly that: `missing_provider_link`, which is BROKEN and
-// therefore prune-eligible. Routed to the unrestrict path it answers
-// `placement_not_found` — a NON-VERDICT — so a durably dead entry became
-// `unknown`, stopped being actionable, and would have sat in the library
-// forever. Eight sweep tests failed on it, every deletion-cap test among them.
+// History: this test used to demand `broken` here, because the cheap path
+// called a placement gap `missing_provider_link` (broken) while the unrestrict
+// path called it a non-verdict, and routing a gap to the wrong path silently
+// changed its verdict. But no provider has been asked anything about this entry
+// — the gap is in OUR record — so `broken` was the defect, not the baseline.
+// Both paths now classify it identically and inconclusively, and the sweep
+// refreshes the placement and re-probes (refreshMetadataGaps).
 func TestEscalationFallsBackWhenItCannotRun(t *testing.T) {
 	client := &probeClient{}
 	_, r := newProbeFixture(t, client)
 
 	entry := probeTorrentEntry("noplacement", "No.Placement")
 	// Suspect by prior status, provider client present — but the placement holds
-	// nothing to unrestrict. This is the shape the sweep fixtures have and the
-	// one the first cut turned into a non-verdict.
+	// nothing to unrestrict.
 	if placement := entry.GetActiveProvider(); placement != nil {
 		placement.Files = map[string]*storage.ProviderFile{}
 	}
@@ -241,13 +240,15 @@ func TestEscalationFallsBackWhenItCannotRun(t *testing.T) {
 	res := r.probeTorrentFile(context.Background(), entry, entry.Files["file.mkv"], "file.mkv",
 		fileResult{name: "file.mkv"}, RepairRunOptions{}, false, storage.HealthBroken)
 
-	if !res.broken {
-		t.Fatalf("an entry with no placement probed %+v, want broken. The escalation cannot run here, so it must "+
-			"fall back to the cheap path's verdict — anything else turns a durably dead entry into a "+
-			"non-actionable `unknown` that never gets pruned", res)
+	if res.broken || res.healthy {
+		t.Fatalf("an entry whose placement lacks the file probed %+v, want inconclusive: nothing was asked of "+
+			"the provider, so there is no verdict to record", res)
 	}
-	if res.reason == "placement_not_found" {
-		t.Fatal("the escalation ran anyway and produced a non-verdict; canEscalateProbe did not gate it")
+	if res.reason != reasonPlacementFileNotFound {
+		t.Fatalf("reason = %q, want %q", res.reason, reasonPlacementFileNotFound)
+	}
+	if got := client.linkCalls.Load() + client.checkCalls.Load(); got != 0 {
+		t.Fatalf("a placement with nothing to unrestrict cost %d provider calls, want 0", got)
 	}
 }
 

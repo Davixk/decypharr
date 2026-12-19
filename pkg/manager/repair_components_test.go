@@ -22,10 +22,11 @@ import (
 // arr-coupled action, independent of PRUNE). They complement
 // repair_deletion_cap_test.go which pins the shared deletion budget.
 
-// seedManagedEntry persists a single-file main-store entry with NO provider
-// placement (so a probe finds it dead: linkOf -> "" -> missing_provider_link)
-// and NO pre-seeded health. This is the pure CHECK/managed scenario: the sweep
-// discovers the entry on its own with no arr involvement.
+// seedManagedEntry persists a single-file main-store entry whose provider
+// answers it dead (deadProviderPlacement: a linked file the provider mints an
+// empty download link for) and NO pre-seeded health. This is the pure
+// CHECK/managed scenario: the sweep discovers the entry on its own with no arr
+// involvement.
 func seedManagedEntry(t *testing.T, m *Manager, hash, name string) {
 	t.Helper()
 	now := time.Unix(1_700_000_000, 0).UTC()
@@ -35,6 +36,7 @@ func seedManagedEntry(t *testing.T, m *Manager, hash, name string) {
 		Name:           name,
 		SavePath:       t.TempDir(),
 		ActiveProvider: "prov",
+		Providers:      deadProviderPlacement(hash),
 		Status:         debridTypes.TorrentStatusDownloaded,
 		IsComplete:     true,
 		AddedOn:        now,
