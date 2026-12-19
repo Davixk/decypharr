@@ -1212,7 +1212,10 @@ func (r *Repair) probeFile(ctx context.Context, item *storage.EntryItem, name st
 		// file's own casing would miss it exactly as the probe used to.
 		res.infoHash = key
 		res.caseVariant = true
-		r.logger.Info().
+		// Debug, not Info: production holds ~2,142 case-twin rows, and this fires
+		// on every probe and re-probe. The verdict itself carries the
+		// case_variant tag in the health record, which is where it's audited.
+		r.logger.Debug().
 			Str("component", "CHECK").
 			Str("entry", item.Name).
 			Str("file", name).
