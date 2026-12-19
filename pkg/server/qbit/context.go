@@ -3,6 +3,7 @@ package qbit
 import (
 	"context"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/base64"
 	"fmt"
 	"net/http"
@@ -111,7 +112,7 @@ func (q *QBit) authContext(next http.Handler) http.Handler {
 			return
 		}
 		category := getCategory(r.Context())
-		a, err := q.authenticate(category, username, password)
+		a, err := q.authenticate(r.RemoteAddr, category, username, password)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusUnauthorized)
 			return
@@ -122,6 +123,10 @@ func (q *QBit) authContext(next http.Handler) http.Handler {
 }
 
 func getUsernameAndPassword(r *http.Request) (string, string, error) {
+	// A bearer token is the decypharr API token, checked as the password.
+	if scheme, token, ok := strings.Cut(r.Header.Get("Authorization"), " "); ok && strings.EqualFold(scheme, "Bearer") {
+		return "", strings.TrimSpace(token), nil
+	}
 	// Try to get from authorization header
 	username, password, err := decodeAuthHeader(r.Header.Get("Authorization"))
 	if err == nil && username != "" {
@@ -142,50 +147,10 @@ func getUsernameAndPassword(r *http.Request) (string, string, error) {
 	return username, password, nil
 }
 
-func (q *QBit) authenticate(category, username, password string) (*arr.Arr, error) {
-	cfg := config.Get()
-	a := q.manager.Arr().Get(category)
-	if a == nil {
-		// Arr is not yet in runtime storage — look for a matching config entry
-		// so we inherit every Arr-scoped policy. This also prevents a later
-		// runtime sync from replacing configured values with zero values.
-		options := arr.Options{Source: arr.SourceAuto}
-		for _, cfgArr := range cfg.Arrs {
-			if cfgArr.Name == category {
-				options.Cleanup = cfgArr.Cleanup
-				options.SkipRepair = cfgArr.SkipRepair
-				options.DownloadUncached = cfgArr.DownloadUncached
-				options.SelectedDebrid = cfgArr.SelectedDebrid
-				options.FallbackOnFailure = cfgArr.FallbackOnFailure
-				break
-			}
-		}
-		a = arr.NewWithOptions(category, username, password, options)
-	}
-	arrValidated := false // This is a flag to indicate if arr validation was successful
-	if (username == "" || password == "") && cfg.UseAuth {
-		return nil, fmt.Errorf("unauthorized: Host and token are required for authentication(you've enabled authentication)")
-	}
-	if a.Source == "auto" && username != "" && password != "" {
-		a.Host = username
-		a.Token = password
-	}
-	if err := a.Validate(); err == nil {
-		arrValidated = true
-	}
-
-	if !arrValidated && cfg.UseAuth {
-		// If arr validation failed, try to use user auth validation
-		if !config.VerifyAuth(username, password) {
-			return nil, fmt.Errorf("unauthorized: invalid credentials")
-		}
-	}
-
-	if username != "" && password != "" {
-		// Then add or update arr in manager
-		q.manager.Arr().AddOrUpdate(a)
-	}
-	return a, nil
+// authenticate resolves the arr for a shim request and decides whether it may
+// proceed. See arr.AuthenticateClient; remote only labels the refusal log.
+func (q *QBit) authenticate(remote, category, username, password string) (*arr.Arr, error) {
+	return arr.AuthenticateClient(q.manager.Arr(), q.authLog, "qbit", remote, category, username, password)
 }
 
 func createSID(username, password string) string {
@@ -221,7 +186,7 @@ func extractFromSID(sid string) (string, string, error) {
 	expectedHash := sha256.Sum256([]byte(combined + cfg.SecretKey()))
 	expectedHashStr := fmt.Sprintf("%x", expectedHash)[:16]
 
-	if providedHash != expectedHashStr {
+	if subtle.ConstantTimeCompare([]byte(providedHash), []byte(expectedHashStr)) != 1 {
 		return "", "", fmt.Errorf("invalid SID signature")
 	}
 

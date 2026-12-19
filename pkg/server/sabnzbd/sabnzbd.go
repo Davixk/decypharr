@@ -15,6 +15,7 @@ type SABnzbd struct {
 	downloadFolder    string
 	refreshInterval   time.Duration
 	logger            zerolog.Logger
+	authLog           *logger.RateLimitedLogger
 	manager           *manager.Manager
 	defaultCategories []string
 	config            *Config
@@ -32,10 +33,12 @@ func New(manager *manager.Manager) *SABnzbd {
 	if err != nil {
 		refreshInterval = 30 * time.Second
 	}
+	log := logger.New("sabnzbd")
 	sb := &SABnzbd{
 		downloadFolder:    cfg.DownloadFolder,
 		refreshInterval:   refreshInterval,
-		logger:            logger.New("sabnzbd"),
+		logger:            log,
+		authLog:           logger.NewRateLimitedLogger(logger.WithLogger(log)),
 		defaultCategories: defaultCategories,
 		manager:           manager,
 	}

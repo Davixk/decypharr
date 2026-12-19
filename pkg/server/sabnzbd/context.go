@@ -2,7 +2,6 @@ package sabnzbd
 
 import (
 	"context"
-	"fmt"
 	"net/http"
 	"strings"
 
@@ -92,8 +91,13 @@ func (s *SABnzbd) authContext(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		host := r.URL.Query().Get("ma_username")
 		token := r.URL.Query().Get("ma_password")
+		// SABnzbd clients always send an API key; when it is the decypharr API
+		// token it authenticates on its own.
+		if apiKey := r.FormValue("apikey"); config.Get().UseAuth && config.VerifyToken(apiKey) {
+			host, token = "", apiKey
+		}
 		category := getCategory(r.Context())
-		a, err := s.authenticate(category, host, token)
+		a, err := s.authenticate(r.RemoteAddr, category, host, token)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusUnauthorized)
 			return
@@ -103,46 +107,8 @@ func (s *SABnzbd) authContext(next http.Handler) http.Handler {
 	})
 }
 
-func (s *SABnzbd) authenticate(category, username, password string) (*arr.Arr, error) {
-	cfg := config.Get()
-	a := s.manager.Arr().Get(category)
-	if a == nil {
-		// Arr is not yet in runtime storage — look for a matching config entry
-		// so we inherit every Arr-scoped policy. This also prevents a later
-		// runtime sync from replacing configured values with zero values.
-		options := arr.Options{Source: arr.SourceAuto}
-		for _, cfgArr := range cfg.Arrs {
-			if cfgArr.Name == category {
-				options.Cleanup = cfgArr.Cleanup
-				options.SkipRepair = cfgArr.SkipRepair
-				options.DownloadUncached = cfgArr.DownloadUncached
-				options.SelectedDebrid = cfgArr.SelectedDebrid
-				options.FallbackOnFailure = cfgArr.FallbackOnFailure
-				break
-			}
-		}
-		a = arr.NewWithOptions(category, username, password, options)
-	}
-	arrValidated := false // This is a flag to indicate if arr validation was successful
-	if (username == "" || password == "") && cfg.UseAuth {
-		return nil, fmt.Errorf("unauthorized: Host and token are required for authentication(you've enabled authentication)")
-	}
-	if a.Source == "auto" && username != "" && password != "" {
-		a.Host = username
-		a.Token = password
-	}
-	if err := a.Validate(); err == nil {
-		arrValidated = true
-	}
-
-	if !arrValidated && cfg.UseAuth {
-		// If arr validation failed, try to use user auth validation
-		if !config.VerifyAuth(username, password) {
-			return nil, fmt.Errorf("unauthorized: invalid credentials")
-		}
-	}
-	if username != "" && password != "" {
-		s.manager.Arr().AddOrUpdate(a)
-	}
-	return a, nil
+// authenticate resolves the arr for a shim request and decides whether it may
+// proceed. See arr.AuthenticateClient; remote only labels the refusal log.
+func (s *SABnzbd) authenticate(remote, category, username, password string) (*arr.Arr, error) {
+	return arr.AuthenticateClient(s.manager.Arr(), s.authLog, "sabnzbd", remote, category, username, password)
 }

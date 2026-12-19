@@ -51,7 +51,7 @@ func TestAuthenticateDoesNotWipeAutoArrOnEmptyCredentials(t *testing.T) {
 	seeded := arr.NewWithOptions(category, srv.URL, "seed-token", arr.Options{Source: arr.SourceAuto})
 	m.Arr().AddOrUpdate(seeded)
 
-	got, err := s.authenticate(category, "", "")
+	got, err := s.authenticate("test", category, "", "")
 	if err != nil {
 		t.Fatalf("authenticate with empty creds returned error: %v", err)
 	}
@@ -79,7 +79,7 @@ func TestAuthenticatePopulatesAutoArrWithValidCredentials(t *testing.T) {
 	s, m := newSABAuthHarness(t)
 
 	const category = "radarr"
-	got, err := s.authenticate(category, srv.URL, "valid-token")
+	got, err := s.authenticate("test", category, srv.URL, "valid-token")
 	if err != nil {
 		t.Fatalf("authenticate with valid creds returned error: %v", err)
 	}

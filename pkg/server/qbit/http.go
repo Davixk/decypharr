@@ -18,15 +18,16 @@ func (q *QBit) handleLogin(w http.ResponseWriter, r *http.Request) {
 	cfg := config.Get()
 	username := r.FormValue("username")
 	password := r.FormValue("password")
-	a, err := q.authenticate(getCategory(ctx), username, password)
-	if err != nil {
+	if _, err := q.authenticate(r.RemoteAddr, getCategory(ctx), username, password); err != nil {
 		http.Error(w, err.Error(), http.StatusUnauthorized)
 		return
 	}
 	if cfg.UseAuth {
+		// The SID carries the credentials the client logged in with, so every
+		// later request re-runs the same check on them.
 		cookie := &http.Cookie{
 			Name:     "SID",
-			Value:    createSID(a.Host, a.Token),
+			Value:    createSID(username, password),
 			Path:     "/",
 			SameSite: http.SameSiteNoneMode,
 		}
