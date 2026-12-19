@@ -39,7 +39,7 @@ func TestAuthenticateDoesNotWipeAutoArrOnEmptyCredentials(t *testing.T) {
 	m.Arr().AddOrUpdate(seeded)
 
 	q := New(m)
-	got, err := q.authenticate(category, "", "")
+	got, err := q.authenticate("test", category, "", "")
 	if err != nil {
 		t.Fatalf("authenticate with empty creds returned error: %v", err)
 	}
@@ -69,7 +69,7 @@ func TestAuthenticatePopulatesAutoArrWithValidCredentials(t *testing.T) {
 
 	const category = "radarr"
 	q := New(m)
-	got, err := q.authenticate(category, srv.URL, "valid-token")
+	got, err := q.authenticate("test", category, srv.URL, "valid-token")
 	if err != nil {
 		t.Fatalf("authenticate with valid creds returned error: %v", err)
 	}

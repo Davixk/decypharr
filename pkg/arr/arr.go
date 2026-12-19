@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"crypto/subtle"
 	"fmt"
 	"io"
 	"net/http"
@@ -253,6 +254,209 @@ func (s *Storage) Get(name string) *Arr {
 		return nil
 	}
 	return a
+}
+
+// CredentialCheck names the outcome of MatchCredentials. A refusal is logged
+// by this name, so a locked-out arr can be diagnosed without logging secrets.
+type CredentialCheck string
+
+const (
+	CredentialsMatched       CredentialCheck = "matched"
+	CredentialsMissing       CredentialCheck = "no_credentials"
+	CredentialsNoSavedArr    CredentialCheck = "no_saved_arr"
+	CredentialsHostMismatch  CredentialCheck = "host_mismatch"
+	CredentialsTokenMismatch CredentialCheck = "token_mismatch"
+	CredentialsNotInConfig   CredentialCheck = "saved_arr_not_in_config"
+)
+
+// credentialCheckRank orders refusals from least to most specific, so the most
+// telling reason is reported when several arrs are tried.
+var credentialCheckRank = map[CredentialCheck]int{
+	CredentialsNoSavedArr:    0,
+	CredentialsHostMismatch:  1,
+	CredentialsTokenMismatch: 2,
+	CredentialsNotInConfig:   3,
+}
+
+// CredentialMatch is the result of MatchCredentials. Arr is set only when
+// Check is CredentialsMatched. HostMatches and TokenMatches describe the
+// closest candidate, for logging.
+type CredentialMatch struct {
+	Arr          *Arr
+	Check        CredentialCheck
+	HostMatches  bool
+	TokenMatches bool
+}
+
+// OK reports whether the credentials matched a saved arr.
+func (m CredentialMatch) OK() bool {
+	return m.Check == CredentialsMatched && m.Arr != nil
+}
+
+// MatchCredentials checks host/token (the download client's username and
+// password) against SAVED arr credentials, with no network request. It is what
+// lets an arr authenticate to the qBittorrent and SABnzbd shims when auth is
+// on; reachability of the claimed host proves nothing, since an attacker can
+// point it at any server.
+//
+// With a category, only the arr of that name is considered; an empty category
+// (qBittorrent login, and requests that carry none) accepts any saved arr. An
+// arr learned through the shim (source "auto") counts only if config.json also
+// holds it with the same name, host and token. The host compare ignores
+// surrounding whitespace and trailing slashes; the token compare is constant
+// time.
+func (s *Storage) MatchCredentials(category, host, token string) CredentialMatch {
+	if host == "" || token == "" {
+		return CredentialMatch{Check: CredentialsMissing}
+	}
+	var candidates []*Arr
+	if category != "" {
+		if a := s.Get(category); a != nil {
+			candidates = []*Arr{a}
+		}
+	} else {
+		candidates = s.GetAll()
+	}
+
+	best := CredentialMatch{Check: CredentialsNoSavedArr}
+	for _, a := range candidates {
+		hostOK := sameArrHost(host, a.Host)
+		tokenOK := tokensEqual(token, a.Token)
+		check := CredentialsMatched
+		switch {
+		case !hostOK:
+			check = CredentialsHostMismatch
+		case !tokenOK:
+			check = CredentialsTokenMismatch
+		case a.Source == SourceAuto && !savedInConfig(a.Name, host, token):
+			check = CredentialsNotInConfig
+		}
+		if check == CredentialsMatched {
+			return CredentialMatch{Arr: a, Check: check, HostMatches: true, TokenMatches: true}
+		}
+		if credentialCheckRank[check] > credentialCheckRank[best.Check] {
+			best = CredentialMatch{Check: check, HostMatches: hostOK, TokenMatches: tokenOK}
+		}
+	}
+	return best
+}
+
+// savedInConfig reports whether config.json holds an arr with this name, host
+// and token.
+func savedInConfig(name, host, token string) bool {
+	for _, configured := range config.Get().Arrs {
+		if configured.Name == name && sameArrHost(configured.Host, host) &&
+			tokensEqual(token, strings.TrimSpace(configured.Token)) {
+			return true
+		}
+	}
+	return false
+}
+
+func sameArrHost(a, b string) bool {
+	return strings.TrimRight(strings.TrimSpace(a), "/") == strings.TrimRight(strings.TrimSpace(b), "/")
+}
+
+func tokensEqual(supplied, saved string) bool {
+	return saved != "" && subtle.ConstantTimeCompare([]byte(supplied), []byte(saved)) == 1
+}
+
+// WithCredentials returns a copy of a with host and token replaced, keeping
+// every arr-scoped policy. The stored arr is never mutated in place: other
+// goroutines read it, and a request must not rewrite it before it is trusted.
+func (a *Arr) WithCredentials(host, token string) *Arr {
+	return NewWithOptions(a.Name, host, token, Options{
+		Cleanup:           a.Cleanup,
+		SkipRepair:        a.SkipRepair,
+		DownloadUncached:  a.DownloadUncached,
+		SelectedDebrid:    a.SelectedDebrid,
+		FallbackOnFailure: a.FallbackOnFailure,
+		Source:            a.Source,
+	})
+}
+
+// ResolveCategory returns the stored arr for category or, when none is stored,
+// an unsaved placeholder (source "auto", no credentials) that inherits every
+// arr-scoped policy from a config entry of the same name.
+func (s *Storage) ResolveCategory(category string) *Arr {
+	if a := s.Get(category); a != nil {
+		return a
+	}
+	options := Options{Source: SourceAuto}
+	for _, cfgArr := range config.Get().Arrs {
+		if cfgArr.Name == category {
+			options.Cleanup = cfgArr.Cleanup
+			options.SkipRepair = cfgArr.SkipRepair
+			options.DownloadUncached = cfgArr.DownloadUncached
+			options.SelectedDebrid = cfgArr.SelectedDebrid
+			options.FallbackOnFailure = cfgArr.FallbackOnFailure
+			break
+		}
+	}
+	return NewWithOptions(category, "", "", options)
+}
+
+// AuthenticateClient decides whether a qBittorrent or SABnzbd shim request may
+// proceed, and returns the arr it acts for. shim and remote only label the
+// refusal log line.
+//
+// With auth on, the request passes on the decypharr username and password, the
+// decypharr API token as the password, or a saved arr's host and token as the
+// username and password (MatchCredentials). Nothing is probed over the network
+// and no stored arr is rewritten.
+//
+// With auth off, an arr learned through the shim (source "auto") still picks up
+// a new host and token from the request once that host answers its health
+// probe; an empty-credential poll never touches it.
+func AuthenticateClient(s *Storage, refusals *logger.RateLimitedLogger, shim, remote, category, username, password string) (*Arr, error) {
+	resolved := s.ResolveCategory(category)
+	if !config.Get().UseAuth {
+		return s.discover(resolved, username, password), nil
+	}
+	if config.VerifyAuth(username, password) || config.VerifyToken(password) {
+		return resolved, nil
+	}
+	match := s.MatchCredentials(category, username, password)
+	if match.OK() {
+		if category == "" {
+			// Nothing to resolve: act for the client under its own credentials,
+			// as the shims always have for category-less requests.
+			return NewWithOptions("", username, password, Options{Source: SourceAuto}), nil
+		}
+		return match.Arr, nil
+	}
+	if refusals != nil {
+		// One line per refusal, rate-limited per shim and category. Secrets are
+		// never logged, only whether each part matched.
+		refusals.Rate(shim+"|auth_refused|"+category).Warn().
+			Str("shim", shim).
+			Str("category", category).
+			Str("check", string(match.Check)).
+			Bool("decypharr_credentials_match", false).
+			Bool("username_present", username != "").
+			Bool("password_present", password != "").
+			Bool("host_matches", match.HostMatches).
+			Bool("token_matches", match.TokenMatches).
+			Str("remote", remote).
+			Msg("shim authentication refused")
+	}
+	return nil, fmt.Errorf("unauthorized: invalid credentials")
+}
+
+// discover is the auth-off path of AuthenticateClient.
+func (s *Storage) discover(resolved *Arr, host, token string) *Arr {
+	token = strings.TrimSpace(token)
+	if host == "" || token == "" || resolved.Source != SourceAuto {
+		return resolved
+	}
+	if resolved.Host == host && resolved.Token == token {
+		return resolved
+	}
+	candidate := resolved.WithCredentials(host, token)
+	if candidate.Validate() == nil {
+		s.AddOrUpdate(candidate)
+	}
+	return candidate
 }
 
 func (s *Storage) GetAll() []*Arr {
