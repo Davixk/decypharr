@@ -1,10 +1,13 @@
 package manager
 
 import (
+	"bufio"
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -438,6 +441,88 @@ func TestCaseVariantRowIsProbedNotEntryNotFound(t *testing.T) {
 }
 
 func repairManager(r *Repair) *Manager { return r.manager }
+
+// logLines parses the zerolog JSON lines whose message starts with prefix.
+func logLines(t *testing.T, raw, prefix string) []map[string]any {
+	t.Helper()
+	var out []map[string]any
+	sc := bufio.NewScanner(strings.NewReader(raw))
+	sc.Buffer(make([]byte, 0, 64*1024), 1<<20)
+	for sc.Scan() {
+		var line map[string]any
+		if err := json.Unmarshal(sc.Bytes(), &line); err != nil {
+			continue
+		}
+		if msg, _ := line["message"].(string); strings.HasPrefix(msg, prefix) {
+			out = append(out, line)
+		}
+	}
+	return out
+}
+
+func assertReasonFields(t *testing.T, kind string, line map[string]any, wantFailure string, wantReasons []string) {
+	t.Helper()
+	if got, _ := line["failure_reason"].(string); got != wantFailure {
+		t.Fatalf("%s line failure_reason = %q, want %q: %v", kind, got, wantFailure, line)
+	}
+	raw, ok := line["broken_reasons"].([]any)
+	if !ok {
+		t.Fatalf("%s line has no broken_reasons array: %v", kind, line)
+	}
+	got := make([]string, 0, len(raw))
+	for _, v := range raw {
+		s, _ := v.(string)
+		got = append(got, s)
+	}
+	if !slices.Equal(got, wantReasons) {
+		t.Fatalf("%s line broken_reasons = %v, want %v (sorted, de-duplicated)", kind, got, wantReasons)
+	}
+}
+
+// TestDestructiveLinesCarryReasons: PRUNE (deleted AND failed) and ARR-DELETE
+// lines carry the entry's failure_reason and the de-duplicated broken-file
+// reasons. The health record is dropped on prune, so the line is the only trace.
+func TestDestructiveLinesCarryReasons(t *testing.T) {
+	m, r, arrSrv, buf := newRepairCapFixture(t, 0)
+	seedBrokenEntry(t, m, "logs-a", "LogMovie")
+
+	h := &storage.EntryHealth{
+		EntryName:     "LogMovie",
+		Protocol:      config.ProtocolTorrent,
+		Status:        storage.HealthBroken,
+		FileCount:     3,
+		BrokenCount:   3,
+		FailureReason: "provider_payload_missing",
+		BrokenFiles: []storage.BrokenFile{
+			{EntryName: "LogMovie", FileName: "file.mkv", InfoHash: "logs-a", Reason: "provider_payload_missing",
+				ArrName: "radarr", ArrKind: storage.ArrKindRadarr, MediaID: 555, ArrFileID: 777},
+			{EntryName: "LogMovie", FileName: "extra.mkv", InfoHash: "logs-a", Reason: "provider_payload_missing"},
+			// No row behind this hash, so its DeleteEntry fails: the failure line
+			// must carry the reasons too.
+			{EntryName: "LogMovie", FileName: "ghost.mkv", InfoHash: "logs-ghost", Reason: "debrid_takedown"},
+		},
+	}
+	run := &storage.RepairRun{ID: "run-logs"}
+	var mu sync.Mutex
+	r.actOnDeadEntry(context.Background(), run, &mu, "LogMovie", h, repairActions{prune: true, arrDelete: true}, nil)
+
+	if entryExists(t, m, "logs-a") || arrSrv.deleteCalls() != 1 {
+		t.Fatalf("fixture did not run the destructive path (exists=%v arr deletes=%d)", entryExists(t, m, "logs-a"), arrSrv.deleteCalls())
+	}
+	want := []string{"debrid_takedown", "provider_payload_missing"}
+	out := buf.String()
+	for _, check := range []struct{ kind, prefix string }{
+		{"PRUNE deleted", "PRUNE: deleted dead entry"},
+		{"PRUNE failed", "PRUNE: failed to delete dead entry"},
+		{"ARR-DELETE", "ARR-DELETE: deleted arr file records"},
+	} {
+		lines := logLines(t, out, check.prefix)
+		if len(lines) != 1 {
+			t.Fatalf("%s: found %d lines, want 1; log:\n%s", check.kind, len(lines), out)
+		}
+		assertReasonFields(t, check.kind, lines[0], "provider_payload_missing", want)
+	}
+}
 
 // TestLegacyMetadataGapVerdictIsNeverActedOn: a broken record written by the
 // previous probe (`missing_provider_link`) is still on disk, and FixBroken and

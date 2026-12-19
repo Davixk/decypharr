@@ -14,6 +14,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/puzpuzpuz/xsync/v4"
+	"github.com/rs/zerolog"
 	"golang.org/x/sync/errgroup"
 	"golang.org/x/sync/singleflight"
 
@@ -2264,6 +2265,14 @@ func (r *Repair) arrDeleteDeadEntry(ctx context.Context, run *storage.RepairRun,
 		return
 	}
 
+	// Every ARR-DELETE line carries the verdict it acted on. A deletion whose
+	// reason is not in the log cannot be attributed afterwards.
+	log := r.logger.With().
+		Str("component", "ARR-DELETE").
+		Str("entry", name).
+		Str("failure_reason", h.FailureReason).
+		Strs("broken_reasons", brokenFileReasons(h)).
+		Logger()
 	for arrName, files := range byArr {
 		if ctx != nil && ctx.Err() != nil {
 			return
@@ -2272,13 +2281,13 @@ func (r *Repair) arrDeleteDeadEntry(ctx context.Context, run *storage.RepairRun,
 		if a == nil {
 			continue
 		}
-		if r.repairArrFiles(ctx, run, statsMu, a, files, actions) {
+		if r.repairArrFiles(ctx, run, statsMu, a, files, actions, log) {
 			// Report exactly what was done. The old line asserted all three acts
 			// unconditionally, so it claimed a blocklist and a re-search on runs
 			// that performed neither — and after the split, neither is the
 			// default. A log line that overstates the action is worse than none:
 			// it is the record the operator reasons from afterwards.
-			r.logger.Info().Str("component", "ARR-DELETE").Str("entry", name).Str("arr", arrName).
+			log.Info().Str("arr", arrName).
 				Int("files", len(files)).
 				Bool("blocklisted", actions.wantBlocklist()).
 				Bool("searched", actions.wantSearch()).
@@ -2328,10 +2337,19 @@ func (r *Repair) pruneDeadEntry(name string, h *storage.EntryHealth) bool {
 		return false
 	}
 
+	// Every PRUNE line carries the verdict it acted on. The health record is
+	// dropped on a successful prune, so without this a deletion cannot be
+	// attributed to any reason afterwards.
+	log := r.logger.With().
+		Str("component", "PRUNE").
+		Str("entry", name).
+		Str("failure_reason", h.FailureReason).
+		Strs("broken_reasons", brokenFileReasons(h)).
+		Logger()
 	deleted := false
 	for hash := range hashes {
 		if err := r.manager.DeleteEntry(hash, true); err != nil {
-			r.logger.Warn().Err(err).Str("component", "PRUNE").Str("entry", name).Str("infohash", hash).Msg("PRUNE: failed to delete dead entry decypharr-side")
+			log.Warn().Err(err).Str("infohash", hash).Msg("PRUNE: failed to delete dead entry decypharr-side")
 			continue
 		}
 		deleted = true
@@ -2342,7 +2360,7 @@ func (r *Repair) pruneDeadEntry(name string, h *storage.EntryHealth) bool {
 		// it as a certainty had operators planning around a hazard they had
 		// already fixed, so this now describes only what PRUNE itself does and
 		// leaves the consequence to the arr's own configuration.
-		r.logger.Info().Str("component", "PRUNE").Str("entry", name).Str("infohash", hash).Msg("PRUNE: deleted dead entry decypharr-side (no arr call is made, so any arr symlink is left dangling; whether it is reaped depends on the arr's own dangling-symlink handling)")
+		log.Info().Str("infohash", hash).Msg("PRUNE: deleted dead entry decypharr-side (no arr call is made, so any arr symlink is left dangling; whether it is reaped depends on the arr's own dangling-symlink handling)")
 	}
 	if !deleted {
 		return false
@@ -2384,7 +2402,7 @@ func (r *Repair) pruneDeadEntry(name string, h *storage.EntryHealth) bool {
 // bytes-unavailable cleanup wrote a permanent global ban for a transient,
 // provider-scoped fact, recorded in the arr as "Manually marked as failed" with
 // no reason attached and therefore unauditable afterwards.
-func (r *Repair) repairArrFiles(ctx context.Context, run *storage.RepairRun, statsMu *sync.Mutex, a *arr.Arr, files []arr.ContentFile, actions repairActions) bool {
+func (r *Repair) repairArrFiles(ctx context.Context, run *storage.RepairRun, statsMu *sync.Mutex, a *arr.Arr, files []arr.ContentFile, actions repairActions, log zerolog.Logger) bool {
 	// Resolve grab-history ids up front — only needed for blocklisting, and only
 	// worth the API calls when blocklisting is actually on. Deduped per arr: a
 	// season-pack grab covers multiple broken files but needs one failed POST.
@@ -2416,7 +2434,7 @@ func (r *Repair) repairArrFiles(ctx context.Context, run *storage.RepairRun, sta
 	// Clearing the EpisodeFile/MovieFile rows first also keeps any subsequent
 	// search from being rejected by upgrade-only quality logic.
 	if err := a.DeleteFiles(ctx, files); err != nil {
-		r.logger.Warn().Err(err).Str("arr", a.Name).Msg("ARR-DELETE: DeleteFiles failed")
+		log.Warn().Err(err).Str("arr", a.Name).Msg("ARR-DELETE: DeleteFiles failed")
 		statsMu.Lock()
 		// ArrDeleteFailed, not RepairFailed: this is an arr-side ARR-DELETE delete
 		// that errored, which is a different event from a REPAIR (re-acquire)
@@ -2436,7 +2454,7 @@ func (r *Repair) repairArrFiles(ctx context.Context, run *storage.RepairRun, sta
 			break
 		}
 		if err := a.MarkHistoryFailed(id); err != nil {
-			r.logger.Warn().Err(err).Str("arr", a.Name).Int("history_id", id).Msg("ARR-DELETE: MarkHistoryFailed failed")
+			log.Warn().Err(err).Str("arr", a.Name).Int("history_id", id).Msg("ARR-DELETE: MarkHistoryFailed failed")
 			continue
 		}
 		blocklisted++
@@ -2451,7 +2469,7 @@ func (r *Repair) repairArrFiles(ctx context.Context, run *storage.RepairRun, sta
 	searched := 0
 	if actions.wantSearch() && len(files) > 0 {
 		if err := a.SearchMissing(ctx, files); err != nil {
-			r.logger.Warn().Err(err).Str("arr", a.Name).Msg("ARR-DELETE: SearchMissing failed")
+			log.Warn().Err(err).Str("arr", a.Name).Msg("ARR-DELETE: SearchMissing failed")
 		} else {
 			searched = len(files)
 		}
