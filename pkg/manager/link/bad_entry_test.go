@@ -38,12 +38,12 @@ func (c *countingClient) GetTorrent(string) (*debridTypes.Torrent, error) {
 	return nil, nil
 }
 
-func newLinkService(t *testing.T, client *countingClient, repairer EntryRepairer, saver EntrySaver) *Service {
+func newLinkService(t *testing.T, client *countingClient, repairer EntryRepairer, badMarker EntryBadMarker) *Service {
 	t.Helper()
-	return newLinkServiceWith(t, client, repairer, nil, saver, nil)
+	return newLinkServiceWith(t, client, repairer, nil, badMarker, nil)
 }
 
-func newLinkServiceWith(t *testing.T, client *countingClient, repairer EntryRepairer, reacquirer EntryReacquirer, saver EntrySaver, pruner EntryPruner) *Service {
+func newLinkServiceWith(t *testing.T, client *countingClient, repairer EntryRepairer, reacquirer EntryReacquirer, badMarker EntryBadMarker, pruner EntryPruner) *Service {
 	t.Helper()
 	config.SetConfigPath(t.TempDir())
 	clients := xsync.NewMap[string, debrid.Client]()
@@ -52,7 +52,7 @@ func newLinkServiceWith(t *testing.T, client *countingClient, repairer EntryRepa
 	// they keep asserting the SAME semantics they always did — but they now
 	// assert them through the bounded/detached resolution path that production
 	// uses, not the disabled escape hatch.
-	return New(clients, nil, repairer, reacquirer, saver, pruner, http.DefaultClient, 0, func() time.Duration { return 30 * time.Second }, zerolog.Nop())
+	return New(clients, nil, repairer, reacquirer, badMarker, nil, pruner, http.DefaultClient, 0, func() time.Duration { return 30 * time.Second }, zerolog.Nop())
 }
 
 // TestBadEntryReadReturnsPermanentGoneWithoutProviderCalls covers FIX X and
