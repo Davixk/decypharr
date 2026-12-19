@@ -586,8 +586,10 @@ func (s *Server) handleGetConfig(w http.ResponseWriter, r *http.Request) {
 	// Create response with API token info
 	type ConfigResponse struct {
 		*config.Config
-		APIToken     string `json:"api_token,omitempty"`
-		AuthUsername string `json:"auth_username,omitempty"`
+		// Shadows Config.SessionSecret so the signing key is never sent.
+		SessionSecret string `json:"session_secret,omitempty"`
+		APIToken      string `json:"api_token,omitempty"`
+		AuthUsername  string `json:"auth_username,omitempty"`
 	}
 
 	response := &ConfigResponse{Config: cfg}
@@ -685,6 +687,9 @@ func (s *Server) applyConfigUpdate(w http.ResponseWriter, r *http.Request, mode 
 
 	// Preserve fields that shouldn't be overwritten by frontend
 	newConfig.Auth = currentConfig.GetAuth()
+	// The session secret is never sent to the frontend, so a submitted config
+	// never carries it; and it must never be settable through this endpoint.
+	newConfig.SessionSecret = currentConfig.SessionSecret
 	// The frontend config form doesn't include use_auth or enable_webdav_auth,
 	// so they would be zero-valued (false) in the decoded payload. Preserve
 	// them from the live config so auth isn't silently disabled on every save.
