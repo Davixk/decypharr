@@ -1043,6 +1043,13 @@ func isDeadContentVerdict(err error) bool {
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return false
 	}
+	// The provider holds the torrent and our link-to-file mapping is what's
+	// wrong (realdebrid.go: a link resolving to a different file). That is a
+	// verdict about OUR bookkeeping, never the content, so it must never reach
+	// a destructive outcome, whatever else the error wraps.
+	if errors.Is(err, debridTypes.ErrProviderFileMappingMismatch) {
+		return false
+	}
 	// A usenet 430 or an article that decoded to no payload at all.
 	if nntp.IsContentMissingError(err) {
 		return true
@@ -1526,6 +1533,13 @@ func (r *Repair) probeTorrentFileByUnrestrict(ctx context.Context, entry *storag
 		return r.verifyPayload(ctx, res, "provider", func(probeCtx context.Context) (int64, error) {
 			return r.readPayloadFromURL(probeCtx, entry, file, name, downloadLink.DownloadLink)
 		})
+	}
+	// Checked FIRST, before any branch that can condemn: the provider holds the
+	// torrent and only our link-to-file mapping failed. Inconclusive, with its
+	// own reason so it's visible in health and on PRUNE/ARR-DELETE lines.
+	if errors.Is(err, debridTypes.ErrProviderFileMappingMismatch) {
+		res.reason = "provider_file_mapping_mismatch"
+		return res
 	}
 	// A confirmed legal takedown is a statement about the CONTENT, so it is the
 	// one refusal here that may condemn a file. It used to fall through to
