@@ -406,6 +406,10 @@ func refusalReason(err error) string {
 		// class that got here is a bug, and the message says so rather than
 		// pretending the release was at fault.
 		return "refused: a provider capacity limit reached the refusal path, which should have been held instead — please report this"
+	case errors.Is(err, ErrProviderClosed):
+		// Only ever joined when closure is the reason NOTHING was tried (see
+		// SendToDebrid), so this cannot mask another provider's real refusal.
+		return "refused: the provider this add would use is closed to new placements (accept_new_placements=false) — an operator setting, not a problem with the release"
 	}
 
 	// Below here there is no sentinel to match, so the text is the only

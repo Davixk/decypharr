@@ -97,20 +97,32 @@ func (s *Server) handleSwitchProvider(w http.ResponseWriter, r *http.Request) {
 	// request by design, and a client hanging up must not abandon it halfway.
 	job, err := s.manager.SwitchTorrent(s.manager.Context(), hash, req.Target, req.KeepOld, false)
 	if err != nil {
-		switch {
-		case errors.Is(err, storage.ErrEntryNotFound):
+		if errors.Is(err, storage.ErrEntryNotFound) {
 			_, twins, _ := s.manager.EntryPlacements(hash)
 			writePlacementLookupError(w, hash, twins, err)
-		case errors.Is(err, storage.ErrAlreadyOnDebrid):
-			http.Error(w, err.Error(), http.StatusConflict)
-		case errors.Is(err, manager.ErrSwitchTargetUnknown), errors.Is(err, manager.ErrSwitchUnsupported):
-			http.Error(w, err.Error(), http.StatusBadRequest)
-		default:
-			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
 		}
+		http.Error(w, err.Error(), switchRefusalStatus(err))
 		return
 	}
 	utils.JSONResponse(w, job, http.StatusAccepted)
+}
+
+// switchRefusalStatus maps a SwitchTorrent refusal to the status the switch
+// route answers with. Separate from the handler only so the mapping can be
+// pinned without a real manager, which no server test can build.
+func switchRefusalStatus(err error) int {
+	switch {
+	case errors.Is(err, storage.ErrAlreadyOnDebrid),
+		// The target exists but its accept_new_placements is false: a conflict
+		// with the provider's current state, not a malformed request.
+		errors.Is(err, manager.ErrSwitchTargetClosed):
+		return http.StatusConflict
+	case errors.Is(err, manager.ErrSwitchTargetUnknown), errors.Is(err, manager.ErrSwitchUnsupported):
+		return http.StatusBadRequest
+	default:
+		return http.StatusInternalServerError
+	}
 }
 
 // handleGetMigration serves GET /api/migrations/{id}.

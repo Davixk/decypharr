@@ -21,6 +21,9 @@ type DebridClientInfo struct {
 	Provider         string `json:"provider"`
 	DownloadUncached bool   `json:"download_uncached"`
 	MinimumFreeSlot  int    `json:"minimum_free_slot"`
+	// AcceptNewPlacements is resolved from the LIVE config, not the client's
+	// captured copy, so it reports a hot toggle the moment it is saved.
+	AcceptNewPlacements bool `json:"accept_new_placements"`
 }
 
 // DebridChainDiagnosis reports the provider chain a torrent add would actually
@@ -45,6 +48,13 @@ type DebridChainDiagnosis struct {
 	// than one client is registered, a true here means provider selection
 	// silently narrowed the chain.
 	ChainIsSingleProvider bool `json:"chain_is_single_provider"`
+	// SelectedClosed: the selected provider is registered but closed to new
+	// placements, so it is not in Chain. With fallback off the chain is empty
+	// and every add for this arr is refused.
+	SelectedClosed bool `json:"selected_closed"`
+	// Closed lists registered providers left out of Chain because their
+	// accept_new_placements is false. They still serve what they hold.
+	Closed []string `json:"closed_to_new_placements"`
 }
 
 // RegisteredDebridClients lists the clients the manager actually holds.
@@ -63,6 +73,8 @@ func (m *Manager) RegisteredDebridClients() []DebridClientInfo {
 			Provider:         dc.Provider,
 			DownloadUncached: dc.DownloadsUncached(),
 			MinimumFreeSlot:  dc.MinimumFreeSlot,
+
+			AcceptNewPlacements: m.acceptsNewPlacements(dc.Name),
 		})
 	}
 	return infos
@@ -76,6 +88,7 @@ func (m *Manager) DiagnoseDebridChain(arrName string) *DebridChainDiagnosis {
 		Arr:            arrName,
 		Registered:     m.RegisteredDebridClients(),
 		ConfiguredOnly: []string{},
+		Closed:         []string{},
 		Chain:          []string{},
 	}
 	diagnosis.RegisteredCount = len(diagnosis.Registered)
@@ -99,9 +112,11 @@ func (m *Manager) DiagnoseDebridChain(arrName string) *DebridChainDiagnosis {
 
 	// The same call the add path makes, so this cannot report a chain the real
 	// code would not build.
-	clients, selectedFound := m.debridClientsForRequest(diagnosis.SelectedDebrid, diagnosis.FallbackOnFailure)
-	diagnosis.SelectedFound = selectedFound
-	for _, client := range clients {
+	chain := m.debridClientsForRequest(diagnosis.SelectedDebrid, diagnosis.FallbackOnFailure)
+	diagnosis.SelectedFound = chain.selectedFound
+	diagnosis.SelectedClosed = chain.selectedClosed
+	diagnosis.Closed = append(diagnosis.Closed, chain.closed...)
+	for _, client := range chain.clients {
 		dc := client.Config()
 		name := dc.Name
 		if name == "" {

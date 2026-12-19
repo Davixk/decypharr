@@ -907,10 +907,22 @@ func (m *Manager) SendToDebrid(ctx context.Context, importRequest *ImportRequest
 		ctx = context.Background()
 	}
 
-	clients, selectedFound := m.debridClientsForRequest(importRequest.SelectedDebrid, importRequest.FallbackOnFailure)
+	chain := m.debridClientsForRequest(importRequest.SelectedDebrid, importRequest.FallbackOnFailure)
+	clients := chain.clients
 	errs := make([]error, 0, len(clients)+1)
-	if importRequest.SelectedDebrid != "" && !selectedFound {
+	if importRequest.SelectedDebrid != "" && !chain.selectedFound {
 		errs = append(errs, fmt.Errorf("provider %q is not configured", importRequest.SelectedDebrid))
+	}
+	// A closed provider is named in the error only when it is WHY nothing could
+	// be tried. With fallback on, the chain simply walks the open providers and
+	// their own refusals are the accurate reason.
+	if len(clients) == 0 && len(errs) == 0 && len(chain.closed) > 0 {
+		if chain.selectedClosed {
+			errs = append(errs, fmt.Errorf("provider %q is %w", importRequest.SelectedDebrid, ErrProviderClosed))
+		} else {
+			errs = append(errs, fmt.Errorf("every registered provider (%s) is %w",
+				strings.Join(chain.closed, ", "), ErrProviderClosed))
+		}
 	}
 	if len(clients) == 0 {
 		if len(errs) == 0 {
@@ -1188,10 +1200,68 @@ func (m *Manager) SendToDebrid(ctx context.Context, importRequest *ImportRequest
 	return nil, joinDebridErrors(errs)
 }
 
-func (m *Manager) debridClientsForRequest(selected string, fallbackOnFailure bool) ([]common.Client, bool) {
-	clients := m.FilterDebrid(func(common.Client) bool { return true })
+// ErrProviderClosed reports a provider whose accept_new_placements is false: it
+// still serves everything it holds, but nothing may create a new item on it.
+var ErrProviderClosed = errors.New("closed to new placements")
+
+// acceptsNewPlacements is the ONE gate every placement-creating path asks.
+//
+// It reads the live config singleton, never client.Config(): a client captures
+// its config.Debrid at construction, and accept_new_placements is a HOT field,
+// so the client's copy is whatever was true at the last restart. m.config is
+// the config.Get() pointer, which ApplyRuntime rewrites in place.
+//
+// Only CREATION asks this. Streaming, link minting, refresh and placement drops
+// never do — a closed provider is not an absent one.
+func (m *Manager) acceptsNewPlacements(name string) bool {
+	return m.config.AcceptsNewPlacements(name)
+}
+
+// providerChain is the provider order an add will walk, plus why it came out
+// that way.
+type providerChain struct {
+	clients []common.Client
+	// selectedFound: the arr's selected provider is registered (open or not).
+	selectedFound bool
+	// selectedClosed: the selected provider is registered but closed to new
+	// placements, so it was left out of the chain.
+	selectedClosed bool
+	// closed lists every registered provider left out because it is closed.
+	closed []string
+}
+
+func (m *Manager) debridClientsForRequest(selected string, fallbackOnFailure bool) providerChain {
+	registered := m.FilterDebrid(func(common.Client) bool { return true })
+
+	// A closed provider is dropped HERE, before selection, so no ordering below
+	// can put it back: with fallback on it is simply not in the chain, and an
+	// arr pinned to it with fallback off gets an empty chain — the same clean
+	// refusal as a pinned provider that is not configured at all.
+	chain := providerChain{}
+	clients := make([]common.Client, 0, len(registered))
+	for _, client := range registered {
+		name := client.Config().Name
+		if !m.acceptsNewPlacements(name) {
+			chain.closed = append(chain.closed, name)
+			if name == selected {
+				chain.selectedFound = true
+				chain.selectedClosed = true
+			}
+			continue
+		}
+		clients = append(clients, client)
+	}
+
 	if selected == "" {
-		return clients, true
+		chain.clients = clients
+		chain.selectedFound = true
+		return chain
+	}
+	if chain.selectedClosed {
+		if fallbackOnFailure {
+			chain.clients = clients
+		}
+		return chain
 	}
 
 	selectedIndex := -1
@@ -1203,19 +1273,22 @@ func (m *Manager) debridClientsForRequest(selected string, fallbackOnFailure boo
 	}
 	if selectedIndex == -1 {
 		if fallbackOnFailure {
-			return clients, false
+			chain.clients = clients
 		}
-		return nil, false
+		return chain
 	}
+	chain.selectedFound = true
 	if !fallbackOnFailure {
-		return []common.Client{clients[selectedIndex]}, true
+		chain.clients = []common.Client{clients[selectedIndex]}
+		return chain
 	}
 
 	ordered := make([]common.Client, 0, len(clients))
 	ordered = append(ordered, clients[selectedIndex])
 	ordered = append(ordered, clients[:selectedIndex]...)
 	ordered = append(ordered, clients[selectedIndex+1:]...)
-	return ordered, true
+	chain.clients = ordered
+	return chain
 }
 
 func newDebridAttempt(importRequest *ImportRequest, downloadUncached bool) *debridTypes.Torrent {
