@@ -387,17 +387,17 @@ func (m *Manager) initLinkService() {
 	m.linkService = link.New(
 		m.clients,
 		m.refreshTorrent,
-		m.ReinsertEntry,
-		m.ReacquireEntryElsewhere,
+		link.Repairer(m.ReinsertEntry),
+		link.Reacquirer(m.ReacquireEntryElsewhere),
 		// Bad-marker: only ever reached from a confirmed content verdict.
-		m.persistLinkEntryBad,
+		link.BadMarker(m.persistLinkEntryBad),
 		// Link persister: writes a refreshed provider link and nothing else.
 		// It must never be the bad-marker; a link refresh is not a verdict.
 		m.persistLinkRefresh,
 		// Behind the live-prune budget, same as the usenet dead-article path.
 		// Both are irreversible deletions driven by one provider's word on a
 		// single read, with no run boundary to cap them.
-		m.pruneDeadEntryLive,
+		link.Pruner(m.pruneDeadEntryLive),
 		m.streamClient,
 		m.config.Retries,
 		// Passed as a function, not a value: the ceiling is resolved per call so

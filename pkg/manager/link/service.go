@@ -42,14 +42,42 @@ var (
 // snapshot. Implementations must reject a delete/re-add replacement rather
 // than applying an old provider response to it.
 type EntryRefresher func(expected *storage.Entry) (*storage.Entry, error)
-type EntryRepairer func(ctx context.Context, entry *storage.Entry) error
+
+// 🔴 THE SAME-SHAPED HOOKS ARE WRAPPED SO THAT NO POSITIONAL SWAP IN New COMPILES.
+//
+// New takes its hooks positionally, and several of them share a signature:
+// repairer/reacquirer are func(ctx, *Entry) error, bad-marker/pruner are
+// func(*Entry) error. Distinct NAMED func types do not stop a swap: a method
+// value such as m.persistLinkEntryBad has an unnamed func type, which Go assigns
+// to any named func type with the same underlying signature. That is exactly
+// how a link refresh came to be persisted through the bad-marker. Wrapping each
+// in its own struct makes the role part of the type, so the caller has to name
+// it (link.Pruner(m.pruneDeadEntryLive)) and a transposed argument fails to
+// compile. The zero value means "not wired".
+
+// EntryRepairer re-inserts an entry (the transient re-insertion recovery).
+type EntryRepairer struct {
+	fn func(ctx context.Context, entry *storage.Entry) error
+}
+
+// Repairer wraps fn as the re-insertion hook.
+func Repairer(fn func(ctx context.Context, entry *storage.Entry) error) EntryRepairer {
+	return EntryRepairer{fn: fn}
+}
 
 // EntryBadMarker durably condemns an entry (sets and persists Bad). It is called
 // from exactly one place, markEntryBad, and only on an unambiguous content
 // verdict. It is NOT a general-purpose saver: in production it is wired to
 // persistLinkEntryBad, which writes Bad = true and nothing else, so any caller
 // using it to "save" something else condemns the entry instead.
-type EntryBadMarker func(entry *storage.Entry) error
+type EntryBadMarker struct {
+	fn func(entry *storage.Entry) error
+}
+
+// BadMarker wraps fn as the bad-marking hook.
+func BadMarker(fn func(entry *storage.Entry) error) EntryBadMarker {
+	return EntryBadMarker{fn: fn}
+}
 
 // EntryLinkPersister writes back the provider file link (Link and Id) for one
 // file of one placement after the link service re-read it from the provider. It
@@ -57,7 +85,7 @@ type EntryBadMarker func(entry *storage.Entry) error
 //
 // Its signature differs from EntryBadMarker on purpose: the two used to share
 // one hook, and that is how a link refresh came to mark live entries Bad.
-// Distinct signatures make a miswire in New a compile error.
+// Its distinct signature makes a miswire in New a compile error.
 type EntryLinkPersister func(entry *storage.Entry, provider, filename string) error
 
 // EntryReacquirer re-inserts an entry on providers OTHER than the one it is
@@ -71,7 +99,14 @@ type EntryLinkPersister func(entry *storage.Entry, provider, filename string) er
 // content — a takedown is provider-scoped — and asking them once is the
 // difference between correctly parking dead content and destroying content that
 // was fine somewhere else.
-type EntryReacquirer func(ctx context.Context, entry *storage.Entry) error
+type EntryReacquirer struct {
+	fn func(ctx context.Context, entry *storage.Entry) error
+}
+
+// Reacquirer wraps fn as the cross-provider re-acquire hook.
+func Reacquirer(fn func(ctx context.Context, entry *storage.Entry) error) EntryReacquirer {
+	return EntryReacquirer{fn: fn}
+}
 
 // EntryPruner removes an entry decypharr-side. It is the SAME operation the
 // repair sweep's PRUNE component performs, wired here so a confirmed takedown
@@ -81,7 +116,14 @@ type EntryReacquirer func(ctx context.Context, entry *storage.Entry) error
 // stops listing the content, the library symlink dangles, and the arr discovers
 // that for itself on its next disk scan. That is the whole mechanism, and
 // reaching into an arr API to hurry it along is not part of it.
-type EntryPruner func(entry *storage.Entry) error
+type EntryPruner struct {
+	fn func(entry *storage.Entry) error
+}
+
+// Pruner wraps fn as the decypharr-side prune hook.
+func Pruner(fn func(entry *storage.Entry) error) EntryPruner {
+	return EntryPruner{fn: fn}
+}
 
 // Service handles download link fetching and validation.
 // It uses the account-level cache for storing links and only tracks validation state.
@@ -433,7 +475,7 @@ func (s *Service) handleBadLink(ctx context.Context, err error, entry *storage.E
 		return emptyDownloadLink, fmt.Errorf("%w: entry %s file %s still unresolvable (%s) after %d re-insertion attempts",
 			customerror.HosterUnavailableError, entry.GetFolder(), filename, reason, attempt)
 	}
-	if repairErr := s.repairer(ctx, entry); repairErr != nil {
+	if repairErr := s.repairer.fn(ctx, entry); repairErr != nil {
 		return emptyDownloadLink, repairErr
 	}
 
@@ -502,8 +544,8 @@ func (s *Service) handleTakedown(ctx context.Context, err error, entry *storage.
 	// Ask the OTHER debrids once. attempt bounds this the same way it bounds the
 	// transient re-insertion loop, so a takedown on every configured provider
 	// cannot turn into an unbounded cascade.
-	if s.reacquirer != nil && attempt < MaxReinsertionAttempt {
-		if reacquireErr := s.reacquirer(ctx, entry); reacquireErr != nil {
+	if s.reacquirer.fn != nil && attempt < MaxReinsertionAttempt {
+		if reacquireErr := s.reacquirer.fn(ctx, entry); reacquireErr != nil {
 			s.logger.Debug().Err(reacquireErr).
 				Str("infohash", entry.InfoHash).
 				Msg("No other debrid could re-acquire content taken down on the active provider")
@@ -570,13 +612,13 @@ func (s *Service) condemnTakenDownEntry(entry *storage.Entry, filename string, d
 				"library symlink keeps resolving; enable PRUNE to have the entry removed and the arr re-search it")
 		return
 	}
-	if s.pruner == nil {
+	if s.pruner.fn == nil {
 		s.logger.Warn().
 			Str("infohash", entry.InfoHash).
 			Msg("Content is confirmed taken down but no pruner is wired; entry left in place")
 		return
 	}
-	if pruneErr := s.pruner(entry); pruneErr != nil {
+	if pruneErr := s.pruner.fn(entry); pruneErr != nil {
 		s.logger.Warn().Err(pruneErr).
 			Str("component", "PRUNE").
 			Str("infohash", entry.InfoHash).
@@ -603,8 +645,8 @@ func (s *Service) condemnTakenDownEntry(entry *storage.Entry, filename string, d
 // for setting it is a provider stating the content itself is gone.
 func (s *Service) markEntryBad(entry *storage.Entry, filename string, attempt int, reason string) {
 	entry.Bad = true
-	if s.badMarker != nil {
-		if err := s.badMarker(entry); err != nil {
+	if s.badMarker.fn != nil {
+		if err := s.badMarker.fn(entry); err != nil {
 			s.logger.Warn().
 				Err(err).
 				Str("infohash", entry.InfoHash).
