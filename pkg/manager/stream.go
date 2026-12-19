@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/sirrobot01/decypharr/internal/config"
 	"github.com/sirrobot01/decypharr/internal/customerror"
@@ -540,6 +541,32 @@ func newHTTPStreamPlan(file *storage.File, start, end int64, rangeRequested bool
 
 // streamHTTP handles streaming for torrent files via HTTP.
 func (m *Manager) streamHTTP(ctx context.Context, torrent *storage.Entry, filename string, start, end int64, rangeRequested bool, writer io.Writer, onReady StreamReadyFunc) error {
+	return m.streamHTTPWith(ctx, torrent, filename, start, end, rangeRequested, writer, onReady, m.streamHTTPURL)
+}
+
+// httpURLStreamer is the byte transfer behind streamHTTP (streamHTTPURL in
+// production). It is a parameter only so the "refused after bytes were
+// delivered" guard can be exercised: a real HTTP status always precedes the
+// body, so no real server can produce that ordering.
+type httpURLStreamer func(ctx context.Context, url, provider string, file *storage.File, filename string, start, end int64, rangeRequested bool, writer io.Writer, onReady StreamReadyFunc) error
+
+// streamHTTPWith resolves a link and streams it, replacing the link once if
+// the CDN refuses it under us.
+//
+// 🔴 A URL THAT DIES AFTER VALIDATION USED TO STAY DEAD UNTIL RESTART. The link
+// service validated it, memoised the success, and the account cache kept serving
+// it; when the CDN later refused it, this function returned the error and
+// cleared nothing, so every subsequent read got the same URL and the same 404.
+//
+// Now a 404/403 from the CDN invalidates that URL in both caches. If nothing has
+// reached the client yet (no header committed, no byte written), the read is
+// retried ONCE with a freshly resolved link, transparently. Once anything has
+// been delivered a retry could corrupt the response, so the error stands and
+// only the invalidation happens: the client's next request re-mints.
+//
+// 410 is untouched: it remains the one upstream status treated as a dead
+// verdict (resolveHTTPStreamResponse), and it is never retried here.
+func (m *Manager) streamHTTPWith(ctx context.Context, torrent *storage.Entry, filename string, start, end int64, rangeRequested bool, writer io.Writer, onReady StreamReadyFunc, stream httpURLStreamer) error {
 	file, ok := torrent.Files[filename]
 	if !ok {
 		return fmt.Errorf("file not found in entry: %s", filename)
@@ -550,7 +577,95 @@ func (m *Manager) streamHTTP(ctx context.Context, torrent *storage.Entry, filena
 	if err != nil {
 		return fmt.Errorf("failed to get download link: %w", err)
 	}
-	return m.streamHTTPURL(ctx, downloadLink.DownloadLink, torrent.ActiveProvider, file, filename, start, end, rangeRequested, writer, onReady)
+
+	const maxLinkRefusalRetries = 1
+	for attempt := 0; ; attempt++ {
+		delivery := &deliveryTracker{Writer: writer}
+		ready := onReady
+		if onReady != nil {
+			ready = func(meta *StreamMetadata) error {
+				delivery.started.Store(true)
+				return onReady(meta)
+			}
+		}
+		streamErr := stream(ctx, downloadLink.DownloadLink, torrent.ActiveProvider, file, filename, start, end, rangeRequested, delivery, ready)
+		status, refused := upstreamLinkRefusal(streamErr)
+		if !refused {
+			return streamErr
+		}
+
+		m.linkService.Invalidate(downloadLink)
+		if delivery.started.Load() || attempt >= maxLinkRefusalRetries || ctx.Err() != nil {
+			m.logger.Warn().
+				Str("provider", torrent.ActiveProvider).
+				Str("infohash", torrent.InfoHash).
+				Str("file", filename).
+				Int("status", status).
+				Bool("delivered", delivery.started.Load()).
+				Msg("Upstream refused the download link; invalidated it so the next read re-mints")
+			return streamErr
+		}
+
+		m.logger.Info().
+			Str("provider", torrent.ActiveProvider).
+			Str("infohash", torrent.InfoHash).
+			Str("file", filename).
+			Int("status", status).
+			Msg("Upstream refused a validated download link before the first byte; re-minting and retrying once")
+		downloadLink, err = m.linkService.GetLink(ctx, torrent, filename)
+		if err != nil {
+			return fmt.Errorf("failed to get download link: %w", err)
+		}
+	}
+}
+
+// deliveryTracker records whether anything reached the client: a committed
+// header (set by the onReady wrapper) or a written byte.
+type deliveryTracker struct {
+	io.Writer
+	started atomic.Bool
+}
+
+func (d *deliveryTracker) Write(p []byte) (int, error) {
+	n, err := d.Writer.Write(p)
+	if n > 0 {
+		d.started.Store(true)
+	}
+	return n, err
+}
+
+// upstreamStatusError is a non-success upstream HTTP status the streamer
+// refused to serve from. It keeps the status so callers can tell "the CDN
+// refused this URL" (404/403: expired or rotated, re-mint) from everything else.
+type upstreamStatusError struct {
+	status int
+	err    error
+}
+
+func (e *upstreamStatusError) Error() string { return e.err.Error() }
+func (e *upstreamStatusError) Unwrap() error { return e.err }
+
+// upstreamLinkRefusal reports whether err is the CDN refusing the URL itself
+// with 404 or 403, and which status it was. Debrid CDNs answer both for links
+// that are merely expired or rotated, so this means "re-mint", never "dead".
+func upstreamLinkRefusal(err error) (int, bool) {
+	if err == nil {
+		return 0, false
+	}
+	var streamErr StreamError
+	if errors.As(err, &streamErr) {
+		err = streamErr.Err
+	}
+	var statusErr *upstreamStatusError
+	if !errors.As(err, &statusErr) {
+		return 0, false
+	}
+	switch statusErr.status {
+	case http.StatusNotFound, http.StatusForbidden:
+		return statusErr.status, true
+	default:
+		return statusErr.status, false
+	}
 }
 
 // streamRangeIgnoredMaxDiscard bounds how many upstream bytes may be discarded
@@ -605,7 +720,7 @@ func (m *Manager) streamHTTPURL(ctx context.Context, url, provider string, file 
 
 	discardPrefix, responseErr := m.resolveHTTPStreamResponse(resp, plan, expectedLen, provider, filename)
 	if responseErr != nil {
-		// A definitive dead status (404/410) is classified by
+		// A definitive dead status (410 only) is classified by
 		// resolveHTTPStreamResponse as a permanent *customerror.Error. Surface it
 		// unwrapped (only marked unrecoverable) so errors.As in the WebDAV layer
 		// still maps it to 410 Gone; everything else keeps the historical
@@ -782,9 +897,9 @@ func (m *Manager) resolveHTTPStreamResponse(resp *http.Response, plan httpStream
 			Int64("discard", discardPrefix).
 			Msg("Upstream ignored Range request; serving the requested window from the full response")
 	case plan.upstreamRequested:
-		return 0, fmt.Errorf("unexpected HTTP status %d for ranged request", resp.StatusCode)
+		return 0, &upstreamStatusError{status: resp.StatusCode, err: fmt.Errorf("unexpected HTTP status %d for ranged request", resp.StatusCode)}
 	case resp.StatusCode != http.StatusOK:
-		return 0, fmt.Errorf("unexpected HTTP status %d for full request", resp.StatusCode)
+		return 0, &upstreamStatusError{status: resp.StatusCode, err: fmt.Errorf("unexpected HTTP status %d for full request", resp.StatusCode)}
 	}
 	if discardPrefix == 0 && resp.ContentLength >= 0 && resp.ContentLength != expectedLen {
 		m.logger.Warn().
