@@ -33,6 +33,9 @@ var (
 	BlockEnd    = byte(0x7B)
 
 	// FlagDirectory Header flags
+	FlagSplitBefore    = 0x01
+	FlagSplitAfter     = 0x02
+	FlagEncrypted      = 0x04
 	FlagDirectory      = 0xE0
 	FlagHasHighSize    = 0x100
 	FlagHasUnicodeName = 0x200
@@ -47,7 +50,45 @@ var (
 	ErrRangeRequestsNotSupported    = errors.New("server does not support range requests")
 	ErrCompressionNotSupported      = errors.New("compression method not supported")
 	ErrDirectoryExtractNotSupported = errors.New("directory extract not supported")
+	ErrEncryptedNotSupported        = errors.New("encrypted entry not supported")
+	ErrSplitNotSupported            = errors.New("entry split across volumes not supported")
+	ErrSizeMismatch                 = errors.New("stored entry packed size differs from unpacked size")
 )
+
+// MethodStore is the RAR4 "store" compression method: the packed bytes ARE the
+// file's bytes.
+const MethodStore = byte(0x30)
+
+// Streamable reports whether the entry's ByteRange holds the file's own bytes,
+// so it can be served straight out of the archive. nil means yes.
+//
+// 🔴 THIS IS THE ONLY THING STANDING BETWEEN A BYTE RANGE AND GARBAGE.
+//
+// A ByteRange is just "these bytes of the archive". Measured against real RAR4
+// fixtures, every one of these used to map without complaint:
+//
+//	compressed (-m5, method 0x35)  Size 26292, range 683 bytes: deflated noise
+//	solid (-s)                     same, and the dictionary spans entries
+//	data-encrypted (-p)            method 0x30, range holds ciphertext
+//	multi-volume part (-v)         Size 26292, range 8111 bytes: truncated
+//
+// and each would have been served to a player as if it were the file. Refusing
+// here sends the caller to its fallback instead.
+func (f *File) Streamable() error {
+	switch {
+	case f.IsDirectory:
+		return ErrDirectoryExtractNotSupported
+	case f.Encrypted:
+		return ErrEncryptedNotSupported
+	case f.SplitBefore || f.SplitAfter:
+		return ErrSplitNotSupported
+	case f.Method != MethodStore:
+		return fmt.Errorf("%w: method 0x%02x", ErrCompressionNotSupported, f.Method)
+	case f.CompressedSize != f.Size:
+		return fmt.Errorf("%w: packed %d, unpacked %d", ErrSizeMismatch, f.CompressedSize, f.Size)
+	}
+	return nil
+}
 
 // Name returns the base filename of the file
 func (f *File) Name() string {
@@ -229,7 +270,13 @@ func NewReader(url string) (*Reader, error) {
 	if err != nil {
 		return nil, err
 	}
+	return NewReaderAt(file)
+}
 
+// NewReaderAt creates a RAR3 reader over any random-access source. NewReader
+// wraps it with an HTTP range reader; tests and offline inspection hand it
+// bytes directly, so they exercise the exact parsing production uses.
+func NewReaderAt(file io.ReaderAt) (*Reader, error) {
 	reader := &Reader{
 		File:      file,
 		ChunkSize: HttpChunkSize,
@@ -622,6 +669,9 @@ func (r *Reader) parseFileHeader(headerData []byte, position int64) (*File, erro
 		IsDirectory:    isDirectory,
 		DataOffset:     dataOffset,
 		NextOffset:     nextOffset,
+		Encrypted:      headFlags&FlagEncrypted != 0,
+		SplitBefore:    headFlags&FlagSplitBefore != 0,
+		SplitAfter:     headFlags&FlagSplitAfter != 0,
 	}, nil
 }
 
@@ -639,13 +689,8 @@ func (r *Reader) GetFiles() ([]*File, error) {
 
 // ExtractFile extracts a file from the archive
 func (r *Reader) ExtractFile(file *File) ([]byte, error) {
-	if file.IsDirectory {
-		return nil, ErrDirectoryExtractNotSupported
-	}
-
-	// Only support "Store" method
-	if file.Method != 0x30 { // 0x30 = "Store"
-		return nil, ErrCompressionNotSupported
+	if err := file.Streamable(); err != nil {
+		return nil, err
 	}
 
 	return r.readBytes(file.DataOffset, int(file.CompressedSize))
