@@ -8,7 +8,6 @@ import (
 	json "github.com/bytedance/sonic"
 
 	"github.com/sirrobot01/decypharr/internal/config"
-	"golang.org/x/crypto/bcrypt"
 )
 
 // SetupState tracks the current setup wizard state
@@ -138,22 +137,7 @@ func (s *Server) setupCompleteHandler(w http.ResponseWriter, r *http.Request) {
 	if req.Auth.SkipAuth {
 		cfg.UseAuth = false
 	} else if req.Auth.Username != "" && req.Auth.Password != "" {
-		auth := cfg.GetAuth()
-		if auth == nil {
-			auth = &config.Auth{}
-		}
-		auth.Username = req.Auth.Username
-
-		// Hash password using bcrypt
-		hashedPassword, err := bcrypt.GenerateFromPassword([]byte(req.Auth.Password), bcrypt.DefaultCost)
-		if err != nil {
-			s.sendSetupError(w, "Failed to hash password", err)
-			return
-		}
-		auth.Password = string(hashedPassword)
-
-		cfg.UseAuth = true
-		if err := cfg.SaveAuth(auth); err != nil {
+		if err := cfg.SetCredentials(req.Auth.Username, req.Auth.Password); err != nil {
 			s.sendSetupError(w, "Failed to save authentication", err)
 			return
 		}

@@ -6,7 +6,6 @@ import (
 	json "github.com/bytedance/sonic"
 
 	"github.com/sirrobot01/decypharr/internal/config"
-	"golang.org/x/crypto/bcrypt"
 )
 
 func (s *Server) LoginHandler(w http.ResponseWriter, r *http.Request) {
@@ -38,7 +37,7 @@ func (s *Server) LoginHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if s.verifyAuth(credentials.Username, credentials.Password) {
+	if config.VerifyAuth(credentials.Username, credentials.Password) {
 		session, _ := s.cookie.Get(r, "auth-session")
 		session.Values["authenticated"] = true
 		session.Values["username"] = credentials.Username
@@ -66,7 +65,18 @@ func (s *Server) LogoutHandler(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) RegisterHandler(w http.ResponseWriter, r *http.Request) {
 	cfg := config.Get()
-	authCfg := cfg.GetAuth()
+
+	// Registration exists only to set the first credential. Once one exists it
+	// stays closed, or anyone who can reach the port could overwrite the stored
+	// credentials. With auth disabled there is nothing to register either.
+	if !cfg.NeedsAuth() {
+		if r.Method == http.MethodPost {
+			http.Error(w, "forbidden", http.StatusForbidden)
+			return
+		}
+		http.Redirect(w, r, "/", http.StatusSeeOther)
+		return
+	}
 
 	if r.Method == "GET" {
 		data := map[string]any{
@@ -90,19 +100,8 @@ func (s *Server) RegisterHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Hash the password
-	hashedPassword, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
-	if err != nil {
-		http.Error(w, "Error processing password", http.StatusInternalServerError)
-		return
-	}
-
-	// Set the credentials
-	authCfg.Username = username
-	authCfg.Password = string(hashedPassword)
-
-	if err := cfg.SaveAuth(authCfg); err != nil {
-		http.Error(w, "Error saving credentials", http.StatusInternalServerError)
+	if err := cfg.SetCredentials(username, password); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
 
