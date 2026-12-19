@@ -467,11 +467,11 @@ func TestUnresolvableFilesClassifyBroken(t *testing.T) {
 		},
 	}
 
-	noHash := r.probeFile(context.Background(), item, "no-hash.mkv", RepairRunOptions{}, false, storage.HealthHealthy)
+	noHash := r.probeFile(context.Background(), item, "no-hash.mkv", RepairRunOptions{}, false, storage.HealthHealthy, nil)
 	if !noHash.broken || noHash.reason != "missing_infohash" {
 		t.Fatalf("file without an infohash probed %+v, want broken/missing_infohash", noHash)
 	}
-	noEntry := r.probeFile(context.Background(), item, "no-entry.mkv", RepairRunOptions{}, false, storage.HealthHealthy)
+	noEntry := r.probeFile(context.Background(), item, "no-entry.mkv", RepairRunOptions{}, false, storage.HealthHealthy, nil)
 	if !noEntry.broken || noEntry.reason != "entry_not_found" {
 		t.Fatalf("file whose entry row is gone probed %+v, want broken/entry_not_found", noEntry)
 	}

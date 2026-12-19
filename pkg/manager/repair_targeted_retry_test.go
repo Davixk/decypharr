@@ -52,7 +52,7 @@ func TestTargetedCheckRetriesUntilItResolves(t *testing.T) {
 	item := targetedItem(t, m, "flaky")
 
 	res := r.probeFileWithRetry(context.Background(), item, "file.mkv",
-		RepairRunOptions{Targeted: true}, false, storage.HealthHealthy)
+		RepairRunOptions{Targeted: true}, false, storage.HealthHealthy, nil)
 
 	if !res.healthy {
 		t.Fatalf("a blip that cleared on the second attempt still reported %+v. A forced check that answers "+
@@ -72,7 +72,7 @@ func TestScheduledSweepDoesNotRetry(t *testing.T) {
 	item := targetedItem(t, m, "sweepflaky")
 
 	res := r.probeFileWithRetry(context.Background(), item, "file.mkv",
-		RepairRunOptions{}, false, storage.HealthHealthy)
+		RepairRunOptions{}, false, storage.HealthHealthy, nil)
 
 	if res.healthy || res.broken {
 		t.Fatalf("the sweep reached a verdict %+v; with one indeterminate answer it should report a non-verdict", res)
@@ -92,7 +92,7 @@ func TestSustainedOutageStillReportsUnknown(t *testing.T) {
 	item := targetedItem(t, m, "downprovider")
 
 	res := r.probeFileWithRetry(context.Background(), item, "file.mkv",
-		RepairRunOptions{Targeted: true}, false, storage.HealthHealthy)
+		RepairRunOptions{Targeted: true}, false, storage.HealthHealthy, nil)
 
 	if res.broken {
 		t.Fatal("a provider that never answered was condemned as BROKEN. An answer we could not get is not " +
@@ -115,7 +115,7 @@ func TestTargetedCheckDoesNotRetryAVerdict(t *testing.T) {
 	item := targetedItem(t, m, "decided")
 
 	res := r.probeFileWithRetry(context.Background(), item, "file.mkv",
-		RepairRunOptions{Targeted: true}, false, storage.HealthHealthy)
+		RepairRunOptions{Targeted: true}, false, storage.HealthHealthy, nil)
 
 	if !res.healthy {
 		t.Fatalf("probed %+v, want healthy", res)

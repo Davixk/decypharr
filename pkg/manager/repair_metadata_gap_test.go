@@ -6,11 +6,13 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 
 	"github.com/sirrobot01/decypharr/internal/config"
+	"github.com/sirrobot01/decypharr/internal/customerror"
 	"github.com/sirrobot01/decypharr/pkg/arr"
 	debridTypes "github.com/sirrobot01/decypharr/pkg/debrid/types"
 	"github.com/sirrobot01/decypharr/pkg/storage"
@@ -355,6 +357,87 @@ func TestRefreshedPlacementNotDownloadedStaysInconclusive(t *testing.T) {
 		t.Fatalf("failure_reason = %q, want %q", h.FailureReason, reasonPlacementLinkMissing)
 	}
 }
+
+// seedCaseVariantRow stores a torrent row under an UPPER-case key and returns an
+// entry item whose file carries the lower-case hash — the case-twin shape.
+func seedCaseVariantRow(t *testing.T, m *Manager, upper string) *storage.EntryItem {
+	t.Helper()
+	entry := probeTorrentEntry(upper, "Case.Row")
+	entry.SavePath = t.TempDir()
+	entry.Files["file.mkv"].Size = 4096
+	if err := m.storage.AddOrUpdate(entry); err != nil {
+		t.Fatalf("AddOrUpdate(%s): %v", upper, err)
+	}
+	if ok, _ := m.storage.Exists(strings.ToLower(upper)); ok {
+		t.Fatal("fixture invalid: the store normalised the key, so there is no case mismatch to test")
+	}
+	return &storage.EntryItem{
+		Name: "Case.Folder",
+		Files: map[string]*storage.File{
+			"file.mkv": {Name: "file.mkv", InfoHash: strings.ToLower(upper), Size: 4096},
+		},
+	}
+}
+
+// TestCaseVariantRowIsProbedNotEntryNotFound: a file whose InfoHash differs in
+// case from its live row is resolved to that row and probed, tagged
+// case_variant — not condemned entry_not_found.
+func TestCaseVariantRowIsProbedNotEntryNotFound(t *testing.T) {
+	const upper = "ABCDEF0123456789CASE"
+
+	t.Run("healthy_row", func(t *testing.T) {
+		server := payloadServer(t, 4096)
+		client := &probeClient{linkURL: server.URL}
+		m, r := newProbeFixture(t, client)
+		m.streamClient = server.Client()
+		item := seedCaseVariantRow(t, m, upper)
+
+		res := r.probeFile(context.Background(), item, "file.mkv", RepairRunOptions{}, false, storage.HealthHealthy, newHealCache())
+		if res.broken || res.reason == "entry_not_found" {
+			t.Fatalf("a live row stored under another casing probed %+v; it was condemned while alive", res)
+		}
+		if !res.healthy || !res.caseVariant || res.infoHash != upper {
+			t.Fatalf("probed %+v, want healthy, caseVariant, infoHash=%q (the row's own key)", res, upper)
+		}
+
+		h, _ := r.probeEntry(context.Background(), "run-case", &candidate{name: item.Name, item: item}, newHealCache(), RepairRunOptions{}, false)
+		if h == nil || h.Status != storage.HealthHealthy {
+			t.Fatalf("health = %+v, want healthy", h)
+		}
+	})
+
+	t.Run("broken_row_keeps_verdict_and_row_key", func(t *testing.T) {
+		client := &probeClient{linkErr: customerror.NewContentGoneError(errors.New("410 gone"))}
+		_, r := newProbeFixture(t, client)
+		item := seedCaseVariantRow(t, repairManager(r), upper)
+
+		h, _ := r.probeEntry(context.Background(), "run-case-broken", &candidate{name: item.Name, item: item}, newHealCache(), RepairRunOptions{}, false)
+		if h == nil || h.Status != storage.HealthBroken || len(h.BrokenFiles) != 1 {
+			t.Fatalf("health = %+v, want broken with one broken file (the provider said 410)", h)
+		}
+		bf := h.BrokenFiles[0]
+		if bf.Reason != reasonCaseVariant+":provider_payload_missing" {
+			t.Fatalf("broken reason = %q, want the case_variant tag on the real verdict", bf.Reason)
+		}
+		if bf.InfoHash != upper {
+			t.Fatalf("broken file infohash = %q, want the row key %q — PRUNE/REPAIR look the row up by it", bf.InfoHash, upper)
+		}
+	})
+
+	t.Run("truly_absent_hash_is_still_entry_not_found", func(t *testing.T) {
+		_, r := newProbeFixture(t, &probeClient{})
+		_ = seedCaseVariantRow(t, repairManager(r), upper)
+		item := &storage.EntryItem{Name: "Ghost", Files: map[string]*storage.File{
+			"file.mkv": {Name: "file.mkv", InfoHash: "abcdef0123456789cas3"},
+		}}
+		res := r.probeFile(context.Background(), item, "file.mkv", RepairRunOptions{}, false, storage.HealthHealthy, newHealCache())
+		if !res.broken || res.reason != "entry_not_found" || res.caseVariant {
+			t.Fatalf("a hash with no row in any casing probed %+v, want broken/entry_not_found", res)
+		}
+	})
+}
+
+func repairManager(r *Repair) *Manager { return r.manager }
 
 // TestLegacyMetadataGapVerdictIsNeverActedOn: a broken record written by the
 // previous probe (`missing_provider_link`) is still on disk, and FixBroken and
