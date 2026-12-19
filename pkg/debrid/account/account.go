@@ -68,12 +68,27 @@ func (a *Account) storeLink(dl types.DownloadLink) {
 	a.links.Store(slicedLink, dl)
 }
 func (a *Account) DeleteLink(link types.DownloadLink, deleter LinkDeleter) error {
-	slicedLink := a.sliceFileLink(link.Link)
-	a.links.Delete(slicedLink)
+	a.forgetLink(link)
 	if deleter != nil {
 		return deleter(a, link)
 	}
 	return nil
+}
+
+// forgetLink drops the cached download link for link's file, but only while the
+// cache still holds that exact URL (or link carries no URL, the legacy "drop
+// whatever is cached" form). Invalidating a URL the CDN refused must not throw
+// away a fresher URL another reader minted for the same file in the meantime.
+func (a *Account) forgetLink(link types.DownloadLink) bool {
+	removed := false
+	a.links.Compute(a.sliceFileLink(link.Link), func(current types.DownloadLink, loaded bool) (types.DownloadLink, xsync.ComputeOp) {
+		if loaded && (link.DownloadLink == "" || current.DownloadLink == link.DownloadLink) {
+			removed = true
+			return current, xsync.DeleteOp
+		}
+		return current, xsync.CancelOp
+	})
+	return removed
 }
 func (a *Account) ClearDownloadLinks() {
 	a.links.Clear()

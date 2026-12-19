@@ -234,15 +234,35 @@ func (m *Manager) StoreDownloadLink(downloadLink types.DownloadLink) {
 	account.storeLink(downloadLink)
 }
 
+// DeleteDownloadLink forgets a minted download link locally and asks the
+// provider to delete it.
+//
+// The LOCAL forget does not depend on the link's Token. Several providers stamp
+// minted links with the main API key rather than the download key of the
+// account that minted them, and a fallback account may hold the cached copy, so
+// a token lookup alone could leave a URL the CDN already refused in the cache,
+// served again on the next read. Every account drops its copy if it holds that
+// exact URL. The provider-side delete still needs the owning account, and is
+// skipped (with an error) when the token names none.
 func (m *Manager) DeleteDownloadLink(downloadLink types.DownloadLink, deleter LinkDeleter) error {
-	if downloadLink.Link == "" || downloadLink.Token == "" {
+	if downloadLink.Link == "" {
 		return fmt.Errorf("invalid download link")
+	}
+	m.accounts.Range(func(_ string, acc *Account) bool {
+		acc.forgetLink(downloadLink)
+		return true
+	})
+	if downloadLink.Token == "" {
+		return fmt.Errorf("download link has no account token; provider-side delete skipped")
 	}
 	account, err := m.GetAccount(downloadLink.Token)
 	if err != nil || account == nil {
-		return fmt.Errorf("account not found for download link")
+		return fmt.Errorf("account not found for download link; provider-side delete skipped")
 	}
-	return account.DeleteLink(downloadLink, deleter)
+	if deleter != nil {
+		return deleter(account, downloadLink)
+	}
+	return nil
 }
 
 func (m *Manager) Stats() []map[string]any {
