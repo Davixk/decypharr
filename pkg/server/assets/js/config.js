@@ -760,6 +760,17 @@ class ConfigManager {
                             </div>
                         </label>
                     </div>
+
+                    <div>
+                        <label class="label cursor-pointer justify-start gap-2">
+                            <input type="checkbox" class="checkbox checkbox-primary" checked
+                                   name="debrid[${index}].accept_new_placements" id="debrid[${index}].accept_new_placements">
+                             <div>
+                                <span class="font-medium">Accept New Placements</span>
+                                <div class="label-text-alt">Uncheck to migrate off this provider: no new adds, repairs or switches land here, but everything it already holds keeps streaming. Applies without a restart.</div>
+                            </div>
+                        </label>
+                    </div>
                 </div>
         </div>
     `;
@@ -1532,6 +1543,7 @@ class ConfigManager {
             const proxyInput = getField('proxy');
             const downloadUncachedInput = getField('download_uncached');
             const unpackRarInput = getField('unpack_rar');
+            const acceptNewPlacementsInput = getField('accept_new_placements');
             const addSamplesInput = getField('add_samples');
             const userAgentInput = getField('user_agent');
             const downloadKeysTextarea = getField('download_api_keys');
@@ -1568,6 +1580,14 @@ class ConfigManager {
             // page and hit Save.
             if (downloadUncachedInput.value !== '') {
                 debrid.download_uncached = downloadUncachedInput.value === 'true';
+            }
+
+            // accept_new_placements is tri-state too: absent means open. Only an
+            // unchecked box is written, as an explicit false (closed); a checked
+            // box leaves the key absent so saving this page never invents a
+            // setting nobody chose.
+            if (acceptNewPlacementsInput && !acceptNewPlacementsInput.checked) {
+                debrid.accept_new_placements = false;
             }
 
             // max_magnets is tri-state for the same reason, and the states are
