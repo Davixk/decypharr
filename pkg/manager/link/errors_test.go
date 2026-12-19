@@ -3,7 +3,7 @@ package link
 import "testing"
 
 func TestErrorCodeToLinkErrorRefetchesExpiredLinks(t *testing.T) {
-	for _, code := range []string{"400", "403", "410", "link_expired"} {
+	for _, code := range []string{"400", "403", "404", "410", "link_expired"} {
 		if err := ErrorCodeToLinkError(code); !err.ShouldRefetch() {
 			t.Errorf("code %s: category = %v, want refetchable", code, err.Category)
 		}

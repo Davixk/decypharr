@@ -150,7 +150,15 @@ func ErrorCodeToLinkError(code string) *Error {
 		// link for the same file works.
 		return NewRefetchableError(ErrLinkExpired, code)
 	case "404":
-		return NewPermanentError(Err404, code)
+		// 🔴 NOT PERMANENT. A 404 on the validation HEAD is the CDN refusing a
+		// URL we minted, and debrid CDNs answer 404 for an expired or rotated
+		// link exactly as for a deleted file. As a permanent error it was
+		// memoised against the URL while the account cache kept serving that
+		// same URL, so the file failed every read until a restart. Measured:
+		// "failed to get download link: 404" once a minute, for hours, on content
+		// that was alive. Re-mint and look again; the stream path likewise
+		// treats only 410 as a verdict (stream.go).
+		return NewRefetchableError(Err404, code)
 	case "429":
 		return NewRetryableError(Err429, code)
 	case "503":
