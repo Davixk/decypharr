@@ -189,18 +189,29 @@ func (m *Manager) releaseHeldEntryOnSlotFree() {
 	// The freed slot's provider is not known here, and this path deliberately
 	// makes NO provider calls — so charge every configured lane. The pacer is
 	// purely local, so this costs nothing but a mutex.
+	//
+	// Closed providers are not lanes: nothing can be added to them, so their
+	// budget is neither charged nor allowed to veto. With every provider closed
+	// there is nowhere for the entry to go, and admitting it would only turn a
+	// waiting entry into a refused one.
 	now := time.Now()
 	permitted := true
+	open, closed := 0, 0
 	m.clients.Range(func(name string, client debrid.Client) bool {
 		if client == nil {
 			return true
 		}
+		if !m.acceptsNewPlacements(name) {
+			closed++
+			return true
+		}
+		open++
 		if m.addPace.take(name, 1, now) < 1 {
 			permitted = false
 		}
 		return true
 	})
-	if !permitted {
+	if !permitted || (open == 0 && closed > 0) {
 		return
 	}
 	m.releaseHeldForCapacity(1)
@@ -260,6 +271,13 @@ func (m *Manager) admitHeldFromProviderCapacity() {
 	var eligible []string
 	m.clients.Range(func(name string, client debrid.Client) bool {
 		if client == nil {
+			return true
+		}
+		// A provider closed to new placements is never eligible: its free slots
+		// are room nothing is allowed to use, and counting them would release
+		// held entries into an add chain that skips it. Not even asked — a
+		// closed provider costs this loop no request.
+		if !m.acceptsNewPlacements(name) {
 			return true
 		}
 		slots, err := client.GetAvailableSlots()

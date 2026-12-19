@@ -370,6 +370,14 @@ func (f *Fixer) MoveTorrent(entry *storage.Entry, debridName string, reinsert bo
 	if client == nil {
 		return false, fmt.Errorf("debrid client %s not found", debridName)
 	}
+	// Never TARGET a closed provider, from any caller (repair re-insertion or a
+	// provider switch). Checked before anything else so a closed provider is
+	// not even touched: re-submitting the broken active placement there is
+	// exactly the repair traffic that kept growing a provider being migrated
+	// off, and repointing an entry at it would undo the migration.
+	if !f.manager.acceptsNewPlacements(debridName) {
+		return false, fmt.Errorf("re-insertion target %q is %w", debridName, ErrProviderClosed)
+	}
 
 	// reinsertMu keeps re-insertions serialized exactly as they were when they
 	// ran under copyEntryMu. That serialization was incidental, not designed,
@@ -596,12 +604,22 @@ func wrapProviderCleanupError(provider, id, action string, err error) error {
 // buildAttemptOrder creates the order of debrids to attempt re-insertion
 // Priority: current active debrid first, then others in config order
 // If skipCurrent is true, current active debrid is skipped
+//
+// A provider closed to new placements is never in the order, INCLUDING when it
+// is the entry's current active provider: re-inserting there is a new
+// submission like any other. The closure is read live, per repair, so a toggle
+// applies to the next attempt without a restart. With every candidate closed
+// the order is empty and FixTorrent reports a zero-attempt failure, which is
+// never read as a verdict about the content.
 func (f *Fixer) buildAttemptOrder(torrent *storage.Entry, skipCurrent bool) []string {
 	order := make([]string, 0, len(f.providerOrder))
 
 	// AddOrUpdate other debrids in config order
 	for _, debridName := range f.providerOrder {
 		if debridName == torrent.ActiveProvider && skipCurrent {
+			continue
+		}
+		if !f.manager.acceptsNewPlacements(debridName) {
 			continue
 		}
 		order = append(order, debridName)

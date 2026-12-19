@@ -1,10 +1,43 @@
 package server
 
 import (
+	"errors"
+	"fmt"
+	"net/http"
 	"testing"
 
 	"github.com/go-chi/chi/v5"
+	"github.com/sirrobot01/decypharr/pkg/manager"
+	"github.com/sirrobot01/decypharr/pkg/storage"
 )
+
+// TestSwitchRefusalStatus pins what the switch route answers for each refusal
+// SwitchTorrent can return, in the wrapped shape it actually returns them.
+//
+// 🔴 A closed target is 409: the provider is configured and the request is
+// well-formed, it is just closed to new placements right now. A 500 would read
+// as a server fault and a 400 as a typo in the target name.
+func TestSwitchRefusalStatus(t *testing.T) {
+	cases := []struct {
+		name string
+		err  error
+		want int
+	}{
+		{"closed target", fmt.Errorf("%w: alldebrid", manager.ErrSwitchTargetClosed), http.StatusConflict},
+		{"already on target", storage.ErrAlreadyOnDebrid, http.StatusConflict},
+		{"unknown target", fmt.Errorf("%w: nope", manager.ErrSwitchTargetUnknown), http.StatusBadRequest},
+		{"unsupported entry", fmt.Errorf("%w: x", manager.ErrSwitchUnsupported), http.StatusBadRequest},
+		{"anything else", errors.New("boom"), http.StatusInternalServerError},
+	}
+	for _, tc := range cases {
+		if got := switchRefusalStatus(tc.err); got != tc.want {
+			t.Errorf("%s: status %d, want %d", tc.name, got, tc.want)
+		}
+	}
+	if !errors.Is(manager.ErrSwitchTargetClosed, manager.ErrProviderClosed) {
+		t.Error("ErrSwitchTargetClosed no longer wraps ErrProviderClosed")
+	}
+}
 
 // The placement routes are checked against the routing table itself rather than
 // by executing handlers: no server test can build a real manager, and what needs

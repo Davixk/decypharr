@@ -20,6 +20,9 @@ var (
 	ErrSwitchTargetUnknown = errors.New("target provider is not configured")
 	// ErrSwitchUnsupported reports an entry that cannot move between providers.
 	ErrSwitchUnsupported = errors.New("entry cannot be moved between providers")
+	// ErrSwitchTargetClosed reports a switch onto a provider whose
+	// accept_new_placements is false. It wraps ErrProviderClosed.
+	ErrSwitchTargetClosed = fmt.Errorf("target provider is %w", ErrProviderClosed)
 )
 
 // This is in-charge of moving torrents between different debrid services
@@ -54,6 +57,12 @@ func (m *Manager) SwitchTorrent(ctx context.Context, infohash, target string, ke
 	}
 	if m.ProviderClient(target) == nil {
 		return nil, fmt.Errorf("%w: %s", ErrSwitchTargetUnknown, target)
+	}
+	// A switch creates a placement on the target, so a closed target is refused
+	// here, synchronously, rather than as a failed job later. Switching AWAY
+	// from a closed provider is the whole point of closing it and stays allowed.
+	if !m.acceptsNewPlacements(target) {
+		return nil, fmt.Errorf("%w: %s", ErrSwitchTargetClosed, target)
 	}
 	if !entry.CanBeMoved() {
 		return nil, fmt.Errorf("%w: %s is not a torrent", ErrSwitchUnsupported, infohash)
