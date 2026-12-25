@@ -726,6 +726,10 @@ func (ad *AllDebrid) listMagnets(params map[string]string) ([]*types.Torrent, er
 	if err != nil {
 		return torrents, err
 	}
+	// Not an empty list: a reply without one says nothing about the account.
+	if res.Data.Magnets == nil {
+		return torrents, fmt.Errorf("alldebrid API error: the magnet listing has no magnets")
+	}
 
 	cfg := config.Get()
 

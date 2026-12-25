@@ -67,6 +67,20 @@ func newListServer(t *testing.T, status int, firstPage string) *Torbox {
 	return newTorboxAt(server.URL)
 }
 
+// A listing that did not arrive whole must not become a snapshot: every file it
+// leaves out would read as gone.
+func TestCheckFileIncompleteListingIsIndeterminate(t *testing.T) {
+	for _, page := range []string{
+		`{"success":true}`,
+		`{"success":false,"data":[]}`,
+		`{"success":true,"data":[`,
+		`{"success":true,"data":[{"id":7,"download_present":true},`,
+	} {
+		tb := newListServer(t, http.StatusOK, page)
+		assertCheckIndeterminate(t, tb.CheckFile(context.Background(), "hash", "torbox://7/1"))
+	}
+}
+
 func assertCheckIndeterminate(t *testing.T, err error) {
 	t.Helper()
 	if err == nil {

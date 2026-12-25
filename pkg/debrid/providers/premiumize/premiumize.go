@@ -348,6 +348,11 @@ func (pm *Premiumize) listTransfers() ([]premiumizeTransfer, error) {
 	if _, err := pm.do(req, &data); err != nil {
 		return nil, err
 	}
+	// Not an empty list: an empty body gets here too, and says nothing about the
+	// account.
+	if data.Status != "success" || data.Transfers == nil {
+		return nil, fmt.Errorf("premiumize API error: the transfer listing has no transfers (status %q)", data.Status)
+	}
 	return data.Transfers, nil
 }
 
