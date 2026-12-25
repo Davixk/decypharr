@@ -3,8 +3,10 @@ package manager
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -423,6 +425,175 @@ func TestRestoreReparsedNZBsKeepsToItsList(t *testing.T) {
 		if !slices.Equal(actions, tc.want) {
 			t.Errorf("restore of %q: %q, want %q", tc.ids, actions, tc.want)
 		}
+	}
+}
+
+// An rclone cache that compares sizes only drops a file of another size by itself.
+// One of the same size has to be purged.
+func TestReparseNZBsReportsWhatAFileCacheKeeps(t *testing.T) {
+	exposed := []string{"__all__/Release/Release.mkv", "__bad__/Release/Release.mkv", "nzbs/Release/Release.mkv", "releases/Release/Release.mkv"}
+	restored := []string{"__all__/Release/Release.mkv", "nzbs/Release/Release.mkv", "releases/Release/Release.mkv"}
+	type cacheReport struct {
+		CacheActions map[string]int `json:"cache_actions"`
+		PurgePaths   []string       `json:"purge_paths"`
+		VerifyClosed []struct {
+			ID    string   `json:"nzo_id"`
+			Paths []string `json:"webdav_paths"`
+		} `json:"verify_closed"`
+		Results []struct {
+			CacheAction  string `json:"cache_action"`
+			CacheWarning string `json:"cache_warning"`
+			OldSize      int64  `json:"old_size"`
+			NewSize      int64  `json:"new_size"`
+		} `json:"results"`
+	}
+	for _, tc := range []struct {
+		listed       int64 // before the repair
+		repair, undo string
+	}{
+		{listed: reparsedSize - 1, repair: CacheSizeGrew, undo: CacheSizeShrank},
+		{listed: reparsedSize + 1, repair: CacheSizeShrank, undo: CacheSizeGrew},
+		{listed: reparsedSize, repair: CacheSizeUnchanged, undo: CacheSizeUnchanged},
+	} {
+		t.Run(tc.repair, func(t *testing.T) {
+			m, entry, document, _ := newReparseFixture(t)
+			id := entry.InfoHash
+			if _, _, err := m.storage.MutateEntryIfPresent(id, func(e *storage.Entry) (bool, error) {
+				e.Files["Release.mkv"].Size, e.Size, e.Bytes = tc.listed, tc.listed, tc.listed
+				return true, nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			check := func(report any, class string, oldSize, newSize int64, paths []string) {
+				t.Helper()
+				data, err := json.Marshal(report)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var got cacheReport
+				if err := json.Unmarshal(data, &got); err != nil || len(got.Results) != 1 {
+					t.Fatalf("%s: %v", data, err)
+				}
+				want := map[string]int{CacheSizeGrew: 0, CacheSizeShrank: 0, CacheSizeUnchanged: 0}
+				want[class]++
+				if result := got.Results[0]; result.CacheAction != class || result.OldSize != oldSize || result.NewSize != newSize ||
+					(result.CacheWarning != "") != (class == CacheSizeShrank) || !maps.Equal(got.CacheActions, want) {
+					t.Errorf("%+v, counts %v, want %s from %d to %d", result, got.CacheActions, class, oldSize, newSize)
+				}
+				purge := []string{}
+				if class == CacheSizeUnchanged {
+					purge = paths
+				}
+				if got.PurgePaths == nil || !slices.Equal(got.PurgePaths, purge) {
+					t.Errorf("purge_paths = %q, want %q", got.PurgePaths, purge)
+				}
+				if class != CacheSizeShrank {
+					if got.VerifyClosed == nil || len(got.VerifyClosed) != 0 {
+						t.Errorf("verify_closed = %+v", got.VerifyClosed)
+					}
+				} else if len(got.VerifyClosed) != 1 || got.VerifyClosed[0].ID != id || !slices.Equal(got.VerifyClosed[0].Paths, paths) {
+					t.Errorf("verify_closed = %+v, want %q", got.VerifyClosed, paths)
+				}
+			}
+			req := ReparseRequest{IDs: []string{id}, Uploads: map[string]func() ([]byte, error){id: uploadOf(document)}, DryRun: true}
+			report, err := m.ReparseNZBs(t.Context(), req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// An empty list would say that nothing needs a purge.
+			if data, err := json.Marshal(report); err != nil || bytes.Contains(data, []byte(`"purge_paths"`)) || bytes.Contains(data, []byte(`"old_size"`)) {
+				t.Errorf("dry run: %s, %v", data, err)
+			}
+			// A listing in the middle stores the size that it shows, the new one.
+			m.reparseTestHook = func(string) error {
+				_, children := m.GetTorrentChildren(entry.GetFolder())
+				prepared, errs := m.PrepareFileInfos(children)
+				if len(prepared) != 1 || errs[0] != nil || entryRow(t, m, id).Size != prepared[0].Size() {
+					t.Errorf("listing: %+v, %v", prepared, errs)
+				}
+				return nil
+			}
+			req.DryRun = false
+			if report, err = m.ReparseNZBs(t.Context(), req); err != nil {
+				t.Fatal(err)
+			}
+			m.reparseTestHook = nil
+			check(report, tc.repair, tc.listed, reparsedSize, exposed)
+			undone, err := m.RestoreReparsedNZBs(RestoreReparsedRequest{Journal: report.Journal})
+			if err != nil {
+				t.Fatal(err)
+			}
+			check(undone, tc.undo, reparsedSize, tc.listed, restored)
+		})
+	}
+}
+
+// Every file has its own cache, so each one is listed by its own class.
+func TestCompareCachedLooksAtEveryFile(t *testing.T) {
+	added := time.Unix(1_700_000_000, 0)
+	file := func(size int64, modified bool) storage.File {
+		f := storage.File{Size: size, AddedOn: added}
+		if modified {
+			f.ModifiedAt = added.Add(time.Hour)
+		}
+		return f
+	}
+	deleted := file(9, true)
+	deleted.Deleted = true
+	pointers := func(files map[string]storage.File) map[string]*storage.File {
+		all := map[string]*storage.File{"nil": nil}
+		for name, f := range files {
+			all[name] = &f
+		}
+		return all
+	}
+	type files = map[string]storage.File
+	for name, tc := range map[string]struct {
+		before, after       files
+		class               string
+		purge, verifyClosed []string
+	}{
+		"all classes": {
+			files{"grew": file(1, false), "same": file(5, false), "shrank": file(9, false), "untouched": file(3, false)},
+			files{"grew": file(2, true), "same": file(5, true), "shrank": file(8, true), "untouched": file(3, false)},
+			CacheSizeUnchanged, []string{"a/same", "b/same"}, []string{"a/shrank", "b/shrank"},
+		},
+		"grew and shrank": {
+			files{"grew": file(1, false), "shrank": file(9, false)},
+			files{"grew": file(20, true), "shrank": file(8, true)},
+			CacheSizeShrank, nil, []string{"a/shrank", "b/shrank"},
+		},
+		// Nothing is cached under a new name, and nothing is served under an old one.
+		"no path in common": {files{"old": file(5, false), "deleted": deleted}, files{"new": file(5, true), "deleted": deleted}, "", nil, nil},
+		"not shown":         {files{"deleted": file(9, false)}, files{"deleted": deleted}, "", nil, nil},
+	} {
+		got := compareCached(pointers(tc.before), pointers(tc.after), []string{"a", "b"})
+		if got.CacheAction != tc.class || !slices.Equal(got.purge, tc.purge) || !slices.Equal(got.verifyClosed, tc.verifyClosed) ||
+			(got.CacheWarning != "") != (len(tc.verifyClosed) > 0) {
+			t.Errorf("%s: %+v", name, got)
+		}
+	}
+
+	// Two entries of one folder have the same path.
+	report := newReparseCacheReport()
+	for _, id := range []string{"1", "2"} {
+		report.add(id, &ReparseCacheChange{CacheAction: CacheSizeUnchanged, purge: []string{"b/x", "a/x"}})
+	}
+	if !slices.Equal(report.PurgePaths, []string{"a/x", "b/x"}) || report.CacheActions[CacheSizeUnchanged] != 2 {
+		t.Errorf("report: %+v", report)
+	}
+}
+
+// Of files that share a name, a forced repair can give that name to another one.
+// Its map is the same as before, but not what the path serves.
+func TestAForcedRenameDatesEveryFile(t *testing.T) {
+	added := time.Unix(1_700_000_000, 0)
+	entry := &storage.Entry{AddedOn: added, Files: map[string]*storage.File{
+		"a.mkv": {Name: "a.mkv", Size: 5, AddedOn: added}, "a (2).mkv": {Name: "a (2).mkv", Size: 5, AddedOn: added},
+	}}
+	applyReparsedNZB(entry, &usenet.ReparseResult{Renamed: true, NZB: &storage.NZB{Files: []storage.NZBFile{{Name: "b.mkv", Size: 5}, {Name: "a.mkv", Size: 5}}}}, added)
+	if file := entry.Files["a.mkv"]; len(entry.Files) != 2 || file == nil || !file.ModTime().After(added) {
+		t.Errorf("files: %+v", entry.Files)
 	}
 }
 

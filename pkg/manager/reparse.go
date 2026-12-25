@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"time"
 
@@ -36,6 +37,11 @@ import (
 // and new bytes, and rclone can hang one when the size changes. Only what reads
 // through decypharr at that moment is known: a player that is paused, or that the
 // mount serves from its own cache, does not count.
+//
+// THE SIZE DECIDES WHAT IS LEFT TO DO. An rclone remote whose vendor has no
+// modification times compares sizes only. After the refresh it drops a file of
+// another size by itself, and keeps the old bytes of one with the same size until
+// they are deleted from its cache. The report says which of the two each entry is.
 
 // MaxReparseBatch bounds one request.
 const MaxReparseBatch = 2000
@@ -61,6 +67,15 @@ const (
 	RestoreUnchanged    = "unchanged"
 	RestoreRefused      = "refused"
 )
+
+// What an rclone file cache does with replaced contents, by size.
+const (
+	CacheSizeGrew      = "size_grew"      // drops them at the next open
+	CacheSizeShrank    = "size_shrank"    // the same, but see cacheShrinkWarning
+	CacheSizeUnchanged = "size_unchanged" // may keep the old ones until they are purged
+)
+
+const cacheShrinkWarning = "a file got smaller: rclone 1.74 can hang a reader that has it open, and a paused reader or one served from rclone's cache is not known here; verify that it is closed"
 
 // ReparseOverride allows what a reparse of one entry refuses by default.
 type ReparseOverride struct {
@@ -100,6 +115,101 @@ type ReparseExposure struct {
 	WebDAVPaths []string `json:"webdav_paths,omitempty"`
 	// MountError says that the mount may not have re-read some of them.
 	MountError string `json:"mount_error,omitempty"`
+	*ReparseCacheChange
+}
+
+// ReparseCacheChange compares what the entry listed before and after. It is absent
+// when nothing was written.
+type ReparseCacheChange struct {
+	// CacheAction is the CacheSize class of the entry. Its files can differ. Then
+	// it is the one that needs the most: unchanged before shrank before grew. It is
+	// empty when no path serves other bytes than before.
+	CacheAction  string `json:"cache_action,omitempty"`
+	CacheWarning string `json:"cache_warning,omitempty"`
+	// OldSize and NewSize are totals over the files of the entry.
+	OldSize int64 `json:"old_size"`
+	NewSize int64 `json:"new_size"`
+
+	purge, verifyClosed []string // WebDAV paths
+}
+
+// ReparseCacheReport is the work that is left for an rclone file cache. A dry run
+// has none.
+type ReparseCacheReport struct {
+	// CacheActions counts the entries per class.
+	CacheActions map[string]int `json:"cache_actions"`
+	// PurgePaths are the paths, relative to the WebDAV root, whose cached data must
+	// be deleted: files with other bytes and the same size.
+	PurgePaths []string `json:"purge_paths"`
+	// VerifyClosed lists the entries with files that got smaller. Purging those is
+	// not needed, but does no harm once they are closed.
+	VerifyClosed []ReparseVerifyClosed `json:"verify_closed"`
+}
+
+// ReparseVerifyClosed names the files of one entry that nobody may have open.
+type ReparseVerifyClosed struct {
+	NZOID       string   `json:"nzo_id"`
+	WebDAVPaths []string `json:"webdav_paths"`
+}
+
+func newReparseCacheReport() *ReparseCacheReport {
+	return &ReparseCacheReport{
+		CacheActions: map[string]int{CacheSizeGrew: 0, CacheSizeShrank: 0, CacheSizeUnchanged: 0},
+		PurgePaths:   []string{},
+		VerifyClosed: []ReparseVerifyClosed{},
+	}
+}
+
+func (r *ReparseCacheReport) add(id string, change *ReparseCacheChange) {
+	if change == nil || change.CacheAction == "" {
+		return
+	}
+	r.CacheActions[change.CacheAction]++
+	// Entries can share a folder, and so a path.
+	r.PurgePaths = append(r.PurgePaths, change.purge...)
+	slices.Sort(r.PurgePaths)
+	r.PurgePaths = slices.Compact(r.PurgePaths)
+	if len(change.verifyClosed) > 0 {
+		r.VerifyClosed = append(r.VerifyClosed, ReparseVerifyClosed{NZOID: id, WebDAVPaths: change.verifyClosed})
+	}
+}
+
+// compareCached classifies what changed under the names that an entry had before
+// and still has. folders are those that show it.
+func compareCached(before, after map[string]*storage.File, folders []string) *ReparseCacheChange {
+	change := &ReparseCacheChange{OldSize: totalSize(before), NewSize: totalSize(after)}
+	var grew bool
+	for _, name := range slices.Sorted(maps.Keys(before)) {
+		old, file := before[name], after[name]
+		if old == nil || file == nil || old.Deleted || file.Deleted || file.Size == old.Size && file.ModTime().Equal(old.ModTime()) {
+			continue
+		}
+		var paths *[]string
+		switch {
+		case file.Size > old.Size:
+			grew = true
+			continue
+		case file.Size < old.Size:
+			paths = &change.verifyClosed
+		default:
+			paths = &change.purge
+		}
+		for _, folder := range folders {
+			*paths = append(*paths, folder+"/"+name)
+		}
+	}
+	switch {
+	case len(change.purge) > 0:
+		change.CacheAction = CacheSizeUnchanged
+	case len(change.verifyClosed) > 0:
+		change.CacheAction = CacheSizeShrank
+	case grew:
+		change.CacheAction = CacheSizeGrew
+	}
+	if len(change.verifyClosed) > 0 {
+		change.CacheWarning = cacheShrinkWarning
+	}
+	return change
 }
 
 // ReparseReport summarises one request.
@@ -108,7 +218,8 @@ type ReparseReport struct {
 	Requested int            `json:"requested"`
 	Counts    map[string]int `json:"counts"`
 	// Journal is what RestoreReparsedNZBs takes. Empty when nothing was written.
-	Journal string          `json:"journal,omitempty"`
+	Journal string `json:"journal,omitempty"`
+	*ReparseCacheReport
 	Results []ReparseResult `json:"results"`
 }
 
@@ -161,8 +272,14 @@ func (m *Manager) ReparseNZBs(ctx context.Context, req ReparseRequest) (*Reparse
 	})
 
 	report := &ReparseReport{DryRun: req.DryRun, Requested: len(ids), Counts: map[string]int{}, Results: results}
+	if !req.DryRun {
+		report.ReparseCacheReport = newReparseCacheReport()
+	}
 	for _, result := range results {
 		report.Counts[result.Action]++
+		if !req.DryRun {
+			report.add(result.NZOID, result.ReparseCacheChange)
+		}
 	}
 	name, _, err := journal.Close()
 	report.Journal = name
@@ -213,17 +330,18 @@ func (m *Manager) reparseOne(ctx context.Context, id string, req ReparseRequest,
 	}
 	override := req.Overrides[id]
 	var record usenet.ReparseJournalRecord
+	var before *reparseEntryState
 	reparsed, err := m.usenet.Reparse(parseCtx, id, upload, usenet.ReparseOptions{
 		DryRun:             req.DryRun,
 		Force:              override.Force,
 		AllowDifferentPost: override.AllowDifferentPost,
 		Commit: func(commit usenet.ReparseCommit) error {
 			// Parsing took a while, so what counts is the entry as it is now.
-			_, state, err := m.reparseEntry(id)
-			if err != nil {
+			var err error
+			if _, before, err = m.reparseEntry(id); err != nil {
 				return err
 			}
-			if err := m.deferForStreams(id, override.Force, state, func(name string) (int64, bool) {
+			if err := m.deferForStreams(id, override.Force, before, func(name string) (int64, bool) {
 				i := commit.NZB.ResolveFile(name)
 				if i < 0 {
 					return 0, false
@@ -232,7 +350,7 @@ func (m *Manager) reparseOne(ctx context.Context, id string, req ReparseRequest,
 			}); err != nil {
 				return err
 			}
-			record, err = journal.Append(id, commit, state)
+			record, err = journal.Append(id, commit, before)
 			return err
 		},
 	})
@@ -255,7 +373,7 @@ func (m *Manager) reparseOne(ctx context.Context, id string, req ReparseRequest,
 	}
 
 	at := time.Now()
-	result.ReparseExposure, err = m.publishReparsedEntry(id, func(entry *storage.Entry, _ bool) { applyReparsedNZB(entry, reparsed, at) })
+	result.ReparseExposure, err = m.publishReparsedEntry(id, before.Main, func(entry *storage.Entry, _ bool) { applyReparsedNZB(entry, reparsed, at) })
 	if err != nil {
 		// Without the new times a mount goes on with the old bytes, and a second run
 		// would find nothing left to repair.
@@ -334,7 +452,8 @@ func applyReparsedNZB(entry *storage.Entry, result *usenet.ReparseResult, at tim
 			continue
 		}
 		file.Size = result.NZB.Files[i].Size
-		if result.Changed[i] {
+		// A rename can put the contents of one file under the old name of another.
+		if result.Changed[i] || result.Renamed {
 			markContentsReplaced(file, at)
 		}
 	}
@@ -353,19 +472,27 @@ func markContentsReplaced(file *storage.File, at time.Time) {
 }
 
 func setNZBEntrySize(entry *storage.Entry) {
-	var total int64
-	for _, file := range entry.Files {
+	total := totalSize(entry.Files)
+	entry.Size, entry.Bytes = total, total
+}
+
+func totalSize(files map[string]*storage.File) (total int64) {
+	for _, file := range files {
 		if file != nil {
 			total += file.Size
 		}
 	}
-	entry.Size, entry.Bytes = total, total
+	return total
 }
 
 // publishReparsedEntry stores the state that goes with replaced metadata, and
 // then makes every view and the mount read the entry anew. It stores nothing for a
 // row that is gone. The metadata must be in place.
-func (m *Manager) publishReparsedEntry(id string, apply func(entry *storage.Entry, queued bool)) (ReparseExposure, error) {
+//
+// before is the main row from when the old metadata was still in place. Every
+// listing stores the sizes that it shows, so a listing since then can already have
+// put the new ones into the row.
+func (m *Manager) publishReparsedEntry(id string, before *reparseRowState, apply func(entry *storage.Entry, queued bool)) (ReparseExposure, error) {
 	if m.reparseTestHook != nil {
 		if err := m.reparseTestHook("metadata written"); err != nil {
 			return ReparseExposure{}, err
@@ -416,6 +543,9 @@ func (m *Manager) publishReparsedEntry(id string, apply func(entry *storage.Entr
 	slices.Sort(names)
 	folders, names = slices.Compact(folders), slices.Compact(names)
 	var exposure ReparseExposure
+	if before != nil {
+		exposure.ReparseCacheChange = compareCached(before.Files, main.Files, folders)
+	}
 	for _, folder := range folders {
 		for _, name := range names {
 			exposure.WebDAVPaths = append(exposure.WebDAVPaths, folder+"/"+name)
@@ -448,9 +578,10 @@ type RestoreReparsedResult struct {
 
 // RestoreReparsedReport summarises one restore.
 type RestoreReparsedReport struct {
-	Journal string                  `json:"journal"`
-	DryRun  bool                    `json:"dry_run"`
-	Counts  map[string]int          `json:"counts"`
+	Journal string         `json:"journal"`
+	DryRun  bool           `json:"dry_run"`
+	Counts  map[string]int `json:"counts"`
+	*ReparseCacheReport
 	Results []RestoreReparsedResult `json:"results"`
 }
 
@@ -470,6 +601,9 @@ func (m *Manager) RestoreReparsedNZBs(req RestoreReparsedRequest) (*RestoreRepar
 		wanted[id] = true
 	}
 	report := &RestoreReparsedReport{Journal: req.Journal, DryRun: req.DryRun, Counts: map[string]int{}}
+	if !req.DryRun {
+		report.ReparseCacheReport = newReparseCacheReport()
+	}
 	add := func(id, action string, err error) *RestoreReparsedResult {
 		result := RestoreReparsedResult{NZOID: id, Action: action}
 		if err != nil {
@@ -489,8 +623,13 @@ func (m *Manager) RestoreReparsedNZBs(req RestoreReparsedRequest) (*RestoreRepar
 			add(record.NZOID, ReparseError, fmt.Errorf("recorded entry: %w", err))
 			return nil
 		}
+		_, before, err := m.reparseEntry(record.NZOID)
+		if err != nil {
+			add(record.NZOID, ReparseError, err)
+			return nil
+		}
 		if !req.DryRun {
-			if err := m.deferRestoreForStreams(record.NZOID, req.Force, &state); err != nil {
+			if err := m.deferRestoreForStreams(record.NZOID, req.Force, before, &state); err != nil {
 				action := ReparseError
 				if errors.Is(err, errReparseDeferred) {
 					action = ReparseDeferred
@@ -513,7 +652,7 @@ func (m *Manager) RestoreReparsedNZBs(req RestoreReparsedRequest) (*RestoreRepar
 			add(record.NZOID, RestoreWouldRestore, nil)
 		default:
 			at := time.Now()
-			exposure, err := m.publishReparsedEntry(record.NZOID, func(entry *storage.Entry, queued bool) {
+			exposure, err := m.publishReparsedEntry(record.NZOID, before.Main, func(entry *storage.Entry, queued bool) {
 				if queued {
 					restoreReparsedRow(entry, state.Queued, at)
 				} else {
@@ -521,6 +660,7 @@ func (m *Manager) RestoreReparsedNZBs(req RestoreReparsedRequest) (*RestoreRepar
 				}
 			})
 			add(record.NZOID, RestoreRestored, err).ReparseExposure = exposure
+			report.add(record.NZOID, exposure.ReparseCacheChange)
 		}
 		// A list of IDs that is used up must not turn into "all".
 		if len(req.IDs) > 0 && len(wanted) == 0 {
@@ -539,11 +679,7 @@ func (m *Manager) RestoreReparsedNZBs(req RestoreReparsedRequest) (*RestoreRepar
 
 var errRestoreDone = errors.New("every requested entry was read")
 
-func (m *Manager) deferRestoreForStreams(id string, force bool, recorded *reparseEntryState) error {
-	_, current, err := m.reparseEntry(id)
-	if err != nil {
-		return err
-	}
+func (m *Manager) deferRestoreForStreams(id string, force bool, current, recorded *reparseEntryState) error {
 	return m.deferForStreams(id, force, current, func(name string) (int64, bool) {
 		for _, row := range []*reparseRowState{recorded.Main, recorded.Queued} {
 			if row != nil && row.Files[name] != nil {
