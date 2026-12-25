@@ -52,4 +52,10 @@ var (
 	// ErrPassword means the archive needs a password that was not given or
 	// is wrong.
 	ErrPassword = errors.New("archive: password required or incorrect")
+	// ErrUnsupported means the archive is of the expected format but uses a
+	// feature that is not read.
+	ErrUnsupported = errors.New("archive: unsupported feature")
+	// ErrVolumes means volumes of the set are missing, cut short or out of
+	// order. The archive itself may be fine.
+	ErrVolumes = errors.New("archive: volumes missing or out of order")
 )
