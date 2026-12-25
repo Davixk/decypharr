@@ -404,6 +404,11 @@ func (s *NZBStorage) markFilePermanentlyFailedForGeneration(id, generation, file
 type fileDeathCensus struct {
 	dead  int
 	total int
+
+	name     string   // the marked file's name
+	fileID   string   // and its identity, see storage.NZB.FileID
+	refs     []string // everything a caller may have addressed that file by
+	nameDead bool     // no other live file carries the name
 }
 
 // allDead reports whether nothing in this NZB survives. total == 0 is NOT all
@@ -432,17 +437,19 @@ func (s *NZBStorage) markFilePermanentlyFailedWithLifecycleHeld(id, generation, 
 		}
 	}
 
-	found := false
-	for i := range nzb.Files {
-		if nzb.Files[i].Name == filename {
-			nzb.Files[i].IsDeleted = true
-			found = true
-			break
-		}
+	index := nzb.ResolveFile(filename)
+	if index < 0 {
+		return census, fmt.Errorf("file %q not found in NZB %s", filename, id)
 	}
-	if !found {
-		return census, fmt.Errorf("file %s not found in NZB %s", filename, id)
+	marked := &nzb.Files[index]
+	marked.IsDeleted = true
+	census.name = marked.Name
+	census.fileID = nzb.FileID(index)
+	census.refs = []string{marked.Name, census.fileID}
+	if marked.InternalPath != "" {
+		census.refs = append(census.refs, marked.InternalPath)
 	}
+	census.nameDead = nzb.Files[nzb.ResolveFile(marked.Name)].IsDeleted
 	nzb.IsBad = true
 	nzb.Status = NZBStatusFailed
 	nzb.FailMessage = reason
@@ -483,19 +490,17 @@ func (s *NZBStorage) reconcileFileSizeWithLifecycleHeld(id, filename string, siz
 	if err != nil {
 		return err
 	}
-	for i := range nzb.Files {
-		if nzb.Files[i].Name != filename {
-			continue
-		}
-		old := nzb.Files[i].Size
-		if old == size {
-			return nil
-		}
-		nzb.Files[i].Size = size
-		nzb.TotalSize += size - old
-		return s.writeNZBLocked(nzb)
+	index := nzb.ResolveFile(filename)
+	if index < 0 {
+		return fmt.Errorf("file %q not found in NZB %s", filename, id)
 	}
-	return fmt.Errorf("file %s not found in NZB %s", filename, id)
+	old := nzb.Files[index].Size
+	if old == size {
+		return nil
+	}
+	nzb.Files[index].Size = size
+	nzb.TotalSize += size - old
+	return s.writeNZBLocked(nzb)
 }
 
 // prepareStreamFiles validates and reconciles a set of files under one per-NZB
@@ -584,16 +589,18 @@ func (s *NZBStorage) prepareStreamFilesWithLifecycleHeld(id, generation string, 
 func prepareStreamFileResults(id string, nzb *storage.NZB, requested map[string]struct{}) (map[string]streamFilePreparation, bool) {
 	results := make(map[string]streamFilePreparation, len(requested))
 	changed := false
-	for i := range nzb.Files {
-		file := &nzb.Files[i]
-		if _, ok := requested[file.Name]; !ok {
+	for ref := range requested {
+		index := nzb.ResolveFile(ref)
+		if index < 0 {
+			results[ref] = streamFilePreparation{err: fmt.Errorf("file %q not found in NZB %s", ref, id)}
 			continue
 		}
+		file := &nzb.Files[index]
 
 		result := streamFilePreparation{advertisedSize: file.Size}
 		if file.IsDeleted {
 			result.err = customerror.NewArticleNotFoundError(fmt.Errorf("articles missing on provider for %q", file.Name))
-			results[file.Name] = result
+			results[ref] = result
 			continue
 		}
 
@@ -602,7 +609,7 @@ func prepareStreamFileResults(id string, nzb *storage.NZB, requested map[string]
 			wrapped := customerror.NewPermanentError(fmt.Errorf("invalid usenet file metadata for %q: %w", file.Name, sizeErr))
 			wrapped.Code = "usenet_metadata_invalid"
 			result.err = wrapped
-			results[file.Name] = result
+			results[ref] = result
 			continue
 		}
 
@@ -614,15 +621,7 @@ func prepareStreamFileResults(id string, nzb *storage.NZB, requested map[string]
 			file.Size = result.size
 			changed = true
 		}
-		results[file.Name] = result
-	}
-
-	for filename := range requested {
-		if _, ok := results[filename]; !ok {
-			results[filename] = streamFilePreparation{
-				err: fmt.Errorf("file %s not found in NZB %s", filename, id),
-			}
-		}
+		results[ref] = result
 	}
 	return results, changed
 }
@@ -762,22 +761,13 @@ func (s *NZBStorage) sampleFileMessageIDs(id, filename string, percent int, igno
 	if err != nil {
 		return nil, err
 	}
-	f := nzb.GetFileByName(filename)
-	if f == nil && ignoreDeleted {
-		for i := range nzb.Files {
-			if nzb.Files[i].Name == filename {
-				f = &nzb.Files[i]
-				break
-			}
-		}
-	}
-	if f == nil {
-		// GetFileByName skips deleted files, so an absence here is ambiguous.
-		// Resolve it against the raw file list instead of inferring.
-		if nzbFileMarkedDeleted(nzb, filename) {
-			return nil, fmt.Errorf("%w: %s/%s", ErrFilePermanentlyFailed, id, filename)
-		}
+	index := nzb.ResolveFile(filename)
+	if index < 0 {
 		return nil, nil
+	}
+	f := &nzb.Files[index]
+	if f.IsDeleted && !ignoreDeleted {
+		return nil, fmt.Errorf("%w: %s/%s", ErrFilePermanentlyFailed, id, filename)
 	}
 	if len(f.Segments) == 0 {
 		return nil, nil
@@ -788,26 +778,6 @@ func (s *NZBStorage) sampleFileMessageIDs(id, filename string, percent int, igno
 		ids = append(ids, f.Segments[idx].MessageID)
 	}
 	return ids, nil
-}
-
-// nzbFileMarkedDeleted reports whether filename is present in the meta and
-// EVERY entry of that name is flagged IsDeleted. A live namesake wins: the file
-// is only "permanently failed" when nothing of that name can still be served.
-func nzbFileMarkedDeleted(nzb *storage.NZB, filename string) bool {
-	if nzb == nil {
-		return false
-	}
-	found := false
-	for i := range nzb.Files {
-		if nzb.Files[i].Name != filename {
-			continue
-		}
-		if !nzb.Files[i].IsDeleted {
-			return false
-		}
-		found = true
-	}
-	return found
 }
 
 // decodeNZB decodes a meta blob, supporting both the v2 codec and legacy

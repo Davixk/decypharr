@@ -85,7 +85,7 @@ func TestCheckFileDeletedFileIsTypedDeadContent(t *testing.T) {
 
 // TestCheckFileDeletedFileLegacyProtoIsTypedDeadContent covers the OTHER codec.
 // SampleFileMessageIDs has two decode paths, and the legacy one reached the
-// deleted file through GetFileByName, which silently skips deleted files — the
+// deleted file through a lookup that silently skipped deleted files — the
 // same (nil, nil) hole as the v2 path. A meta file that has not yet been
 // migrated must classify identically.
 func TestCheckFileDeletedFileLegacyProtoIsTypedDeadContent(t *testing.T) {

@@ -74,7 +74,10 @@ func normalizedNZBEntrySizes(entry *storage.Entry, metadata *storage.NZB) (map[s
 	}
 
 	sizes := make(map[string]int64, len(metadata.Files))
-	for _, nzbFile := range metadata.Files {
+	for i, nzbFile := range metadata.Files {
+		if metadata.ResolveFile(nzbFile.Name) != i {
+			continue // a namesake; the entry row describes the file its name resolves to
+		}
 		if _, ok := entry.Files[nzbFile.Name]; ok && nzbFile.Size > 0 {
 			sizes[nzbFile.Name] = nzbFile.Size
 		}

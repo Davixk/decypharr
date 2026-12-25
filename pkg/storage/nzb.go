@@ -1,7 +1,8 @@
 package storage
 
 import (
-	"fmt"
+	"strconv"
+	"strings"
 	"time"
 )
 
@@ -67,32 +68,82 @@ type NZBFile struct {
 	IsEncrypted   bool         `json:"is_encrypted,omitempty" msgpack:"is_encrypted,omitempty"`     // True if file data is encrypted
 }
 
-func (nzb *NZB) GetFileByName(name string) *NZBFile {
+// fileIDSeparator joins name and index in an index-based FileID. NUL cannot
+// occur in a file name, so such an ID never collides with a real one.
+const fileIDSeparator = "\x00"
+
+// FileID returns the identity of Files[i] within this NZB.
+//
+// Name alone is not one: an archive with "a/x.ifo" and "b/x.ifo" yields two
+// files named "x.ifo". The ID is the name while that is unique, else the
+// InternalPath when that singles the file out, else name plus index. File order
+// is durable, and replacing the metadata changes its generation, so an index is
+// stable for as long as the ID is meaningful. Resolve one with ResolveFile.
+func (nzb *NZB) FileID(i int) string {
+	file := &nzb.Files[i]
+	nameIsUnique, pathIsUnique := true, file.InternalPath != ""
+	for j := range nzb.Files {
+		if j != i && nzb.Files[j].Name == file.Name {
+			nameIsUnique = false
+		}
+		if (j != i && nzb.Files[j].InternalPath == file.InternalPath) || nzb.Files[j].Name == file.InternalPath {
+			pathIsUnique = false
+		}
+	}
+	switch {
+	case nameIsUnique:
+		return file.Name
+	case pathIsUnique:
+		return file.InternalPath
+	default:
+		return file.Name + fileIDSeparator + strconv.Itoa(i)
+	}
+}
+
+// ResolveFile returns the index of the one file ref designates, or -1.
+//
+// ref is a FileID, an unambiguous InternalPath, or a bare name. A bare name
+// shared by several files means the first LIVE one, and the first one when all
+// are deleted: a name is only dead once nothing carrying it can be served.
+// Every size, read, probe and failure mark resolves through here, so they
+// cannot disagree about which of two namesakes a name stands for.
+//
+// A deleted mark belongs to exactly the record that carries it, including marks
+// written before file identities existed: those were always recorded against the
+// same first name match whose articles had just been read.
+func (nzb *NZB) ResolveFile(ref string) int {
+	first := -1
 	for i := range nzb.Files {
-		f := nzb.Files[i]
-		if f.IsDeleted {
+		if nzb.Files[i].Name != ref {
 			continue
 		}
-		if nzb.Files[i].Name == name {
-			return &nzb.Files[i]
+		if !nzb.Files[i].IsDeleted {
+			return i
+		}
+		if first < 0 {
+			first = i
 		}
 	}
-	return nil
-}
-
-func (nzb *NZB) MarkFileAsRemoved(fileName string) error {
-	for i, file := range nzb.Files {
-		if file.Name == fileName {
-			// Mark the file as deleted
-			nzb.Files[i].IsDeleted = true
-			return nil
-		}
+	if first >= 0 || ref == "" {
+		return first
 	}
-	return fmt.Errorf("file %s not found in NZB %s", fileName, nzb.ID)
-}
-
-func (nf *NZBFile) GetCacheKey() string {
-	return fmt.Sprintf("rar_%s_%d", nf.Name, nf.Size)
+	if name, index, ok := strings.Cut(ref, fileIDSeparator); ok {
+		i, err := strconv.Atoi(index)
+		if err != nil || i < 0 || i >= len(nzb.Files) || nzb.Files[i].Name != name {
+			return -1
+		}
+		return i
+	}
+	for i := range nzb.Files {
+		if nzb.Files[i].InternalPath != ref {
+			continue
+		}
+		if first >= 0 {
+			return -1 // the path is repeated across archives; it names no single file
+		}
+		first = i
+	}
+	return first
 }
 
 func (nzb *NZB) GetFiles() []NZBFile {

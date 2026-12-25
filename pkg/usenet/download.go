@@ -45,7 +45,7 @@ func (u *Usenet) downloadForGeneration(ctx context.Context, nzoID, generation, f
 	defer cancelDownload()
 
 	// get file metadata
-	file, _, err := u.getFileForGeneration(nzoID, generation, filename)
+	file, fileID, _, err := u.getFileForGeneration(nzoID, generation, filename)
 	if err != nil {
 		return fmt.Errorf("failed to get file: %w", err)
 	}
@@ -213,7 +213,7 @@ func (u *Usenet) downloadForGeneration(ctx context.Context, nzoID, generation, f
 	// Check for errors
 	if writeErr != nil {
 		if generation != "" && nntp.IsArticleNotFoundError(writeErr) {
-			return u.recordPermanentArticleFailureForGeneration(nzoID, generation, filename, writeErr)
+			return u.recordPermanentArticleFailureForGeneration(nzoID, generation, fileID, writeErr)
 		}
 		return writeErr
 	}

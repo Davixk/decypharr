@@ -647,7 +647,7 @@ func decodeSegments(nzb *storage.NZB, counts []int, segMeta, msgIDs []byte) erro
 //
 // It returns (nil, -1, nil) when the file is not found, (nil, 0, nil) when it
 // exists but has no segments, and (nil, -1, ErrFilePermanentlyFailed) when the
-// only file of that name is flagged IsDeleted.
+// file filename resolves to is flagged IsDeleted.
 //
 // That last case used to be indistinguishable from "not found": the lookup
 // filtered on !IsDeleted, so a permanently-failed file returned the same silent
@@ -671,28 +671,19 @@ func decodeFileMessageIDsSampled(data []byte, filename string, percent int, igno
 		return nil, 0, err
 	}
 
-	// Locate the requested (non-deleted) file and its segment range. A deleted
-	// namesake is REMEMBERED rather than silently skipped: if no live file of
-	// that name exists, the caller must be told the difference between "gone"
-	// and "never there".
-	target := -1
-	before := 0
-	deleted := false
-	for i := range nzb.Files {
-		if nzb.Files[i].Name == filename {
-			if !nzb.Files[i].IsDeleted || ignoreDeleted {
-				target = i
-				break
-			}
-			deleted = true
-		}
-		before += counts[i]
-	}
+	// Locate the requested file and its segment range. A deleted file is
+	// REPORTED rather than silently skipped: the caller must be told the
+	// difference between "gone" and "never there".
+	target := nzb.ResolveFile(filename)
 	if target == -1 {
-		if deleted {
-			return nil, -1, ErrFilePermanentlyFailed
-		}
 		return nil, -1, nil
+	}
+	if nzb.Files[target].IsDeleted && !ignoreDeleted {
+		return nil, -1, ErrFilePermanentlyFailed
+	}
+	before := 0
+	for i := range target {
+		before += counts[i]
 	}
 	c := counts[target]
 	if c == 0 {

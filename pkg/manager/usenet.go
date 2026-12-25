@@ -473,7 +473,12 @@ func (m *Manager) processNZB(ctx context.Context, entry *storage.Entry, metadata
 func rebuildNZBCompletionFiles(entry *storage.Entry, metadata *storage.NZB) {
 	previous := entry.Files
 	files := make(map[string]*storage.File, len(metadata.Files))
-	for _, file := range metadata.Files {
+	for i, file := range metadata.Files {
+		if metadata.ResolveFile(file.Name) != i {
+			// The map holds one file per name. Keep the one pkg/usenet serves
+			// for that name, or the advertised size belongs to other bytes.
+			continue
+		}
 		tFile := &storage.File{
 			Name:     file.Name,
 			Size:     file.Size,

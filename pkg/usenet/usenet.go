@@ -77,6 +77,7 @@ type fsEntry struct {
 	fs            *fs.FS
 	volumes       []*types.Volume
 	generation    string                  // Durable NZB lifecycle that supplied the segment map
+	fileID        string                  // Exact file being read, see storage.NZB.FileID
 	reader        fs.PrefetchableReaderAt // Shared reader with prefetch capability
 	readerSize    int64                   // Size of the volume
 	readerCleanup func()                  // Cleanup function for reader
@@ -285,7 +286,8 @@ func (u *Usenet) SetDeadContentHandler(handler DeadContentHandler) {
 	u.deadContent = handler
 }
 
-// fsKey builds a cache key for fs map entries efficiently.
+// fsKey builds a cache key for fs map entries efficiently. filename is whatever
+// the caller addressed the file by: its bare name or its storage.NZB.FileID.
 // Uses direct byte slice manipulation to avoid strings.Builder overhead.
 func fsKey(nzoID, filename string) string {
 	// Single allocation: nzoID + "::" + filename
@@ -459,7 +461,7 @@ func (u *Usenet) initStreamsDir(streamsDir string) {
 	}
 }
 
-func (u *Usenet) createEntry(file *storage.NZBFile, generation string) (*fsEntry, error) {
+func (u *Usenet) createEntry(file *storage.NZBFile, fileID, generation string) (*fsEntry, error) {
 	volumes := GetFileVolumes(file)
 	if len(volumes) == 0 {
 		return nil, fmt.Errorf("no volumes available for file %s", file.Name)
@@ -476,6 +478,7 @@ func (u *Usenet) createEntry(file *storage.NZBFile, generation string) (*fsEntry
 		fs:         usenetFS,
 		volumes:    volumes,
 		generation: generation,
+		fileID:     fileID,
 	}, nil
 }
 
@@ -509,17 +512,17 @@ func (u *Usenet) getOrCreateEntryForGeneration(ctx context.Context, nzoID, gener
 	}
 
 	// Slow path: need to create entry
-	file, durableGeneration, err := u.getFileForGeneration(nzoID, generation, filename)
+	file, fileID, durableGeneration, err := u.getFileForGeneration(nzoID, generation, filename)
 	if err != nil {
 		return nil, err
 	}
 
 	// Pre-checks
-	if err := u.preStreamChecks(file); err != nil {
+	if err := u.preStreamChecks(file, fileID); err != nil {
 		return nil, err
 	}
 
-	newEntry, err := u.createEntry(file, durableGeneration)
+	newEntry, err := u.createEntry(file, fileID, durableGeneration)
 	if err != nil {
 		return nil, err
 	}
@@ -887,7 +890,42 @@ func (u *Usenet) CheckFile(ctx context.Context, nzoID, filename string) error {
 // any segment, so every segment is then checked, and finally real bytes are
 // read, for at most readTimeout. nil means the providers contradict the mark;
 // errors classify like those of CheckFile and CheckFileReadable.
+//
+// A name shared by several files is only dead when all of them are, so each one
+// is asked about: one that reads clears the name, and one without an answer
+// leaves it undecided.
 func (u *Usenet) RecheckFailedFile(ctx context.Context, nzoID, filename string, window int64, points int, readTimeout time.Duration) error {
+	nzb, err := u.nzbStorage.GetNZBHeader(nzoID)
+	if err != nil {
+		return fmt.Errorf("metadata load failed: %w", err)
+	}
+	index := nzb.ResolveFile(filename)
+	if index < 0 {
+		return fmt.Errorf("file %q not found in NZB %s", filename, nzoID)
+	}
+	var dead, undecided error
+	for i := range nzb.Files {
+		if i != index && nzb.Files[i].Name != filename {
+			continue
+		}
+		err := u.recheckFile(ctx, nzoID, nzb.FileID(i), window, points, readTimeout)
+		switch {
+		case err == nil:
+			return nil
+		case errors.Is(err, customerror.UsenetSegmentMissingError) || nntp.IsContentMissingError(err):
+			dead = err
+		default:
+			undecided = err
+		}
+	}
+	if undecided != nil {
+		return undecided
+	}
+	return dead
+}
+
+// recheckFile is RecheckFailedFile for one exact file.
+func (u *Usenet) recheckFile(ctx context.Context, nzoID, filename string, window int64, points int, readTimeout time.Duration) error {
 	checked := 0
 	for _, percent := range []int{config.Get().Usenet.AvailabilitySamplePercent, 100} {
 		messageIDs, err := u.nzbStorage.sampleFileMessageIDs(nzoID, filename, percent, true)
@@ -910,15 +948,14 @@ func (u *Usenet) RecheckFailedFile(ctx context.Context, nzoID, filename string, 
 	if err != nil {
 		return fmt.Errorf("metadata load failed: %w", err)
 	}
-	for i := range nzb.Files {
-		if nzb.Files[i].Name == filename {
-			readCtx, cancel := context.WithTimeout(ctx, readTimeout)
-			defer cancel()
-			_, err := u.readFileSample(readCtx, &nzb.Files[i], window, points)
-			return err
-		}
+	index := nzb.ResolveFile(filename)
+	if index < 0 {
+		return fmt.Errorf("file %q not found in NZB %s", filename, nzoID)
 	}
-	return fmt.Errorf("file %s not found in NZB %s", filename, nzoID)
+	readCtx, cancel := context.WithTimeout(ctx, readTimeout)
+	defer cancel()
+	_, err = u.readFileSample(readCtx, &nzb.Files[index], window, points)
+	return err
 }
 
 func (u *Usenet) CheckFileAvailability(ctx context.Context, file *storage.NZBFile, samplePercent int) error {
@@ -950,11 +987,11 @@ func (u *Usenet) CheckFileAvailability(ctx context.Context, file *storage.NZBFil
 // dead, anything else means indeterminate. Only a typed error from the NNTP layer
 // is such a verdict; a read that comes up empty or short is not one.
 func (u *Usenet) CheckFileReadable(ctx context.Context, nzoID, filename string, window int64, points int) (int64, error) {
-	file, err := u.getFile(nzoID, filename)
+	file, fileID, err := u.getFile(nzoID, filename)
 	if err != nil {
 		return 0, err
 	}
-	if err := u.preStreamChecks(file); err != nil {
+	if err := u.preStreamChecks(file, fileID); err != nil {
 		return 0, err
 	}
 	return u.readFileSample(ctx, file, window, points)
@@ -1232,36 +1269,35 @@ func (u *Usenet) Close() error {
 	return nil
 }
 
-func (u *Usenet) getFile(nzoID, filename string) (*storage.NZBFile, error) {
-	file, _, err := u.getFileForGeneration(nzoID, "", filename)
-	return file, err
+func (u *Usenet) getFile(nzoID, filename string) (file *storage.NZBFile, fileID string, err error) {
+	file, fileID, _, err = u.getFileForGeneration(nzoID, "", filename)
+	return file, fileID, err
 }
 
-func (u *Usenet) getFileForGeneration(nzoID, generation, filename string) (*storage.NZBFile, string, error) {
+// getFileForGeneration returns the file filename resolves to, with its identity
+// within the NZB and the generation that supplied it.
+func (u *Usenet) getFileForGeneration(nzoID, generation, filename string) (found *storage.NZBFile, fileID, durableGeneration string, err error) {
 	nzb, err := u.nzbStorage.GetNZB(nzoID)
 	if err != nil {
-		return nil, "", fmt.Errorf("metadata load failed: %w", err)
+		return nil, "", "", fmt.Errorf("metadata load failed: %w", err)
 	}
 	if generation != "" {
 		if err := requireNZBGeneration(nzoID, generation, nzb.Generation); err != nil {
-			return nil, "", err
+			return nil, "", "", err
 		}
 	}
-	for i := range nzb.Files {
-		source := nzb.Files[i]
-		if source.Name != filename {
-			continue
-		}
-		if source.IsDeleted {
-			return nil, "", customerror.NewArticleNotFoundError(fmt.Errorf("articles missing on provider for %q", filename))
-		}
-		file := source
-		if file.NzbID == "" {
-			file.NzbID = nzoID
-		}
-		return &file, nzb.Generation, nil
+	index := nzb.ResolveFile(filename)
+	if index < 0 {
+		return nil, "", "", fmt.Errorf("file %q not found in NZB %s", filename, nzoID)
 	}
-	return nil, "", fmt.Errorf("file %s not found in NZB %s", filename, nzoID)
+	file := nzb.Files[index]
+	if file.IsDeleted {
+		return nil, "", "", customerror.NewArticleNotFoundError(fmt.Errorf("articles missing on provider for %q", filename))
+	}
+	if file.NzbID == "" {
+		file.NzbID = nzoID
+	}
+	return &file, nzb.FileID(index), nzb.Generation, nil
 }
 
 // IsFilePermanentlyFailed checks both the hot failure cache and durable NZB
@@ -1304,12 +1340,10 @@ func (u *Usenet) isFilePermanentlyFailedForGeneration(nzoID, generation, filenam
 	if err != nil {
 		return nil
 	}
-	for i := range nzb.Files {
-		if nzb.Files[i].Name == filename && nzb.Files[i].IsDeleted {
-			cause := fmt.Errorf("articles missing on provider for %q", filename)
-			u.failedFiles.Store(key, cause)
-			return customerror.NewArticleNotFoundError(cause)
-		}
+	if i := nzb.ResolveFile(filename); i >= 0 && nzb.Files[i].IsDeleted {
+		cause := fmt.Errorf("articles missing on provider for %q", filename)
+		u.failedFiles.Store(key, cause)
+		return customerror.NewArticleNotFoundError(cause)
 	}
 	return nil
 }
@@ -1465,43 +1499,14 @@ func (u *Usenet) prepareStreamsForGeneration(nzoID, generation string, filenames
 	return sizes, fileErrors, nil
 }
 
-func (u *Usenet) getFiles(nzoID string, filenames []string) (map[string]*storage.NZBFile, error) {
-	nzb, err := u.nzbStorage.GetNZB(nzoID)
-	if err != nil {
-		return nil, fmt.Errorf("metadata load failed: %w", err)
-	}
-
-	requested := make(map[string]struct{}, len(filenames))
-	for _, filename := range filenames {
-		requested[filename] = struct{}{}
-	}
-
-	files := make(map[string]*storage.NZBFile, len(requested))
-	for i := range nzb.Files {
-		source := nzb.Files[i]
-		if source.IsDeleted {
-			continue
-		}
-		if _, ok := requested[source.Name]; !ok {
-			continue
-		}
-		file := source
-		if file.NzbID == "" {
-			file.NzbID = nzoID
-		}
-		files[file.Name] = &file
-	}
-	return files, nil
-}
-
-func (u *Usenet) preStreamChecks(file *storage.NZBFile) error {
+func (u *Usenet) preStreamChecks(file *storage.NZBFile, fileID string) error {
 	// Check if we have Segments
 	if len(file.Segments) == 0 {
 		return fmt.Errorf("file has no Segments: %s", file.Name)
 	}
 
 	// Check if file was marked as failed previously
-	if cause, ok := u.failedFiles.Load(fsKey(file.NzbID, file.Name)); ok {
+	if cause, ok := u.failedFiles.Load(fsKey(file.NzbID, fileID)); ok {
 		return customerror.NewArticleNotFoundError(cause)
 	}
 
@@ -1630,7 +1635,7 @@ func (u *Usenet) streamForGeneration(ctx context.Context, nzoID, generation, fil
 	}
 	primed, primeErr := io.ReadAtLeast(section, buf[:primeLen], 1)
 	if primeErr != nil {
-		return u.classifyStreamFailure(ctx, nzoID, ufsEntry.generation, filename, primeErr)
+		return u.classifyStreamFailure(ctx, nzoID, ufsEntry.generation, ufsEntry.fileID, primeErr)
 	}
 
 	readyInfo := StreamReadyInfo{Size: readerSize, Start: rangeStart, End: rangeEnd}
@@ -1670,7 +1675,7 @@ func (u *Usenet) streamForGeneration(ctx context.Context, nzoID, generation, fil
 
 	// Use a safe copy loop that checks context and validates read counts
 	_, err = safeCopyBuffer(ctx, out, section, buf)
-	return u.classifyStreamFailure(ctx, nzoID, ufsEntry.generation, filename, err)
+	return u.classifyStreamFailure(ctx, nzoID, ufsEntry.generation, ufsEntry.fileID, err)
 }
 
 // classifyStreamFailure maps a stream read/copy failure onto the response
@@ -1678,7 +1683,11 @@ func (u *Usenet) streamForGeneration(ctx context.Context, nzoID, generation, fil
 // everything, then a definitive content-missing verdict is recorded durably
 // (and surfaces as a permanent 410) so later requests short-circuit instead of
 // re-fetching a dead article on every retry.
-func (u *Usenet) classifyStreamFailure(ctx context.Context, nzoID, generation, filename string, err error) error {
+//
+// fileID must identify the file whose bytes were being read. The name the client
+// asked for will not do: once that file is marked, its name resolves to a live
+// namesake, and a second failing read of the dead file would condemn it.
+func (u *Usenet) classifyStreamFailure(ctx context.Context, nzoID, generation, fileID string, err error) error {
 	if err == nil {
 		return nil
 	}
@@ -1686,7 +1695,7 @@ func (u *Usenet) classifyStreamFailure(ctx context.Context, nzoID, generation, f
 		return contextError(ctx)
 	}
 	if nntp.IsContentMissingError(err) {
-		return u.recordPermanentArticleFailureForGeneration(nzoID, generation, filename, err)
+		return u.recordPermanentArticleFailureForGeneration(nzoID, generation, fileID, err)
 	}
 	return err
 }
@@ -1705,7 +1714,8 @@ func (u *Usenet) recordPermanentArticleFailureForGeneration(nzoID, generation, f
 	u.logger.Warn().
 		Err(articleErr).
 		Str("nzb_id", nzoID).
-		Str("file", filename).
+		Str("file", census.name).
+		Str("file_id", census.fileID).
 		Str("provider_replies", nntp.FormatProviderReplies(nntp.ProviderReplies(articleErr))).
 		Msg("Usenet file marked permanently failed: a read found its articles missing")
 
@@ -1721,7 +1731,7 @@ func (u *Usenet) recordPermanentArticleFailureForGeneration(nzoID, generation, f
 	// thing lost is the *arr finding out promptly, and the nightly sweep is the
 	// backstop for that.
 	if u.deadContent != nil {
-		u.deadContent(nzoID, filename, census.dead, census.total, cause)
+		u.deadContent(nzoID, census.name, census.dead, census.total, cause)
 	}
 	return customerror.NewArticleNotFoundError(cause)
 }
@@ -1747,15 +1757,22 @@ func (u *Usenet) recordPermanentArticleFailureLocked(nzoID, generation, filename
 	}
 
 	u.runLifecycleTestHook("failure-publish", nzoID)
-	key := fsKey(nzoID, filename)
-	if u.fs != nil {
-		if entry, ok := u.fs.Load(key); ok {
-			u.retireFSEntry(key, entry)
+	// Everything cached under any way to address this file describes it, and a
+	// bare name may resolve to a live namesake from now on.
+	for _, ref := range census.refs {
+		key := fsKey(nzoID, ref)
+		if u.fs != nil {
+			if entry, ok := u.fs.Load(key); ok {
+				u.retireFSEntry(key, entry)
+			}
+		}
+		if u.preparedSizes != nil {
+			u.preparedSizes.Delete(key)
 		}
 	}
-	u.failedFiles.Store(key, cause)
-	if u.preparedSizes != nil {
-		u.preparedSizes.Delete(key)
+	u.failedFiles.Store(fsKey(nzoID, census.fileID), cause)
+	if census.nameDead {
+		u.failedFiles.Store(fsKey(nzoID, census.name), cause)
 	}
 	return census, nil
 }
@@ -1823,12 +1840,12 @@ func safeCopyBuffer(ctx context.Context, dst io.Writer, src io.Reader, buf []byt
 
 // Touch validates that the first segment of a file is available via NNTP STAT
 func (u *Usenet) Touch(ctx context.Context, nzoID, filename string) error {
-	file, err := u.getFile(nzoID, filename)
+	file, fileID, err := u.getFile(nzoID, filename)
 	if err != nil {
 		return fmt.Errorf("failed to get file: %w", err)
 	}
 
-	if err := u.preStreamChecks(file); err != nil {
+	if err := u.preStreamChecks(file, fileID); err != nil {
 		return err
 	}
 
@@ -2238,16 +2255,20 @@ func (u *Usenet) markAsCompleted(nzb *storage.NZB) error {
 	// Preserve a size correction committed after this parser snapshot was
 	// created, but only when the immutable segment layout still identifies the
 	// same logical file.
-	currentFiles := make(map[string]*storage.NZBFile, len(current.Files))
-	for i := range current.Files {
-		currentFiles[current.Files[i].Name] = &current.Files[i]
-	}
+	// The segments also tell apart files that share a name.
 	sizesMerged := false
 	for i := range nzb.Files {
-		durable := currentFiles[nzb.Files[i].Name]
-		if durable != nil && durable.Size > 0 && sameNZBSegments(durable.Segments, nzb.Files[i].Segments) && durable.Size != nzb.Files[i].Size {
-			nzb.Files[i].Size = durable.Size
-			sizesMerged = true
+		file := &nzb.Files[i]
+		for j := range current.Files {
+			durable := &current.Files[j]
+			if durable.Name != file.Name || !sameNZBSegments(durable.Segments, file.Segments) {
+				continue
+			}
+			if durable.Size > 0 && durable.Size != file.Size {
+				file.Size = durable.Size
+				sizesMerged = true
+			}
+			break
 		}
 	}
 	if sizesMerged {
