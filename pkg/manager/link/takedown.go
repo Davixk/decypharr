@@ -1,6 +1,7 @@
 package link
 
 import (
+	"slices"
 	"sync"
 
 	"github.com/sirrobot01/decypharr/internal/config"
@@ -30,6 +31,9 @@ import (
 type takedownLedger struct {
 	mu    sync.Mutex
 	files map[string]map[string]int // entry key -> filename -> confirmed refusals
+	// refusers: entry key -> filename -> providers that took the file down. It
+	// outlives a re-acquisition, because a takedown there still stands.
+	refusers map[string]map[string][]string
 }
 
 // record counts one confirmed takedown refusal for filename under key.
@@ -68,10 +72,59 @@ func (l *takedownLedger) record(key, filename string, threshold int) (fileDead b
 	return perFile[filename] >= threshold, deadFiles
 }
 
-// forget drops everything recorded for an entry lifecycle. Called once the
-// evidence has been acted on (the entry was condemned) or invalidated (the
-// entry was re-acquired somewhere else and is being served again), so the ledger
-// never outlives its usefulness.
+// refuse records that provider took filename down and returns, sorted, every
+// provider that has.
+func (l *takedownLedger) refuse(key, filename, provider string) []string {
+	if key == "" {
+		return []string{provider}
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.refusers == nil {
+		l.refusers = make(map[string]map[string][]string)
+	}
+	if l.refusers[key] == nil {
+		l.refusers[key] = make(map[string][]string)
+	}
+	by := l.refusers[key][filename]
+	if !slices.Contains(by, provider) {
+		by = append(by, provider)
+		slices.Sort(by)
+		l.refusers[key][filename] = by
+	}
+	return slices.Clone(by)
+}
+
+// refusedWhole reports whether each of providers took down EVERY live file. One
+// that was skipped because it refused a single file may still serve the others.
+// The active provider is judged by record's count, which honours the threshold.
+func (l *takedownLedger) refusedWhole(entry *storage.Entry, providers []string) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	byFile := l.refusers[takedownLedgerKey(entry)]
+	for name, file := range entry.Files {
+		if file == nil || file.Deleted {
+			continue
+		}
+		for _, provider := range providers {
+			if provider != entry.ActiveProvider && !slices.Contains(byFile[name], provider) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// reacquired voids the per-file count: it described the provider the entry has
+// just left. Which providers took the content down is kept.
+func (l *takedownLedger) reacquired(key string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	delete(l.files, key)
+}
+
+// forget drops everything recorded for an entry lifecycle, once the evidence has
+// been acted on (the entry was condemned).
 func (l *takedownLedger) forget(key string) {
 	if key == "" {
 		return
@@ -79,6 +132,7 @@ func (l *takedownLedger) forget(key string) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	delete(l.files, key)
+	delete(l.refusers, key)
 }
 
 // takedownLedgerKey scopes the evidence by INFOHASH, deliberately, and not by

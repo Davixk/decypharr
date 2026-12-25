@@ -355,3 +355,23 @@ func IsContentTakedown(err error) bool {
 	}
 	return false
 }
+
+// providerRefusal marks an error as a provider's ANSWER that it does not hold
+// the content and will not serve it for this submission.
+type providerRefusal struct{ error }
+
+func (e providerRefusal) Unwrap() error { return e.error }
+
+// NewProviderRefusal marks err as a definitive refusal by one provider. Only a
+// state the provider positively reported qualifies: a throttle, a timeout, a 5xx
+// or a transfer still being prepared must stay unmarked. The text is unchanged.
+//
+// It is weaker than NewContentGoneError on purpose. "I have no copy" says nothing
+// about other providers, so on its own it condemns nothing.
+func NewProviderRefusal(err error) error { return providerRefusal{err} }
+
+// IsProviderRefusal reports whether err carries a provider's definitive refusal.
+func IsProviderRefusal(err error) bool {
+	var refusal providerRefusal
+	return errors.As(err, &refusal)
+}

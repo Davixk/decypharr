@@ -521,27 +521,46 @@ func (ad *AllDebrid) GetTorrent(torrentId string) (*types.Torrent, error) {
 }
 
 func (ad *AllDebrid) UpdateTorrent(t *types.Torrent) error {
+	_, err := ad.refreshMagnet(t)
+	return err
+}
+
+// refreshMagnet updates t and returns AllDebrid's own status code, which the
+// normalized t.Status cannot express.
+func (ad *AllDebrid) refreshMagnet(t *types.Torrent) (int, error) {
 	if t == nil {
-		return fmt.Errorf("alldebrid magnet status: cannot update a nil torrent")
+		return 0, fmt.Errorf("alldebrid magnet status: cannot update a nil torrent")
 	}
 	var res MagnetStatusResponse
 
 	_, err := ad.doRequest(allDebridMagnetStatusEndpoint, map[string]string{"id": t.Id}, &res)
 	if err != nil {
-		return err
+		return 0, err
 	}
 
 	data, err := magnetForID(&res, t.Id)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	ad.applyMagnetInfo(t, data)
-	return nil
+	return data.StatusCode, nil
+}
+
+// refusedByAlldebrid marks err when the status code says AllDebrid lacks the
+// content or will not take it: 1 downloading, 7 no peers in 20 minutes, 8 too
+// big, 10 over 72 hours. Queued (0), content it has and is moving (2, 3) and its
+// own faults (5, 6, 9) say nothing definitive, and 11 is only about an old copy.
+func refusedByAlldebrid(statusCode int, err error) error {
+	switch statusCode {
+	case 1, 7, 8, 10:
+		return customerror.NewProviderRefusal(err)
+	}
+	return err
 }
 
 func (ad *AllDebrid) CheckStatus(torrent *types.Torrent) (*types.Torrent, error) {
 	for {
-		err := ad.UpdateTorrent(torrent)
+		statusCode, err := ad.refreshMagnet(torrent)
 
 		if err != nil || torrent == nil {
 			return torrent, err
@@ -552,13 +571,11 @@ func (ad *AllDebrid) CheckStatus(torrent *types.Torrent) (*types.Torrent, error)
 			return torrent, nil
 		case types.TorrentStatusDownloading:
 			if !torrent.DownloadUncached {
-				return torrent, fmt.Errorf("torrent: %s not cached", torrent.Name)
+				return torrent, refusedByAlldebrid(statusCode, fmt.Errorf("torrent: %s not cached", torrent.Name))
 			}
 			return torrent, nil
-		case types.TorrentStatusError:
-			return torrent, fmt.Errorf("torrent: %s has error", torrent.Name)
 		default:
-			return torrent, fmt.Errorf("torrent: %s has error", torrent.Name)
+			return torrent, refusedByAlldebrid(statusCode, fmt.Errorf("torrent: %s has error", torrent.Name))
 		}
 	}
 }

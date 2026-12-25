@@ -112,8 +112,13 @@ func BadMarker(fn func(entry *storage.Entry) error) EntryBadMarker {
 // Its distinct signature makes a miswire in New a compile error.
 type EntryLinkPersister func(entry *storage.Entry, provider, filename string) error
 
-// EntryReacquirer re-inserts an entry on providers OTHER than the one it is
-// currently active on.
+// ErrRefusedEverywhere is the re-acquire hook's one verdict: no debrid is left
+// that has not definitively refused the content. Any other error means at least
+// one of them was never heard, and the entry must be left alone.
+var ErrRefusedEverywhere = errors.New("every debrid refused this content")
+
+// EntryReacquirer re-inserts an entry on providers OTHER than those in refusedBy,
+// which always includes the one it is currently active on.
 //
 // It exists for exactly one caller: a confirmed legal takedown. Re-submitting
 // the same magnet to the provider that just answered "this release has been
@@ -124,11 +129,11 @@ type EntryLinkPersister func(entry *storage.Entry, provider, filename string) er
 // difference between correctly parking dead content and destroying content that
 // was fine somewhere else.
 type EntryReacquirer struct {
-	fn func(ctx context.Context, entry *storage.Entry) error
+	fn func(ctx context.Context, entry *storage.Entry, refusedBy []string) error
 }
 
 // Reacquirer wraps fn as the cross-provider re-acquire hook.
-func Reacquirer(fn func(ctx context.Context, entry *storage.Entry) error) EntryReacquirer {
+func Reacquirer(fn func(ctx context.Context, entry *storage.Entry, refusedBy []string) error) EntryReacquirer {
 	return EntryReacquirer{fn: fn}
 }
 
@@ -532,10 +537,10 @@ func (s *Service) handleBadLink(ctx context.Context, err error, entry *storage.E
 // provider's classification.
 //
 // WHOSE FAULT IT IS. A takedown is PROVIDER-SCOPED. Before condemning anything,
-// the other configured debrids are asked once — skipping the provider that
-// issued the refusal, which is guaranteed futile. If one of them can serve the
+// the other configured debrids are asked once — skipping any that already issued
+// the refusal, which is guaranteed futile. If one of them can serve the
 // content, the entry is simply re-acquired there and nothing is condemned at
-// all. That is the asymmetry being respected: wrongly condemning good content
+// all. If one of them could not be heard, nothing is condemned either. That is the asymmetry being respected: wrongly condemning good content
 // costs a re-download plus an indexer search, and content alive on another
 // debrid is good content.
 //
@@ -569,34 +574,38 @@ func (s *Service) handleTakedown(ctx context.Context, err error, entry *storage.
 		return emptyDownloadLink, err
 	}
 
-	// Ask the OTHER debrids once. attempt bounds this the same way it bounds the
-	// transient re-insertion loop, so a takedown on every configured provider
-	// cannot turn into an unbounded cascade.
-	if s.reacquirer.fn != nil && attempt < MaxReinsertionAttempt {
-		reacquireErr := s.reacquirer.fn(ctx, entry)
-		if reacquireErr != nil && ctx.Err() != nil {
-			// The ask was cut short, so nobody has said the content is gone
-			// elsewhere. The refusal stays on the ledger and the next read asks.
-			return emptyDownloadLink, err
-		}
-		if reacquireErr != nil {
-			s.logger.Debug().Err(reacquireErr).
-				Str("infohash", entry.InfoHash).
-				Msg("No other debrid could re-acquire content taken down on the active provider")
-		} else if !entry.Bad {
-			// Somebody else has it. The refusal was about one provider, not about
-			// the content, so the evidence gathered against it is void.
-			s.takedowns.forget(key)
-			s.logger.Info().
-				Str("infohash", entry.InfoHash).
-				Str("name", entry.Name).
-				Str("provider", entry.ActiveProvider).
-				Msg("Content taken down on one debrid was re-acquired on another; not condemning")
-			return s.fetchAndValidate(ctx, entry, filename, attempt+1)
-		}
+	// Ask the OTHER debrids once. Each takedown adds its provider to refusedBy, so
+	// a release taken down on every debrid runs out of debrids to ask instead of
+	// bouncing between them.
+	refusedBy := s.takedowns.refuse(key, filename, entry.ActiveProvider)
+	if s.reacquirer.fn == nil || attempt >= MaxReinsertionAttempt {
+		return emptyDownloadLink, err
+	}
+	reacquireErr := s.reacquirer.fn(ctx, entry, refusedBy)
+	if reacquireErr == nil && !entry.Bad {
+		// Somebody else has it. The refusal was about one provider, not about
+		// the content, so the count gathered against the entry is void.
+		s.takedowns.reacquired(key)
+		s.logger.Info().
+			Str("infohash", entry.InfoHash).
+			Str("name", entry.Name).
+			Str("provider", entry.ActiveProvider).
+			Msg("Content taken down on one debrid was re-acquired on another; not condemning")
+		return s.fetchAndValidate(ctx, entry, filename, attempt+1)
+	}
+	if !errors.Is(reacquireErr, ErrRefusedEverywhere) {
+		// 🛑 UNREACHABLE IS NOT "NO". An outage, a timeout, a closed debrid or a
+		// cancelled ask leaves the question open: this read fails, nothing is
+		// condemned, and the next read asks again.
+		s.logger.Warn().Err(reacquireErr).
+			Str("infohash", entry.InfoHash).
+			Str("name", entry.Name).
+			Strs("refused_by", refusedBy).
+			Msg("Content is taken down here, but not every other debrid gave a definitive answer; keeping the entry")
+		return emptyDownloadLink, err
 	}
 
-	if live > 0 && deadFiles < live {
+	if (live > 0 && deadFiles < live) || !s.takedowns.refusedWhole(entry, refusedBy) {
 		// Partially dead. The surviving files still serve, so their symlinks
 		// stay valid and the arr keeps the release. Say so — a correct refusal
 		// to act is otherwise indistinguishable from a broken one.

@@ -2,6 +2,7 @@ package alldebrid
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -14,6 +15,7 @@ import (
 
 	"github.com/rs/zerolog"
 	"github.com/sirrobot01/decypharr/internal/config"
+	"github.com/sirrobot01/decypharr/internal/customerror"
 	"github.com/sirrobot01/decypharr/internal/request"
 	"github.com/sirrobot01/decypharr/internal/utils"
 	"github.com/sirrobot01/decypharr/pkg/debrid/account"
@@ -654,6 +656,27 @@ func TestGetAlldebridStatus(t *testing.T) {
 	for _, test := range tests {
 		if got := getAlldebridStatus(test.code); got != test.want {
 			t.Errorf("getAlldebridStatus(%d) = %q, want %q", test.code, got, test.want)
+		}
+	}
+}
+
+// Only a code that says AllDebrid lacks the content, or will not take it, is a
+// refusal. Queued, content being moved and its own faults are not answers.
+func TestCheckStatusMarksOnlyDefinitiveRefusals(t *testing.T) {
+	refused := map[int]bool{1: true, 7: true, 8: true, 10: true}
+	for code := range 13 {
+		if code == 4 {
+			continue // ready
+		}
+		ad := newTestAllDebrid(t, func(w http.ResponseWriter, _ *http.Request) {
+			writeTestJSON(t, w, fmt.Sprintf(`{"status":"success","data":{"magnets":[{"id":42,"filename":"Movie.mkv","statusCode":%d}]}}`, code))
+		})
+		_, err := ad.CheckStatus(&types.Torrent{Id: "42"})
+		if err == nil || !strings.Contains(err.Error(), "Movie.mkv") {
+			t.Fatalf("code %d: CheckStatus() error = %v, want the torrent's own failure", code, err)
+		}
+		if got := customerror.IsProviderRefusal(err); got != refused[code] {
+			t.Errorf("code %d: refusal = %t, want %t", code, got, refused[code])
 		}
 	}
 }

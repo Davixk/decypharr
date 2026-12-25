@@ -48,11 +48,15 @@ func newLinkServiceWith(t *testing.T, client *countingClient, repairer, reacquir
 	config.SetConfigPath(t.TempDir())
 	clients := xsync.NewMap[string, debrid.Client]()
 	clients.Store("provider", client)
+	var ask EntryReacquirer
+	if reacquirer != nil {
+		ask = Reacquirer(func(ctx context.Context, entry *storage.Entry, _ []string) error { return reacquirer(ctx, entry) })
+	}
 	// A deliberately generous ceiling: it must never fire in these tests, so
 	// they keep asserting the SAME semantics they always did — but they now
 	// assert them through the bounded/detached resolution path that production
 	// uses, not the disabled escape hatch.
-	return New(clients, nil, Repairer(repairer), Reacquirer(reacquirer), BadMarker(badMarker), nil, Pruner(pruner), http.DefaultClient, 0, func() time.Duration { return 30 * time.Second }, zerolog.Nop())
+	return New(clients, nil, Repairer(repairer), ask, BadMarker(badMarker), nil, Pruner(pruner), http.DefaultClient, 0, func() time.Duration { return 30 * time.Second }, zerolog.Nop())
 }
 
 // TestBadEntryReadReturnsPermanentGoneWithoutProviderCalls covers FIX X and

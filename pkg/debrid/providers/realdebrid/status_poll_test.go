@@ -148,3 +148,29 @@ func TestCheckStatusDoesNotCutOffAProviderThatAdvances(t *testing.T) {
 		t.Fatalf("premise check failed: the poll did not re-poll after selecting files (info=%d)", infoCalls.Load())
 	}
 }
+
+// Only a state in which RealDebrid positively lacks the content is a refusal. The
+// rest are failures to serve it right now and must not read as an answer.
+func TestCheckStatusMarksOnlyDefinitiveRefusals(t *testing.T) {
+	for status, refused := range map[string]bool{
+		"downloading": true, "magnet_error": true, "virus": true, "dead": true,
+		"magnet_conversion": false, "queued": false, "compressing": false, "uploading": false,
+		"error": false, "a status added next year": false,
+	} {
+		var infoCalls, selectCalls atomic.Int32
+		rd := newTestRealDebrid(t, statusPollHandler(t, func(int32) string { return status }, &infoCalls, &selectCalls))
+		t.Run(status, func(t *testing.T) {
+			t.Parallel() // each check sleeps one poll interval
+			_, err := rd.CheckStatus(&types.Torrent{Id: "rd-torrent"})
+			if err == nil {
+				t.Fatal("CheckStatus() = nil error")
+			}
+			if got := customerror.IsProviderRefusal(err); got != refused {
+				t.Fatalf("refusal = %t for %v, want %t", got, err, refused)
+			}
+			if customerror.IsContentPermanentlyGone(err) {
+				t.Fatalf("%v became a content verdict", err)
+			}
+		})
+	}
+}

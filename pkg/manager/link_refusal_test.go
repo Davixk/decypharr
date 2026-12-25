@@ -109,7 +109,10 @@ func newRefusalStreamManager(t *testing.T, client *cachedLinkClient, server *htt
 	m := &Manager{streamClient: server.Client(), config: &config.Config{}, logger: zerolog.Nop()}
 	m.linkService = link.New(clients, nil,
 		link.Repairer(forbidCtx("re-insertion")),
-		link.Reacquirer(forbidCtx("ReacquireEntryElsewhere")),
+		link.Reacquirer(func(context.Context, *storage.Entry, []string) error {
+			t.Error("ReacquireEntryElsewhere ran on a CDN refusal")
+			return nil
+		}),
 		link.BadMarker(forbid("the bad-marker")),
 		nil,
 		link.Pruner(forbid("the pruner")),

@@ -919,7 +919,14 @@ func (r *RealDebrid) CheckStatus(t *types.Torrent) (*types.Torrent, error) {
 			return t, nil
 		} else if t.Status == types.TorrentStatusDownloading {
 			if !t.DownloadUncached {
-				return t, fmt.Errorf("torrent: %s not cached", t.Name)
+				err := fmt.Errorf("torrent: %s not cached", t.Name)
+				// Only "downloading" says RealDebrid lacks the content. The other
+				// in-progress states are a magnet still being resolved, a queue, or
+				// content it already has and is packing.
+				if debridStatus == "downloading" {
+					err = customerror.NewProviderRefusal(err)
+				}
+				return t, err
 			}
 			return t, nil
 		} else {
@@ -928,7 +935,13 @@ func (r *RealDebrid) CheckStatus(t *types.Torrent) (*types.Torrent, error) {
 				Str("debrid_status", debridStatus).
 				Str("mapped_status", string(t.Status)).
 				Msg("Unexpected debrid status, treating as error")
-			return t, fmt.Errorf("torrent: %s has error status: %s", t.Name, debridStatus)
+			err := fmt.Errorf("torrent: %s has error status: %s", t.Name, debridStatus)
+			switch debridStatus {
+			case "magnet_error", "virus", "dead":
+				// "error" is not here: it names a fault, not the content.
+				err = customerror.NewProviderRefusal(err)
+			}
+			return t, err
 		}
 	}
 }

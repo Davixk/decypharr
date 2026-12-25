@@ -2,12 +2,21 @@ package manager
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"maps"
+	"net/http"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/rs/zerolog"
+	"github.com/sirrobot01/decypharr/internal/config"
 	"github.com/sirrobot01/decypharr/internal/customerror"
 	debridTypes "github.com/sirrobot01/decypharr/pkg/debrid/types"
+	"github.com/sirrobot01/decypharr/pkg/manager/link"
+	"github.com/sirrobot01/decypharr/pkg/storage"
 )
 
 // TestAnsweredTransientAcrossEveryDebridLeavesNoDurableDamage is the regression
@@ -179,7 +188,7 @@ func TestReacquireElsewhereWithNoOtherDebridDoesNotCondemn(t *testing.T) {
 	m.clients.Store("alpha", client)
 	m.fixer.providerOrder = []string{"alpha"}
 
-	if err := m.ReacquireEntryElsewhere(context.Background(), snapshot); err == nil {
+	if err := m.ReacquireEntryElsewhere(context.Background(), snapshot, []string{snapshot.ActiveProvider}); err == nil {
 		t.Fatal("re-acquiring with no other debrid configured reported success")
 	}
 
@@ -189,5 +198,159 @@ func TestReacquireElsewhereWithNoOtherDebridDoesNotCondemn(t *testing.T) {
 	}
 	if current.Bad {
 		t.Fatal("a zero-attempt re-acquisition condemned the entry")
+	}
+}
+
+// 🔴 A TAKEDOWN NEEDS EVERY OTHER PROVIDER'S ANSWER. The active debrid answers 451
+// on a read. The entry is condemned and pruned only when every other debrid has
+// definitively refused the content; one that could not be heard keeps it alive.
+func TestTakedownCondemnsOnlyWhenEveryOtherProviderRefused(t *testing.T) {
+	var (
+		notCached = customerror.NewProviderRefusal(errors.New("torrent: Movie not cached"))
+		gone      = customerror.NewContentGoneError(nil)
+		outage    = errors.New("realdebrid API error: Status: 503")
+		timeout   = customerror.NewBackendTimeoutError(nil)
+	)
+	for _, tc := range []struct {
+		name      string
+		others    map[string]error // what each other debrid answers a submission
+		closed    []string
+		absent    []string // configured, but its client never started
+		condemned bool
+	}{
+		{name: "503 and timeout", others: map[string]error{"b": outage, "c": timeout}},
+		{name: "refusal and 503", others: map[string]error{"b": notCached, "c": outage}},
+		{name: "timeout and refusal", others: map[string]error{"b": timeout, "c": notCached}},
+		{name: "rate limit and refusal", others: map[string]error{"b": customerror.RateLimitedError, "c": notCached}},
+		{name: "refusal and closed", others: map[string]error{"b": notCached, "c": notCached}, closed: []string{"c"}},
+		{name: "refusal and absent", others: map[string]error{"b": notCached, "c": notCached}, absent: []string{"c"}},
+		{name: "two refusals", others: map[string]error{"b": notCached, "c": notCached}, condemned: true},
+		{name: "gone and refusal", others: map[string]error{"b": gone, "c": notCached}, condemned: true},
+		{name: "no other debrid", condemned: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newTakedownFixture(t, tc.closed)
+			for _, name := range slices.Sorted(maps.Keys(tc.others)) {
+				f.add(name, func() error { return tc.others[name] })
+				if slices.Contains(tc.absent, name) {
+					f.m.clients.Delete(name)
+				}
+			}
+			f.read(t)
+			f.requireCondemned(t, tc.condemned)
+
+			if !tc.condemned && tc.closed == nil && tc.absent == nil {
+				// The question stayed open, so the next read asks again.
+				for name := range tc.others {
+					tc.others[name] = notCached
+				}
+				f.read(t)
+				f.requireCondemned(t, true)
+			}
+		})
+	}
+}
+
+// Two debrids that both accept the magnet and both answer 451 on the link have
+// each refused it. The read must conclude, not bounce the entry between them, and
+// a third debrid still has to be asked.
+func TestTakedownOnEveryDebridConcludes(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		third     error
+		condemned bool
+	}{
+		{"both took it down", nil, true},
+		{"third refuses", customerror.NewProviderRefusal(errors.New("not cached")), true},
+		{"third is down", errors.New("503"), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newTakedownFixture(t, nil)
+			f.add("b", func() error { return nil }) // accepts the magnet
+			if tc.third != nil {
+				f.add("c", func() error { return tc.third })
+			}
+			f.read(t)
+			f.requireCondemned(t, tc.condemned)
+			if got := f.submits["a"]; got != 0 {
+				t.Errorf("the magnet went back to the debrid that took it down %d times", got)
+			}
+		})
+	}
+}
+
+// takedownFixture is one entry active on debrid "a" behind the production link
+// service and fixer. Every debrid answers 451 when asked for a link.
+type takedownFixture struct {
+	m       *Manager
+	hash    string
+	submits map[string]int
+	pruned  int
+}
+
+func newTakedownFixture(t *testing.T, closed []string) *takedownFixture {
+	t.Helper()
+	m := newProviderLifecycleManager(t)
+	m.config = &config.Config{}
+	for _, name := range closed {
+		no := false
+		m.config.Debrids = append(m.config.Debrids, config.Debrid{Name: name, AcceptNewPlacements: &no})
+	}
+	cfg := config.Get()
+	prune, threshold := cfg.Repair.Prune, cfg.DebridTakedownThreshold
+	cfg.Repair.Prune, cfg.DebridTakedownThreshold = true, 1
+	t.Cleanup(func() { cfg.Repair.Prune, cfg.DebridTakedownThreshold = prune, threshold })
+
+	f := &takedownFixture{m: m, hash: strings.Repeat("f", 40), submits: map[string]int{}}
+	m.fixer.providerOrder = nil
+	f.add("a", func() error { return errors.New("already took it down") })
+	persistLifecycleEntry(t, m, lifecycleEntry(f.hash, "a", "a-old"))
+	m.linkService = link.New(m.clients, nil,
+		link.Repairer(m.ReinsertEntry), link.Reacquirer(m.ReacquireEntryElsewhere),
+		link.BadMarker(m.persistLinkEntryBad), nil,
+		link.Pruner(func(*storage.Entry) error { f.pruned++; return nil }),
+		http.DefaultClient, 0, func() time.Duration { return 30 * time.Second }, zerolog.Nop())
+	return f
+}
+
+func (f *takedownFixture) add(name string, submitErr func() error) {
+	f.m.fixer.providerOrder = append(f.m.fixer.providerOrder, name)
+	f.m.clients.Store(name, &lifecycleDebridClient{
+		name: name,
+		submit: func(*debridTypes.Torrent) (*debridTypes.Torrent, error) {
+			f.submits[name]++
+			if err := submitErr(); err != nil {
+				return nil, err
+			}
+			return completedRemote(f.hash, name, name+"-new"), nil
+		},
+		getLink: func(string, *debridTypes.File) (debridTypes.DownloadLink, error) {
+			return debridTypes.DownloadLink{}, customerror.NewContentTakedownError(nil)
+		},
+	})
+}
+
+// read opens the entry's file the way the mount does.
+func (f *takedownFixture) read(t *testing.T) {
+	t.Helper()
+	entry, err := f.m.storage.Get(f.hash)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name := range entry.Files {
+		if _, err := f.m.linkService.GetLink(context.Background(), entry, name); !customerror.IsContentTakedown(err) {
+			t.Fatalf("GetLink = %v, want the takedown", err)
+		}
+	}
+}
+
+func (f *takedownFixture) requireCondemned(t *testing.T, want bool) {
+	t.Helper()
+	entry, err := f.m.storage.Get(f.hash)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := f.pruned == 1; entry.Bad != want || got != want || f.pruned > 1 {
+		t.Fatalf("bad = %t, pruned = %d; want condemned = %t", entry.Bad, f.pruned, want)
 	}
 }

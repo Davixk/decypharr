@@ -140,7 +140,7 @@ func TestConfirmedTakedownCondemnsAndPrunes(t *testing.T) {
 	pruned := atomic.Int32{}
 	svc := newLinkServiceWith(t, client,
 		func(context.Context, *storage.Entry) error { reinsertions.Add(1); return nil },
-		func(context.Context, *storage.Entry) error { return fmt.Errorf("no other debrid has it") },
+		func(context.Context, *storage.Entry) error { return ErrRefusedEverywhere },
 		func(*storage.Entry) error { return nil },
 		func(*storage.Entry) error { pruned.Add(1); return nil },
 	)
@@ -177,7 +177,7 @@ func TestTakedownWithPruneDisabledStillCondemnsButDoesNotDelete(t *testing.T) {
 
 	pruned := atomic.Int32{}
 	svc := newLinkServiceWith(t, client, nil,
-		func(context.Context, *storage.Entry) error { return fmt.Errorf("no other debrid has it") },
+		func(context.Context, *storage.Entry) error { return ErrRefusedEverywhere },
 		func(*storage.Entry) error { return nil },
 		func(*storage.Entry) error { pruned.Add(1); return nil },
 	)
@@ -205,7 +205,7 @@ func TestPartiallyTakenDownEntryIsNotCondemned(t *testing.T) {
 
 	pruned := atomic.Int32{}
 	svc := newLinkServiceWith(t, client, nil,
-		func(context.Context, *storage.Entry) error { return fmt.Errorf("no other debrid has it") },
+		func(context.Context, *storage.Entry) error { return ErrRefusedEverywhere },
 		func(*storage.Entry) error { return nil },
 		func(*storage.Entry) error { pruned.Add(1); return nil },
 	)
@@ -232,6 +232,83 @@ func TestPartiallyTakenDownEntryIsNotCondemned(t *testing.T) {
 	}
 }
 
+// A debrid is skipped once it took down the file being read. That covers one file:
+// the entry is not dead there until it took down every live file.
+func TestRefusalOfOneFileDoesNotStandForTheEntry(t *testing.T) {
+	entry := takedownEntry(strings.Repeat("e", 40), "S01E01.mkv", "S01E02.mkv")
+	var ledger takedownLedger
+	key := takedownLedgerKey(entry)
+	entry.ActiveProvider = "b"
+	if by := ledger.refuse(key, "S01E01.mkv", "a"); len(by) != 1 || by[0] != "a" {
+		t.Fatalf("refused by %v, want [a]", by)
+	}
+	if ledger.refusedWhole(entry, []string{"a", "b"}) {
+		t.Fatal("one refused file stood for the whole entry")
+	}
+	ledger.reacquired(key)
+	ledger.refuse(key, "S01E02.mkv", "a")
+	if !ledger.refusedWhole(entry, []string{"a", "b"}) {
+		t.Fatal("every live file was refused, before and after a re-acquisition, and it did not count")
+	}
+	entry.Files["S01E03.mkv"] = &storage.File{Name: "S01E03.mkv", Deleted: true}
+	if !ledger.refusedWhole(entry, []string{"a", "b"}) {
+		t.Fatal("a deleted file held up the verdict")
+	}
+	ledger.forget(key)
+	if ledger.refusedWhole(entry, []string{"a", "b"}) {
+		t.Fatal("forget kept the refusals")
+	}
+}
+
+// The same rule through a read: "provider" took down E02, so reading E02 skips it,
+// but it was never heard about E01. The entry is condemned only once it was.
+func TestSkippedDebridMustHaveRefusedEveryFile(t *testing.T) {
+	entry := takedownEntry(strings.Repeat("d", 40), "E01.mkv", "E02.mkv")
+	other := *entry.Providers["provider"]
+	other.Provider = "other"
+	entry.Providers["other"] = &other
+	client := &countingClient{err: customerror.NewContentTakedownError(nil)}
+	withPrune(t, true)
+	withTakedownThreshold(t, 1)
+
+	pruned := atomic.Int32{}
+	var fromProvider error // how "provider" answers once the entry has left it
+	svc := newLinkServiceWith(t, client, nil, nil,
+		func(*storage.Entry) error { return nil },
+		func(*storage.Entry) error { pruned.Add(1); return nil })
+	svc.clients.Store("other", client)
+	svc.reacquirer = Reacquirer(func(_ context.Context, e *storage.Entry, refusedBy []string) error {
+		switch strings.Join(refusedBy, " ") {
+		case "provider":
+			e.ActiveProvider = "other"
+			return nil
+		case "other":
+			return fromProvider
+		default:
+			return ErrRefusedEverywhere
+		}
+	})
+	read := func(name string) {
+		t.Helper()
+		if _, err := svc.GetLink(context.Background(), entry, name); !customerror.IsContentTakedown(err) {
+			t.Fatalf("GetLink(%s) = %v, want the takedown", name, err)
+		}
+	}
+
+	fromProvider = errors.New("503")
+	read("E02.mkv") // taken down on both
+	read("E01.mkv") // taken down on "other"; "provider" is unreachable
+	read("E02.mkv") // nobody left to ask about E02
+	if entry.Bad || pruned.Load() != 0 {
+		t.Fatalf("condemned (bad=%t pruned=%d) while a debrid was never heard about E01", entry.Bad, pruned.Load())
+	}
+	fromProvider = ErrRefusedEverywhere
+	read("E01.mkv")
+	if !entry.Bad || pruned.Load() != 1 {
+		t.Fatalf("bad=%t pruned=%d after every debrid refused every file", entry.Bad, pruned.Load())
+	}
+}
+
 // TestTakedownReacquiredOnAnotherDebridIsNotCondemned pins the asymmetry. A
 // takedown is provider-scoped; content alive on another debrid is good content,
 // and condemning it would cost a re-download plus an indexer search for nothing.
@@ -255,7 +332,7 @@ func TestTakedownReacquiredOnAnotherDebridIsNotCondemned(t *testing.T) {
 
 	pruned := atomic.Int32{}
 	svc := New(clients, nil, EntryRepairer{},
-		Reacquirer(func(_ context.Context, e *storage.Entry) error {
+		Reacquirer(func(_ context.Context, e *storage.Entry, _ []string) error {
 			// Stands in for FixTorrent(skipCurrent=true) landing the entry on a
 			// debrid that still serves it.
 			client.err = nil
@@ -304,7 +381,7 @@ func TestTakedownWithACancelledReacquireIsNotCondemned(t *testing.T) {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			return fmt.Errorf("no other debrid has it")
+			return ErrRefusedEverywhere
 		},
 		func(*storage.Entry) error { return nil },
 		func(*storage.Entry) error { pruned.Add(1); return nil },
@@ -336,7 +413,7 @@ func TestTakedownThresholdDemandsCorroboration(t *testing.T) {
 
 	pruned := atomic.Int32{}
 	svc := newLinkServiceWith(t, client, nil,
-		func(context.Context, *storage.Entry) error { return fmt.Errorf("no other debrid has it") },
+		func(context.Context, *storage.Entry) error { return ErrRefusedEverywhere },
 		func(*storage.Entry) error { return nil },
 		func(*storage.Entry) error { pruned.Add(1); return nil },
 	)
@@ -369,7 +446,7 @@ func TestNegativeTakedownThresholdDisablesTheVerdict(t *testing.T) {
 
 	pruned := atomic.Int32{}
 	svc := newLinkServiceWith(t, client, nil,
-		func(context.Context, *storage.Entry) error { return fmt.Errorf("no other debrid has it") },
+		func(context.Context, *storage.Entry) error { return ErrRefusedEverywhere },
 		func(*storage.Entry) error { return nil },
 		func(*storage.Entry) error { pruned.Add(1); return nil },
 	)

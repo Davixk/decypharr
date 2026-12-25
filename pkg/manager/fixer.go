@@ -66,6 +66,10 @@ type FixResult struct {
 	NewDebrid     string
 	Error         error
 	AttemptsCount int
+	// AllRefused: every provider this repair was not told to skip has
+	// definitively refused the content, in this run or an earlier one. One that
+	// was closed, unreachable, throttled or undecided makes it false.
+	AllRefused bool
 }
 
 // errRepairInProgress is a waiter giving up on a repair that is still running.
@@ -163,6 +167,15 @@ func (f *Fixer) FixTorrent(ctx context.Context, entry *storage.Entry, skip ...st
 
 	// Build debrid attempt order: current debrid first, then others in config order
 	attemptOrder := f.buildAttemptOrder(entry, skip)
+
+	refused := make(map[string]bool)
+	defer func() {
+		if req.result != nil && !req.result.Success {
+			req.result.AllRefused = !slices.ContainsFunc(f.providerOrder, func(name string) bool {
+				return !slices.Contains(skip, name) && !refused[name] && !f.IsFailedToReinsert(entry.InfoHash, name)
+			})
+		}
+	}()
 
 	var lastErr error
 	totalAttempts := 0
@@ -272,6 +285,10 @@ func (f *Fixer) FixTorrent(ctx context.Context, entry *storage.Entry, skip ...st
 			// earns the marker or the Bad flag. Everything else is a failed
 			// attempt and nothing more; the next sweep or the next read retries
 			// from the same state.
+			//
+			// A definitive refusal ("not cached") is still no verdict about the
+			// content, but it is an answer, and AllRefused counts it.
+			refused[debridName] = customerror.IsProviderRefusal(err)
 			inconclusive = true
 			f.manager.logger.Warn().Err(err).
 				Str("debrid", debridName).
