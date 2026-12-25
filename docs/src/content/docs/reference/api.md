@@ -288,7 +288,7 @@ case-insensitive) applies to the group and torrent-file levels only.
 | Method | Path | Does | Body | Response / Safety |
 |---|---|---|---|---|
 | GET | `/api/repair/config` | Current `repair` config block. | — | `RepairConfig`. SAFE |
-| PATCH | `/api/repair/config` | **Partial update.** Merges the submitted object into the current repair config, saves, then reschedules. A key absent from the body keeps its current value; an explicitly submitted value — including `0`, `""` or `false` — overwrites (`PreserveMissingFields`, the same mechanism `PATCH /api/config` uses). The `repair` tri-state is preserved exactly: absent keeps the stored pointer, `null` included. | **REQUIRED** — any subset of `RepairConfig`: `{enabled,source,schedule,stop_schedule,workers,nntp_connection_percent,strategy,recheck_interval,arrs[],skip_nzb_repair,repair,prune,regrab,max_deletions_per_run,auto_repair}` | Saved `RepairConfig`. **DESTRUCTIVE** (writes config) |
+| PATCH | `/api/repair/config` | **Partial update.** Merges the submitted object into the current repair config, saves, then reschedules. A key absent from the body keeps its current value; an explicitly submitted value — including `0`, `""` or `false` — overwrites (`PreserveMissingFields`, the same mechanism `PATCH /api/config` uses). The `repair` tri-state is preserved exactly: absent keeps the stored pointer, `null` included. | **REQUIRED** — any subset of `RepairConfig`: `{enabled,source,schedule,stop_schedule,workers,nntp_connection_percent,strategy,recheck_interval,reconfirm_interval,arrs[],skip_nzb_repair,repair,prune,regrab,max_deletions_per_run,auto_repair}` | Saved `RepairConfig`. **DESTRUCTIVE** (writes config) |
 | PUT | `/api/repair/config` | **Full replacement.** The submitted object *is* the new repair config: **every key you omit is cleared** — `max_deletions_per_run` → `0`, `stop_schedule` → `""`, `prune`/`regrab` → `false`, `repair` → unset, `arrs` → empty. Fields that have a save-time default (`source`, `workers`, `strategy`, `recheck_interval`, `nntp_connection_percent`) fall back to it rather than to the stored value. Validation still runs on the result, so a `PUT` of `{"enabled":true}` is a **`400`** — the replacement carries no schedule. | **REQUIRED** — a complete `RepairConfig` | Saved `RepairConfig`. **DESTRUCTIVE** (writes config, clears omissions) |
 | GET | `/api/repair/status` | `{enabled,next_run_at,active_run,last_run,health_counts}`. Returns an empty object if the service is unavailable (never `503`). | — | SAFE |
 | POST | `/api/repair/run` | Start a sweep now. Runs even when `repair.enabled` is false. | **OPTIONAL** — `{"ignore_last_checked":bool,"force":bool,"repair":bool,"prune":bool,"regrab":bool,"auto_repair":bool,"unrestrict_link":bool,"protocol":"all"\|"torrent"\|"nzb"}`. **Absent body ⇒ probe only what is due, using the configured REPAIR/PRUNE/RE-GRAB knobs.** Query params of the same names override the body (`1/true/yes/on` and `0/false/no/off`); `force` is an alias for `ignore_last_checked`. `protocol` also accepts `both` (≡ `all`); anything else → `400`. Omitting `protocol` uses `torrent` when `skip_nzb_repair` is set, else `all`. | `{"run_id":"…"}`; `409` if a run is active; `503` if the service is unavailable. **DESTRUCTIVE** if PRUNE/RE-GRAB resolve on |
@@ -305,7 +305,8 @@ case-insensitive) applies to the group and torrent-file levels only.
 
 Validation is identical for both verbs and runs on the RESULTING document: when the resulting
 `enabled` is true, `schedule` must be present and parseable and `recheck_interval` parseable, and
-`source` must be `arr` or `managed`; `nntp_connection_percent` must be 0–100 always. An empty or
+`source` must be `arr` or `managed`; `nntp_connection_percent` must be 0–100 and a
+submitted `reconfirm_interval` parseable and at least `1h` always. An empty or
 malformed body is a `400` on both, and a rejected request never mutates the stored config.
 
 ```bash
@@ -349,6 +350,7 @@ silently returns an empty list rather than erroring.
 | `repair_skipped_unsupported` | REPAIR **declined**: the entry's protocol cannot be re-acquired (nzb — see below). |
 | `pruned` | PRUNE: entries deleted decypharr-side. |
 | `prune_skipped_not_eligible` | PRUNE **declined**: only *some* files in the entry are broken, so deleting the whole entry would be wrong. |
+| `awaiting_reconfirmation` | PRUNE / ARR-DELETE **deferred**: a broken file has not yet been seen dead by two probes `reconfirm_interval` apart. |
 | `arr_deleted` | ARR-DELETE: entries whose \*arr file record was deleted. Search and blocklist are separate opt-ins and may or may not have run. |
 | `arr_delete_failed` | ARR-DELETE: arr-side failures. |
 | `arr_skipped_no_link` | ARR-DELETE **declined**: the entry has no resolved arr link to route through. |

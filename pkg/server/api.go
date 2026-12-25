@@ -847,6 +847,17 @@ func (s *Server) applyRepairConfigUpdate(w http.ResponseWriter, r *http.Request,
 			return
 		}
 	}
+	if req.ReconfirmInterval != "" {
+		interval, err := utils.ParseDuration(req.ReconfirmInterval)
+		if err != nil {
+			http.Error(w, fmt.Sprintf("Invalid reconfirm_interval: %v", err), http.StatusBadRequest)
+			return
+		}
+		if interval < config.MinRepairReconfirmInterval {
+			http.Error(w, fmt.Sprintf("Invalid reconfirm_interval (must be at least %s)", config.MinRepairReconfirmInterval), http.StatusBadRequest)
+			return
+		}
+	}
 	if req.NNTPConnectionPercent < 0 || req.NNTPConnectionPercent > 100 {
 		http.Error(w, "Invalid nntp_connection_percent (must be between 0 and 100)", http.StatusBadRequest)
 		return

@@ -209,6 +209,13 @@ type RepairConfig struct {
 	Strategy              string       `json:"strategy,omitempty"`
 	RecheckInterval       string       `json:"recheck_interval,omitempty"`
 	Arrs                  []string     `json:"arrs,omitempty"`
+
+	// ReconfirmInterval is how far apart two independent probes must both find a
+	// file dead before PRUNE or ARR-DELETE may act on it. Unset means
+	// DefaultRepairReconfirmInterval; anything under MinRepairReconfirmInterval is
+	// raised to it.
+	ReconfirmInterval string `json:"reconfirm_interval,omitempty"`
+
 	// AutoRepair is DEPRECATED and no longer gates actions. It is retained only
 	// so configs written before the REPAIR/PRUNE/ARR-DELETE component split still
 	// round-trip through JSON; the resolver ignores it entirely.
@@ -379,7 +386,7 @@ type RepairConfig struct {
 
 func (r RepairConfig) IsZero() bool {
 	return !r.Enabled && r.Source == "" && r.Schedule == "" && r.Workers == 0 &&
-		r.NNTPConnectionPercent == 0 && r.Strategy == "" && r.RecheckInterval == "" && len(r.Arrs) == 0 &&
+		r.NNTPConnectionPercent == 0 && r.Strategy == "" && r.RecheckInterval == "" && r.ReconfirmInterval == "" && len(r.Arrs) == 0 &&
 		!r.AutoRepair && !r.SkipNZBRepair && r.StopSchedule == "" && r.MaxDeletionsPerRun == 0 &&
 		r.MaxLivePrunesPerHour == 0 && r.LivePrunePercent == 0 &&
 		r.Repair == nil && !r.Prune && r.ArrDelete == nil && r.Regrab == nil &&

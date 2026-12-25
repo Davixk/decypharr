@@ -173,7 +173,30 @@ func seedBrokenEntry(t *testing.T, m *Manager, hash, name string) {
 			ArrFileID: 777,
 		}},
 	}
+	confirmDead(h)
 	if err := m.storage.SaveEntryHealth(h); err != nil {
+		t.Fatalf("SaveEntryHealth(%s): %v", name, err)
+	}
+}
+
+// confirmDead makes every broken file on h look seen dead by two sweeps a day
+// apart, which is what lets the destructive components act on it. See
+// repair_reconfirmation_test.go for the gate itself.
+func confirmDead(h *storage.EntryHealth) {
+	for _, bf := range h.BrokenFiles {
+		key := storage.DeadObservationKey(bf.InfoHash, bf.FileName)
+		h.ObserveDead(key, observedByCheck, time.Now().Add(-48*time.Hour))
+		h.ObserveDead(key, observedByCheck, time.Now().Add(-24*time.Hour))
+	}
+}
+
+// seenDeadYesterday leaves one sighting from the previous sweep, so the next dead
+// probe confirms it.
+func seenDeadYesterday(t *testing.T, m *Manager, name, hash string) {
+	t.Helper()
+	prior := &storage.EntryHealth{EntryName: name}
+	prior.ObserveDead(storage.DeadObservationKey(hash, "file.mkv"), observedByCheck, time.Now().Add(-24*time.Hour))
+	if err := m.storage.SaveEntryHealth(prior); err != nil {
 		t.Fatalf("SaveEntryHealth(%s): %v", name, err)
 	}
 }

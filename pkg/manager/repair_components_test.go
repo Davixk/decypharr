@@ -140,6 +140,7 @@ func TestPruneDeletesDecypharrSideZeroArrCalls(t *testing.T) {
 	for i, hash := range hashes {
 		name := "PruneMovie" + string(rune('A'+i))
 		seedManagedEntry(t, m, hash, name)
+		seenDeadYesterday(t, m, name, hash)
 		item, err := m.storage.GetEntryItem(name)
 		if err != nil || item == nil {
 			t.Fatalf("GetEntryItem(%s): %v", name, err)
@@ -169,6 +170,7 @@ func TestRegrabIndependentOfPrune(t *testing.T) {
 	t.Run("regrab_only_arr_called_entry_kept", func(t *testing.T) {
 		m, r, arrSrv, _ := newRepairCapFixture(t, 0)
 		seedManagedEntry(t, m, "regrab-a", "RegrabOnlyA")
+		seenDeadYesterday(t, m, "RegrabOnlyA", "regrab-a")
 		cands := map[string]*candidate{"RegrabOnlyA": arrLinkedCandidate(t, m, "RegrabOnlyA")}
 
 		run := newRun(t, m)
@@ -187,6 +189,7 @@ func TestRegrabIndependentOfPrune(t *testing.T) {
 	t.Run("prune_only_entry_deleted_zero_arr", func(t *testing.T) {
 		m, r, arrSrv, _ := newRepairCapFixture(t, 0)
 		seedManagedEntry(t, m, "prune-b", "PruneOnlyB")
+		seenDeadYesterday(t, m, "PruneOnlyB", "prune-b")
 		cands := map[string]*candidate{"PruneOnlyB": arrLinkedCandidate(t, m, "PruneOnlyB")}
 
 		run := newRun(t, m)
@@ -310,6 +313,7 @@ func TestPruneOnlyEnforcesDeletionCap(t *testing.T) {
 	for i, hash := range hashes {
 		name := "PruneCapMovie" + string(rune('A'+i))
 		seedManagedEntry(t, m, hash, name)
+		seenDeadYesterday(t, m, name, hash)
 		item, err := m.storage.GetEntryItem(name)
 		if err != nil || item == nil {
 			t.Fatalf("GetEntryItem(%s): %v", name, err)

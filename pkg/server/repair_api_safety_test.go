@@ -468,3 +468,20 @@ func TestFixBrokenAbsentActionsStillReachesTheService(t *testing.T) {
 		t.Fatal("an ABSENT actions object must keep falling back to the configured knobs, not be rejected as an explicit no-op")
 	}
 }
+
+// reconfirm_interval is what stands between one false death verdict and a deletion,
+// so a value that would switch it off is refused rather than silently raised.
+func TestRepairConfigValidatesReconfirmInterval(t *testing.T) {
+	cfgFile := setupRepairConfigTest(t, repairFixtureJSON)
+	for _, bad := range []string{"0s", "5m", "-6h", "soon"} {
+		if rec := patchRepairConfig(t, `{"reconfirm_interval":"`+bad+`"}`); rec.Code != http.StatusBadRequest {
+			t.Errorf("reconfirm_interval %q: status = %d, want 400", bad, rec.Code)
+		}
+	}
+	if rec := patchRepairConfig(t, `{"reconfirm_interval":"12h"}`); rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, body = %s", rec.Code, rec.Body.String())
+	}
+	if got := readSavedRepairConfig(t, cfgFile); got.ReconfirmInterval != "12h" || got.MaxDeletionsPerRun != 5 {
+		t.Fatalf("saved = %+v, want the interval stored and the rest kept", got)
+	}
+}

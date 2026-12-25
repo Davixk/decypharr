@@ -103,6 +103,10 @@ type RepairRunStats struct {
 	Pruned                  int `json:"pruned"`
 	PruneSkippedNotEligible int `json:"prune_skipped_not_eligible"`
 
+	// AwaitingReconfirmation counts dead entries PRUNE / ARR-DELETE would have
+	// acted on if every broken file had been seen dead a second time.
+	AwaitingReconfirmation int `json:"awaiting_reconfirmation"`
+
 	// The three arr-side acts are counted SEPARATELY, which is the point of the
 	// split: one blended "regrabbed" figure could not tell a run that quietly
 	// banned thousands of releases from one that only tidied up file records.
@@ -305,7 +309,9 @@ func (s *Storage) ClearRepairRuns() error {
 //	3               — usenet: only a typed content-missing answer from the NNTP
 //	                  layer condemns a file. A read that came up empty or short
 //	                  without one is inconclusive; version 2 called it a missing
-//	                  article, and PRUNE / ARR-DELETE acted on it.
+//	                  article, and PRUNE / ARR-DELETE acted on it. A file
+//	                  already flagged IsDeleted is asked about again instead of
+//	                  being condemned from the flag.
 const RepairProbeVersion = 3
 
 // HealthStatus is the rolled-up state of an entry as seen by the repair system.
@@ -401,6 +407,12 @@ type EntryHealth struct {
 	// correct refusal is indistinguishable from a broken action path.
 	ActionSkips map[string]string `json:"action_skips,omitempty"`
 
+	// DeadObservations is what PRUNE and ARR-DELETE wait on, per broken file
+	// (see DeadObservationKey). A record without it, including every one written
+	// before it existed, is unconfirmed. Additive on disk in both directions,
+	// like ProbeVersion.
+	DeadObservations map[string]DeadObservation `json:"dead_observations,omitempty"`
+
 	// LastRepairError is why the most recent REPAIR (re-acquire) ATTEMPT
 	// failed. Paired with LastRepairAt, which is stamped whenever an attempt
 	// was MADE, so a failed repair and a never-attempted repair are
@@ -419,6 +431,42 @@ type EntryHealth struct {
 	PreviousStatus HealthStatus `json:"previous_status,omitempty"`
 
 	UpdatedAt time.Time `json:"updated_at"`
+}
+
+// DeadObservation is when a file was seen dead. First is the first sighting
+// since the file was last seen alive or undecided, Last the most recent one that
+// asked the provider again. Re-reading a stored verdict moves neither.
+type DeadObservation struct {
+	First time.Time `json:"first"`
+	Last  time.Time `json:"last"`
+	// Source names the component that made the first sighting.
+	Source string `json:"source,omitempty"`
+}
+
+// DeadObservationKey identifies a broken file across probes. The infohash is part
+// of it so a replaced release never inherits its predecessor's observations.
+func DeadObservationKey(infoHash, fileName string) string {
+	return infoHash + "/" + fileName
+}
+
+// ObserveDead records that key was just seen dead by an independent probe.
+func (h *EntryHealth) ObserveDead(key, source string, at time.Time) {
+	observation, ok := h.DeadObservations[key]
+	if !ok {
+		observation = DeadObservation{First: at, Source: source}
+	}
+	observation.Last = at
+	if h.DeadObservations == nil {
+		h.DeadObservations = make(map[string]DeadObservation, 1)
+	}
+	h.DeadObservations[key] = observation
+}
+
+// DeadConfirmed reports whether two sightings of key at least interval apart
+// agree that it is dead. Elapsed time alone never confirms.
+func (h *EntryHealth) DeadConfirmed(key string, interval time.Duration) bool {
+	observation, ok := h.DeadObservations[key]
+	return ok && observation.Last.Sub(observation.First) >= interval
 }
 
 // SetActionSkip records why a component declined to act on this entry, or
@@ -517,6 +565,29 @@ func (h *EntryHealth) IsDue(now time.Time, recheck time.Duration) bool {
 }
 
 func (s *Storage) SaveEntryHealth(state *EntryHealth) error {
+	s.repairStateMu.Lock()
+	defer s.repairStateMu.Unlock()
+	return s.saveEntryHealthLocked(state)
+}
+
+// UpdateEntryHealth atomically replaces one entry's health record with what fn
+// returns. fn receives the stored record, or nil when there is none, and returns
+// nil to leave it untouched. fn must not call back into the health store.
+func (s *Storage) UpdateEntryHealth(entryName string, fn func(stored *EntryHealth) *EntryHealth) error {
+	s.repairStateMu.Lock()
+	defer s.repairStateMu.Unlock()
+	stored, err := s.GetEntryHealth(entryName)
+	if err != nil {
+		stored = nil
+	}
+	updated := fn(stored)
+	if updated == nil {
+		return nil
+	}
+	return s.saveEntryHealthLocked(updated)
+}
+
+func (s *Storage) saveEntryHealthLocked(state *EntryHealth) error {
 	if state == nil || state.EntryName == "" {
 		return fmt.Errorf("entry health is missing entry name")
 	}
@@ -623,17 +694,18 @@ func (s *Storage) MarkEntryDirty(entryName string, protocol config.Protocol, rea
 	if entryName == "" {
 		return
 	}
-	state, err := s.GetEntryHealth(entryName)
-	if err != nil || state == nil {
-		state = &EntryHealth{EntryName: entryName, Status: HealthUnknown}
-	}
-	if protocol != "" {
-		state.Protocol = protocol
-	}
-	state.Dirty = true
-	state.DirtyReason = reason
-	state.NextCheckDueAt = time.Time{}
-	_ = s.SaveEntryHealth(state)
+	_ = s.UpdateEntryHealth(entryName, func(state *EntryHealth) *EntryHealth {
+		if state == nil {
+			state = &EntryHealth{EntryName: entryName, Status: HealthUnknown}
+		}
+		if protocol != "" {
+			state.Protocol = protocol
+		}
+		state.Dirty = true
+		state.DirtyReason = reason
+		state.NextCheckDueAt = time.Time{}
+		return state
+	})
 }
 
 // healthCountsTTL is a backstop only: the cache is invalidated eagerly by

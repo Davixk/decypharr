@@ -9,11 +9,10 @@ import (
 	"github.com/sirrobot01/decypharr/pkg/storage"
 )
 
-// THE USENET CONDEMN→PRUNE POLICY, one assertion per judgement.
+// WHAT A DEAD USENET READ DOES TO ITS ENTRY, one assertion per judgement.
 //
-// Operator's order: NNTP 430 is a confirmed-dead signal, and dead usenet content
-// must behave exactly like a confirmed debrid takedown — stop serving, dangling
-// symlink notifies, arr replaces. No arr calls anywhere in here.
+// A 430 from every provider stops the entry serving. Deleting it is left to a
+// repair sweep that sees the same files dead again. No arr calls anywhere in here.
 func newDeadArticleManager(t *testing.T, prune bool) *Manager {
 	t.Helper()
 	m := newActionLifecycleFixture(t, 1)
@@ -44,18 +43,55 @@ func nzbEntryExists(m *Manager, nzoID string) bool {
 	return err == nil && entry != nil
 }
 
-// ALL FILES DEAD → CONDEMNED AND PRUNED. This is the case the operator hit: a
-// viewer's stream died mid-file on a 430, and the entry went on being listed
-// with a resolving library symlink until the nightly sweep happened to notice.
-func TestEveryFileDeadCondemnsAndPrunes(t *testing.T) {
+// ALL FILES DEAD → CONDEMNED, NOT DELETED. One stream that died during a network
+// problem is one sighting. The entry stops serving at once; deleting it needs a
+// later sweep that sees the same thing.
+func TestEveryFileDeadCondemnsButDoesNotPrune(t *testing.T) {
 	m := newDeadArticleManager(t, true)
 	seedNZBEntry(t, m, "all-dead")
 
 	m.onUsenetDeadContent("all-dead", "movie.mkv", 1, 1, errors.New("430 no such article"))
 
-	if nzbEntryExists(m, "all-dead") {
-		t.Fatal("a fully dead NZB was left in place; it stays in the mount listing, its library symlink keeps " +
-			"resolving, and the arr never learns it needs a replacement")
+	entry, err := m.storage.Get("all-dead")
+	if err != nil || entry == nil {
+		t.Fatalf("a single failed read deleted the entry (err=%v)", err)
+	}
+	if !entry.Bad {
+		t.Fatal("a fully dead NZB was left serving")
+	}
+	h, err := m.storage.GetEntryHealth(entry.GetFolder())
+	if err != nil {
+		t.Fatalf("the read left no health record for the next sweep: %v", err)
+	}
+	seen, ok := h.DeadObservations[storage.DeadObservationKey("all-dead", "movie.mkv")]
+	if !ok || seen.Source != observedByRead || !seen.First.Equal(seen.Last) {
+		t.Fatalf("observations = %+v, want one sighting made by the read", h.DeadObservations)
+	}
+	if !h.IsDue(time.Now(), 168*time.Hour) {
+		t.Fatal("the entry is not due, so no sweep would confirm or refute the read")
+	}
+}
+
+// Reads never confirm. A client retrying a dead file for a day must not be able to
+// supply the second sighting.
+func TestALaterReadDoesNotConfirmTheFirst(t *testing.T) {
+	m := newDeadArticleManager(t, true)
+	entry := seedNZBEntry(t, m, "retry")
+	key := storage.DeadObservationKey("retry", "movie.mkv")
+	prior := &storage.EntryHealth{EntryName: entry.GetFolder()}
+	prior.ObserveDead(key, observedByRead, time.Now().Add(-48*time.Hour))
+	if err := m.storage.SaveEntryHealth(prior); err != nil {
+		t.Fatalf("SaveEntryHealth: %v", err)
+	}
+
+	m.onUsenetDeadContent("retry", "movie.mkv", 1, 1, errors.New("430 no such article"))
+
+	h, err := m.storage.GetEntryHealth(entry.GetFolder())
+	if err != nil {
+		t.Fatalf("GetEntryHealth: %v", err)
+	}
+	if h.DeadConfirmed(key, time.Hour) {
+		t.Fatal("a second read confirmed the first one")
 	}
 }
 
@@ -119,11 +155,9 @@ func TestPruneOffCondemnsButKeepsTheEntry(t *testing.T) {
 	}
 }
 
-// THE CIRCUIT BREAKER. An article-not-found verdict is "missing on every
-// configured provider", which sounds like corroboration and, with one provider
-// configured, is one server's word about its own index. A provider that changes
-// retention answers 430 for a great many articles at once, and every read of
-// every affected file would condemn and prune, at read rate.
+// THE CIRCUIT BREAKER on event-driven deletion. Usenet reads no longer delete, so
+// its one caller is the confirmed debrid takedown; a debrid wrong about its whole
+// catalogue would otherwise delete entries as fast as files are opened.
 func TestLivePruneBudgetStopsARunaway(t *testing.T) {
 	m := newDeadArticleManager(t, true)
 	cfg := config.Get()
@@ -132,10 +166,9 @@ func TestLivePruneBudgetStopsARunaway(t *testing.T) {
 
 	ids := []string{"dead-1", "dead-2", "dead-3", "dead-4"}
 	for _, id := range ids {
-		seedNZBEntry(t, m, id)
-	}
-	for _, id := range ids {
-		m.onUsenetDeadContent(id, "movie.mkv", 1, 1, errors.New("430 no such article"))
+		if err := m.pruneDeadEntryLive(seedNZBEntry(t, m, id)); err != nil {
+			t.Fatalf("pruneDeadEntryLive(%s): %v", id, err)
+		}
 	}
 
 	survived := 0
@@ -145,20 +178,8 @@ func TestLivePruneBudgetStopsARunaway(t *testing.T) {
 		}
 	}
 	if survived != 2 {
-		t.Fatalf("%d of 4 entries survived a budget of 2 per hour, want 2. Without the cap a provider losing an "+
-			"index shelf deletes the library as fast as files are opened", survived)
-	}
-
-	// AND THE DEFERRED ONES ARE STILL CONDEMNED. The budget delays a deletion;
-	// it must never leave dead content serving.
-	for _, id := range ids {
-		entry, err := m.storage.Get(id)
-		if err != nil || entry == nil {
-			continue // pruned
-		}
-		if !entry.Bad {
-			t.Fatalf("%s was skipped by the budget AND left serving; the cap must defer the deletion, not the verdict", id)
-		}
+		t.Fatalf("%d of 4 entries survived a budget of 2 per hour, want 2. Without the cap one wrong provider "+
+			"deletes the library as fast as files are opened", survived)
 	}
 }
 
@@ -172,10 +193,9 @@ func TestNegativeLivePruneBudgetIsUnlimited(t *testing.T) {
 
 	ids := []string{"u-1", "u-2", "u-3", "u-4", "u-5"}
 	for _, id := range ids {
-		seedNZBEntry(t, m, id)
-	}
-	for _, id := range ids {
-		m.onUsenetDeadContent(id, "movie.mkv", 1, 1, errors.New("430 no such article"))
+		if err := m.pruneDeadEntryLive(seedNZBEntry(t, m, id)); err != nil {
+			t.Fatalf("pruneDeadEntryLive(%s): %v", id, err)
+		}
 	}
 	for _, id := range ids {
 		if nzbEntryExists(m, id) {

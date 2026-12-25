@@ -655,7 +655,9 @@ func decodeSegments(nzb *storage.NZB, counts []int, segMeta, msgIDs []byte) erro
 // hides the child; the probe saw an unclassifiable non-answer and recorded
 // `unknown`. Reporting the deletion EXPLICITLY — rather than letting a caller
 // infer it from an absence — is what lets both sides reach the same verdict.
-func decodeFileMessageIDsSampled(data []byte, filename string, percent int) (ids []string, segCount int, err error) {
+//
+// ignoreDeleted samples such a file anyway.
+func decodeFileMessageIDsSampled(data []byte, filename string, percent int, ignoreDeleted bool) (ids []string, segCount int, err error) {
 	hc, _, mc, err := splitRegions(data)
 	if err != nil {
 		return nil, 0, err
@@ -678,7 +680,7 @@ func decodeFileMessageIDsSampled(data []byte, filename string, percent int) (ids
 	deleted := false
 	for i := range nzb.Files {
 		if nzb.Files[i].Name == filename {
-			if !nzb.Files[i].IsDeleted {
+			if !nzb.Files[i].IsDeleted || ignoreDeleted {
 				target = i
 				break
 			}

@@ -89,6 +89,9 @@ func (c *Config) applyEnvOverrides() {
 			c.DebridTakedownThreshold = v
 		}
 	}
+	if val := getEnv("REPAIR_RECONFIRM_INTERVAL"); val != "" {
+		c.Repair.ReconfirmInterval = val
+	}
 	if val := getEnv("REPAIR_MAX_LIVE_PRUNES_PER_HOUR"); val != "" {
 		if v, err := strconv.Atoi(val); err == nil {
 			c.Repair.MaxLivePrunesPerHour = v

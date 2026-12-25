@@ -35,6 +35,10 @@ type Storage struct {
 	queueMutationLocks keyedLockPool
 	itemMutationLocks  keyedLockPool
 
+	// repairStateMu makes a read-modify-write of one health record atomic
+	// against every other writer. See UpdateEntryHealth.
+	repairStateMu sync.Mutex
+
 	healthCountsMu      sync.Mutex
 	healthCounts        map[HealthStatus]int
 	healthCountsBuiltAt time.Time

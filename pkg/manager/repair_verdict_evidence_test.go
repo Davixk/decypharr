@@ -24,6 +24,10 @@ import (
 // be switched between probes.
 type fakeNewsServer struct {
 	mode atomic.Int32
+	// onCommand, when set before the first probe, runs ahead of every reply.
+	onCommand func()
+	// missingID is the one article answered with a 430 while newsAlive.
+	missingID string
 }
 
 const (
@@ -66,6 +70,9 @@ func (s *fakeNewsServer) serve(conn net.Conn) {
 	_, _ = conn.Write([]byte("200 ready\r\n"))
 	scanner := bufio.NewScanner(conn)
 	for scanner.Scan() {
+		if s.onCommand != nil {
+			s.onCommand()
+		}
 		mode := s.mode.Load()
 		if mode == newsDown {
 			return
@@ -74,7 +81,8 @@ func (s *fakeNewsServer) serve(conn net.Conn) {
 		reply := "111 20260718000000\r\n"
 		switch {
 		case command != "STAT" && command != "BODY":
-		case mode == newsStatMissing, mode == newsBodyMissing && command == "BODY":
+		case mode == newsStatMissing, mode == newsBodyMissing && command == "BODY",
+			s.missingID != "" && strings.Contains(scanner.Text(), s.missingID):
 			reply = "430 No Such Article\r\n"
 		case command == "STAT":
 			reply = "223 0 <a@b>\r\n"

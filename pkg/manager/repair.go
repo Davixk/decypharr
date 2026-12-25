@@ -378,6 +378,18 @@ func (r *Repair) recheckInterval() time.Duration {
 	return d
 }
 
+// reconfirmInterval is how far apart two sightings of a dead file must lie before
+// PRUNE or ARR-DELETE may act on it. A value that does not parse falls back to
+// the default, and a small one is raised to the minimum: neither may weaken the
+// gate.
+func (r *Repair) reconfirmInterval() time.Duration {
+	d, err := utils.ParseDuration(r.cfg().ReconfirmInterval)
+	if err != nil {
+		return config.DefaultRepairReconfirmInterval
+	}
+	return max(d, config.MinRepairReconfirmInterval)
+}
+
 // maxDeletionsPerRun resolves the per-run destructive-deletion cap used by
 // newDeletionBudget. 0/unset -> repairDefaultMaxDeletionsPerRun (100); a
 // negative value (e.g. -1) -> 0, which the budget treats as unlimited.
@@ -925,6 +937,12 @@ func (r *Repair) saveRun(run *storage.RepairRun) {
 func (r *Repair) saveHealth(state *storage.EntryHealth) {
 	if err := r.manager.storage.SaveEntryHealth(state); err != nil {
 		r.logger.Trace().Err(err).Str("entry", state.EntryName).Msg("Failed to persist entry health")
+	}
+}
+
+func (r *Repair) updateHealth(entryName string, fn func(stored *storage.EntryHealth) *storage.EntryHealth) {
+	if err := r.manager.storage.UpdateEntryHealth(entryName, fn); err != nil {
+		r.logger.Trace().Err(err).Str("entry", entryName).Msg("Failed to persist entry health")
 	}
 }
 

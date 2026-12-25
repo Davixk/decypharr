@@ -877,6 +877,50 @@ func (u *Usenet) CheckFile(ctx context.Context, nzoID, filename string) error {
 	return u.checkAvailability(ctx, filename, messageIDs)
 }
 
+// RecheckFailedFile asks the providers again about a file already marked
+// permanently failed, ignoring the mark. CheckFile answers such a file from the
+// mark alone, which only repeats the first observation; a probe that is about to
+// confirm a deletion needs an independent one.
+//
+// The availability sample runs first because it settles a truly dead file in a
+// few commands. A clean sample proves little against a mark that may stem from
+// any segment, so every segment is then checked, and finally real bytes are
+// read, for at most readTimeout. nil means the providers contradict the mark;
+// errors classify like those of CheckFile and CheckFileReadable.
+func (u *Usenet) RecheckFailedFile(ctx context.Context, nzoID, filename string, window int64, points int, readTimeout time.Duration) error {
+	checked := 0
+	for _, percent := range []int{config.Get().Usenet.AvailabilitySamplePercent, 100} {
+		messageIDs, err := u.nzbStorage.sampleFileMessageIDs(nzoID, filename, percent, true)
+		if err != nil {
+			return fmt.Errorf("failed to sample file segments: %w", err)
+		}
+		if len(messageIDs) == 0 {
+			return fmt.Errorf("file has no Segments: %s", filename)
+		}
+		if len(messageIDs) == checked {
+			break // the sample already covered every segment
+		}
+		if err := u.checkAvailability(ctx, filename, messageIDs); err != nil {
+			return err
+		}
+		checked = len(messageIDs)
+	}
+
+	nzb, err := u.nzbStorage.GetNZB(nzoID)
+	if err != nil {
+		return fmt.Errorf("metadata load failed: %w", err)
+	}
+	for i := range nzb.Files {
+		if nzb.Files[i].Name == filename {
+			readCtx, cancel := context.WithTimeout(ctx, readTimeout)
+			defer cancel()
+			_, err := u.readFileSample(readCtx, &nzb.Files[i], window, points)
+			return err
+		}
+	}
+	return fmt.Errorf("file %s not found in NZB %s", filename, nzoID)
+}
+
 func (u *Usenet) CheckFileAvailability(ctx context.Context, file *storage.NZBFile, samplePercent int) error {
 	return u.checkAvailability(ctx, file.Name, u.sampleSegments(file.Segments, samplePercent))
 }
@@ -906,9 +950,6 @@ func (u *Usenet) CheckFileAvailability(ctx context.Context, file *storage.NZBFil
 // dead, anything else means indeterminate. Only a typed error from the NNTP layer
 // is such a verdict; a read that comes up empty or short is not one.
 func (u *Usenet) CheckFileReadable(ctx context.Context, nzoID, filename string, window int64, points int) (int64, error) {
-	if window <= 0 {
-		window = readableProbeBytes
-	}
 	file, err := u.getFile(nzoID, filename)
 	if err != nil {
 		return 0, err
@@ -916,6 +957,15 @@ func (u *Usenet) CheckFileReadable(ctx context.Context, nzoID, filename string, 
 	if err := u.preStreamChecks(file); err != nil {
 		return 0, err
 	}
+	return u.readFileSample(ctx, file, window, points)
+}
+
+// readFileSample is CheckFileReadable once the file is resolved.
+func (u *Usenet) readFileSample(ctx context.Context, file *storage.NZBFile, window int64, points int) (int64, error) {
+	if window <= 0 {
+		window = readableProbeBytes
+	}
+	filename := file.Name
 	volumes := GetFileVolumes(file)
 	if len(volumes) == 0 {
 		return 0, fmt.Errorf("no volumes available for file %s", filename)

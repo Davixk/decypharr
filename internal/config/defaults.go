@@ -83,6 +83,16 @@ var (
 	// FINE, and content that is fine does not produce a takedown refusal.
 	DefaultDebridTakedownThreshold = 1
 
+	// DefaultRepairReconfirmInterval is how long a dead verdict has to hold before
+	// a sweep may delete on it. Long enough that a provider outage or a bad route
+	// is over by the second probe, short enough that the next nightly sweep
+	// confirms a real death.
+	DefaultRepairReconfirmInterval = 6 * time.Hour
+
+	// MinRepairReconfirmInterval keeps a small value from turning two probes of
+	// the same outage into a confirmation.
+	MinRepairReconfirmInterval = time.Hour
+
 	// DefaultLivePrunePercent and DefaultLivePruneFloor bound the prunes that
 	// happen on a READ rather than inside a repair run — a confirmed debrid
 	// takedown, a confirmed usenet dead article.

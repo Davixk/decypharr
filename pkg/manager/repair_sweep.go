@@ -198,12 +198,78 @@ type fileResult struct {
 	broken    bool
 	reason    string // populated only when broken or unknown
 	detail    string // error text behind a broken verdict, see condemn
+	// recordedOnly: broken, but on the strength of an earlier verdict alone. The
+	// provider was asked again and gave no answer, so this probe is not a
+	// sighting and cannot confirm a deletion.
+	recordedOnly bool
 	// caseVariant is set when the file's InfoHash had no exact main-store row
 	// and the probe resolved it to a row stored under another casing; infoHash
 	// then holds that row's key. tagCaseVariant folds it into reason once the
 	// probe (and any re-probe) is final, so the retry and gap logic still see
 	// the plain verdict reason.
 	caseVariant bool
+}
+
+// Sources of a storage.DeadObservation.
+const (
+	observedByCheck     = "check"
+	observedByEnumerate = "enumerate"
+	observedByRead      = "read"
+)
+
+// recordDeadObservations folds one finished probe into the sightings PRUNE and
+// ARR-DELETE wait on. Seen dead again: extend. Alive, or asked without reaching a
+// verdict: start over, because the earlier sighting may have been the anomaly.
+// Not asked at all: leave as is.
+//
+// ENUMERATE's sightings survive an undecided CHECK. Both visit a provider-
+// reported-dead entry in the same run, and a CHECK that cannot decide about it
+// would otherwise reset the clock every night. A healthy CHECK still clears them.
+func recordDeadObservations(h *storage.EntryHealth, item *storage.EntryItem, results []fileResult, at time.Time) {
+	current := make(map[string]struct{}, len(results))
+	for _, res := range results {
+		infoHash := res.infoHash
+		if file := item.Files[res.name]; infoHash == "" && file != nil {
+			infoHash = file.InfoHash
+		}
+		key := storage.DeadObservationKey(infoHash, res.name)
+		current[key] = struct{}{}
+		switch {
+		case res.broken && !res.recordedOnly:
+			h.ObserveDead(key, observedByCheck, at)
+		case !res.broken && !res.healthy && (!probeAsked(res.reason) || h.DeadObservations[key].Source == observedByEnumerate):
+		default:
+			delete(h.DeadObservations, key)
+		}
+	}
+	for key := range h.DeadObservations {
+		if _, ok := current[key]; !ok {
+			delete(h.DeadObservations, key)
+		}
+	}
+}
+
+// probeAsked reports whether an undecided result came from a probe that ran.
+func probeAsked(reason string) bool {
+	switch strings.TrimPrefix(reason, reasonCaseVariant+":") {
+	case "protocol_skipped", "context_cancelled":
+		return false
+	}
+	return true
+}
+
+// unconfirmedBrokenFile returns the first broken file that has not been seen dead
+// twice, interval apart, or nil when the whole verdict is confirmed. It covers
+// every reason and both protocols on purpose: a reason somebody adds later is
+// gated without anyone remembering to list it.
+func unconfirmedBrokenFile(h *storage.EntryHealth, interval time.Duration) *storage.BrokenFile {
+	for i := range h.BrokenFiles {
+		bf := &h.BrokenFiles[i]
+		if !h.DeadConfirmed(storage.DeadObservationKey(bf.InfoHash, bf.FileName), interval) {
+			return bf
+		}
+	}
+	return nil
 }
 
 // maxVerdictDetail bounds the error text persisted per broken file, in bytes.
@@ -379,6 +445,17 @@ const (
 	// before this entry, so ALL destructive components were skipped for it.
 	reasonDeletionCapReached = "deletion_cap_reached"
 
+	// reasonAwaitingReconfirmation: the entry is dead and would be acted on, but
+	// at least one broken file has only been seen dead once, or not yet
+	// repair.reconfirm_interval apart.
+	reasonAwaitingReconfirmation = "awaiting_reconfirmation"
+
+	// reasonUsenetMarkContradicted: the file is marked permanently failed, so
+	// reads of it are refused, yet every provider check and read now succeeds. Not
+	// broken, because nothing proves it dead, and not healthy, because it is not
+	// served. The mark is left for the operator (clear-bad).
+	reasonUsenetMarkContradicted = "usenet_mark_contradicted"
+
 	// reasonEntryHasNoFiles is a STRUCTURAL verdict: the entry-item exists but
 	// lists no probeable file (empty, or every file soft-deleted). Nothing can
 	// be served from it and no probe can ever say otherwise.
@@ -525,6 +602,7 @@ func (r *Repair) executeSweep(ctx context.Context, run *storage.RepairRun, opts 
 		Int("repair_skipped_unsupported", run.Stats.RepairSkippedUnsupported).
 		Int("pruned", run.Stats.Pruned).
 		Int("prune_skipped_not_eligible", run.Stats.PruneSkippedNotEligible).
+		Int("awaiting_reconfirmation", run.Stats.AwaitingReconfirmation).
 		Int("arr_deleted", run.Stats.ArrDeleted).
 		Int("arr_blocklisted", run.Stats.ArrBlocklisted).
 		Int("arr_searched", run.Stats.ArrSearched).
@@ -703,6 +781,7 @@ func (r *Repair) probeEntry(ctx context.Context, runID string, c *candidate, hea
 		h = &storage.EntryHealth{EntryName: c.name}
 	}
 	previous := h.Status
+	startedAt := time.Now()
 
 	// Live update: surface 'repairing' before we start the probes.
 	h.PreviousStatus = previous
@@ -781,8 +860,24 @@ func (r *Repair) probeEntry(ctx context.Context, runID string, c *candidate, hea
 	if repair {
 		r.applyRepairAttempt(h, attempt)
 	}
+	recordDeadObservations(h, c.item, results, h.LastCheckedAt)
 
-	r.saveHealth(h)
+	r.updateHealth(c.name, func(stored *storage.EntryHealth) *storage.EntryHealth {
+		if stored == nil {
+			return h
+		}
+		// A read that found a file dead while this probe ran has the newer answer.
+		// Keep its sighting and have the next sweep look again.
+		for key, observation := range stored.DeadObservations {
+			if _, seen := h.DeadObservations[key]; seen || !observation.First.After(startedAt) {
+				continue
+			}
+			h.ObserveDead(key, observation.Source, observation.First)
+			h.Dirty = true
+			h.DirtyReason = stored.DirtyReason
+		}
+		return h
+	})
 	return h, attempt
 }
 
@@ -803,6 +898,7 @@ func (r *Repair) recordStructurallyEmptyEntry(h *storage.EntryHealth, item *stor
 	h.FileCount = 0
 	h.BrokenFiles = nil
 	h.BrokenCount = 0
+	h.DeadObservations = nil
 	h.Fingerprint = storage.EntryItemRepairFingerprint(item)
 	h.LastCheckedAt = now
 	h.ProbeVersion = repairProbeVersion
@@ -859,9 +955,10 @@ func (r *Repair) verdictRecheckDelay(status storage.HealthStatus) time.Duration 
 // nothing about the content, only that this run could not check it.
 func (r *Repair) downgradeUnverifiableHealth(name string) {
 	h, _ := r.manager.storage.GetEntryHealth(name)
-	if h == nil || h.Status == storage.HealthUnknown {
+	if h == nil || (h.Status == storage.HealthUnknown && len(h.DeadObservations) == 0) {
 		return
 	}
+	h.DeadObservations = nil
 	h.PreviousStatus = h.Status
 	h.Status = storage.HealthUnknown
 	h.ActiveRunID = ""
@@ -1330,6 +1427,8 @@ func (r *Repair) probeNZBFile(ctx context.Context, entry *storage.Entry, name st
 		return res
 	case errors.Is(err, customerror.UsenetSegmentMissingError):
 		return r.condemn(res, "usenet", "usenet_segment_missing", err)
+	case errors.Is(err, usenet.ErrFilePermanentlyFailed):
+		return r.recheckMarkedFile(ctx, entry, name, res, err)
 	case isDeadContentVerdict(err):
 		// A DEFINITIVE statement that the content is gone — today, the durable
 		// IsDeleted flag, which only a 430/423 or a zero-payload article can set.
@@ -1353,6 +1452,32 @@ func (r *Repair) probeNZBFile(ctx context.Context, entry *storage.Entry, name st
 	return r.verifyPayload(ctx, res, "usenet", func(probeCtx context.Context) (int64, error) {
 		return r.manager.usenet.CheckFileReadable(probeCtx, entry.InfoHash, name, repairProbeReadBytes, repairProbeSamplePoints)
 	})
+}
+
+// recheckMarkedFile probes a file whose durable metadata already says it is
+// permanently failed. The serve path refuses it whatever the providers say, so an
+// unanswered recheck leaves it broken. But the flag is one earlier sighting, and
+// only a fresh answer may count as the second one.
+func (r *Repair) recheckMarkedFile(ctx context.Context, entry *storage.Entry, name string, res fileResult, mark error) fileResult {
+	reason := deadContentReason(mark, "usenet_content_missing")
+	err := r.manager.usenet.RecheckFailedFile(ctx, entry.InfoHash, name, repairProbeReadBytes, repairProbeSamplePoints, repairProbeReadTimeout)
+	switch {
+	case err == nil:
+		r.logger.Warn().
+			Str("component", "CHECK").
+			Str("entry", res.entryName).
+			Str("file", name).
+			Str("infohash", entry.InfoHash).
+			Msg("CHECK: file is marked permanently failed, but every segment is present and it reads fine; " +
+				"leaving the mark for the operator, who can clear it with clear-bad")
+		res.reason = reasonUsenetMarkContradicted
+		return res
+	case !errors.Is(err, usenet.ErrAvailabilityIndeterminate) && isDeadContentVerdict(err):
+		return r.condemn(res, "usenet", reason, err)
+	default:
+		res.recordedOnly = true
+		return r.condemn(res, "usenet", reason, fmt.Errorf("recorded earlier, not confirmed by this probe: %w", err))
+	}
 }
 
 // THE DEFAULT PROBE IS STRUCTURALLY BLIND TO TAKEDOWNS, AND THAT IS MEASURED.
@@ -2235,6 +2360,32 @@ func (r *Repair) actOnDeadEntry(ctx context.Context, run *storage.RepairRun, sta
 		return
 	}
 
+	// 🛑 ONE SIGHTING NEVER DELETES. A dead verdict is one probe's word at one
+	// moment, and a degraded network has produced false ones. PRUNE and ARR-DELETE
+	// both wait until every broken file was seen dead by two independent probes at
+	// least repair.reconfirm_interval apart. This is the one choke point the
+	// sweep, ENUMERATE, FixBroken, the post-stop pass and rechecks all go through.
+	if pending := unconfirmedBrokenFile(h, r.reconfirmInterval()); pending != nil {
+		if wantPrune {
+			pruneSkip = reasonAwaitingReconfirmation
+		}
+		if wantArrDelete {
+			arrSkip = reasonAwaitingReconfirmation
+		}
+		event := r.logger.Info().Str("component", "PRUNE").Str("entry", name).
+			Str("file", pending.FileName).
+			Strs("broken_reasons", brokenFileReasons(h)).
+			Bool("prune_deferred", wantPrune).
+			Bool("arr_delete_deferred", wantArrDelete).
+			Dur("reconfirm_interval_ms", r.reconfirmInterval())
+		if seen, ok := h.DeadObservations[storage.DeadObservationKey(pending.InfoHash, pending.FileName)]; ok {
+			event = event.Time("first_seen_dead", seen.First)
+		}
+		event.Msg("PRUNE/ARR-DELETE: deferred until a later probe sees every broken file dead again")
+		r.recordActionSkips(run, statsMu, h, pruneSkip, arrSkip)
+		return
+	}
+
 	// Reserve one destructive slot for this dead entry (covers ARR-DELETE and/or
 	// PRUNE). If the run's cap is exhausted, skip ALL destructive actions for
 	// this entry and leave it dead so it is re-picked next run.
@@ -2280,17 +2431,22 @@ func (r *Repair) recordActionSkips(run *storage.RepairRun, statsMu *sync.Mutex, 
 	h.SetActionSkip(componentPrune, pruneSkip)
 	h.SetActionSkip(componentArrDelete, arrSkip)
 
-	countPrune := pruneSkip != "" && pruneSkip != reasonDeletionCapReached
+	awaiting := pruneSkip == reasonAwaitingReconfirmation || arrSkip == reasonAwaitingReconfirmation
+	countPrune := pruneSkip != "" && pruneSkip != reasonDeletionCapReached && pruneSkip != reasonAwaitingReconfirmation
 	// ArrSkippedNoLink counts exactly that; a metadata-gap refusal is not a
 	// missing arr link and would misreport one.
-	countRegrab := arrSkip != "" && arrSkip != reasonDeletionCapReached && arrSkip != reasonMetadataGapVerdict
-	if (countPrune || countRegrab) && run != nil && statsMu != nil {
+	countRegrab := arrSkip != "" && arrSkip != reasonDeletionCapReached && arrSkip != reasonMetadataGapVerdict &&
+		arrSkip != reasonAwaitingReconfirmation
+	if (countPrune || countRegrab || awaiting) && run != nil && statsMu != nil {
 		statsMu.Lock()
 		if countPrune {
 			run.Stats.PruneSkippedNotEligible++
 		}
 		if countRegrab {
 			run.Stats.ArrSkippedNoLink++
+		}
+		if awaiting {
+			run.Stats.AwaitingReconfirmation++
 		}
 		r.saveRun(run)
 		statsMu.Unlock()
@@ -3014,6 +3170,7 @@ func (r *Repair) markBrokenHealthCleared(h *storage.EntryHealth, at time.Time) {
 	}
 	h.Status = storage.HealthUnknown
 	h.BrokenFiles = nil
+	h.DeadObservations = nil
 	h.FailureReason = ""
 	h.LastRepairAt = at
 	h.Dirty = false
@@ -3127,6 +3284,7 @@ func (r *Repair) FixBroken(ctx context.Context, names []string, sel *ManualActio
 			Int("repair_skipped_unsupported", run.Stats.RepairSkippedUnsupported).
 			Int("pruned", run.Stats.Pruned).
 			Int("prune_skipped_not_eligible", run.Stats.PruneSkippedNotEligible).
+			Int("awaiting_reconfirmation", run.Stats.AwaitingReconfirmation).
 			Int("arr_deleted", run.Stats.ArrDeleted).
 			Int("arr_blocklisted", run.Stats.ArrBlocklisted).
 			Int("arr_searched", run.Stats.ArrSearched).

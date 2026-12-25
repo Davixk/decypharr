@@ -502,6 +502,7 @@ func TestDestructiveLinesCarryReasons(t *testing.T) {
 			{EntryName: "LogMovie", FileName: "ghost.mkv", InfoHash: "logs-ghost", Reason: "debrid_takedown"},
 		},
 	}
+	confirmDead(h)
 	run := &storage.RepairRun{ID: "run-logs"}
 	var mu sync.Mutex
 	r.actOnDeadEntry(context.Background(), run, &mu, "LogMovie", h, repairActions{prune: true, arrDelete: true}, nil)
@@ -581,6 +582,9 @@ func TestSweepWithPruneAndArrDeleteDeletesNothingForMetadataGaps(t *testing.T) {
 		for _, shape := range gapShapes {
 			hash, name := "e2e-"+shape.name, "E2E."+shape.name
 			seed(m, hash, name)
+			// Seen dead yesterday, so the re-confirmation gate is open and only the
+			// verdict decides what happens.
+			seenDeadYesterday(t, m, name, hash)
 			item, err := m.storage.GetEntryItem(name)
 			if err != nil || item == nil {
 				t.Fatalf("GetEntryItem(%s): %v", name, err)

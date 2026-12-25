@@ -374,6 +374,9 @@ func (r *Repair) recordProviderDeadVerdict(hash string, finding providerDeadFind
 	h.FileCount = len(files)
 	h.BrokenFiles = broken
 	h.BrokenCount = len(broken)
+	for _, bf := range broken {
+		h.ObserveDead(storage.DeadObservationKey(bf.InfoHash, bf.FileName), observedByEnumerate, now)
+	}
 	h.Protocol = entry.Protocol
 	h.Fingerprint = storage.EntryItemRepairFingerprint(item)
 	h.LastCheckedAt = now

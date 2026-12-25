@@ -1,16 +1,16 @@
 package manager
 
 import (
-	"github.com/sirrobot01/decypharr/internal/config"
+	"time"
+
+	"github.com/sirrobot01/decypharr/pkg/storage"
 )
 
-// THE USENET HALF OF THE CONDEMN→PRUNE DOCTRINE.
+// WHAT A READ THAT HITS DEAD USENET CONTENT DOES TO THE ENTRY.
 //
-// Operator's ruling: NNTP 430 No-Such-Article is a confirmed-dead signal — the
-// live case was a viewer's stream dying mid-file on one — and dead usenet
-// content must behave exactly like a confirmed debrid takedown. Stop serving,
-// let the library symlink dangle, let the arr notice on its own scan and
-// replace the release. No arr calls.
+// NNTP 430 No-Such-Article from every provider means the file cannot be served,
+// so the entry stops serving at once. Deleting it is the repair sweep's job, and
+// only after it has seen the same thing for itself. No arr calls.
 //
 // WHAT WAS ALREADY TRUE, AND WHAT WAS MISSING. The verdict itself was already
 // solid and already durable: a 430 reaches recordPermanentArticleFailure only
@@ -23,7 +23,7 @@ import (
 // it broken — "eventually" being up to a day of a dead episode sitting in the
 // library looking fine.
 //
-// THE THREE JUDGEMENTS, and each is the one the debrid takedown path makes:
+// THE THREE JUDGEMENTS:
 //
 // HOW MUCH EVIDENCE. One confirmed 430 per file, and no knob for it, unlike the
 // debrid side. That asymmetry is deliberate. DebridTakedownThreshold exists
@@ -40,10 +40,11 @@ import (
 // Condemning on IsBad would delete a thirteen-file pack because one episode
 // expired.
 //
-// WHAT DELETION IS ALLOWED. repair.prune, the operator's existing destructive
-// consent — no second knob defaulting to on — plus a rate limit, because unlike
-// the debrid case this verdict can arrive en masse from a single provider
-// changing its retention. See livePruneBudget.
+// WHAT DELETION IS ALLOWED. None. A read is one sighting, and a stream dying on
+// a degraded network has produced false ones: mark the entry Bad now, which is
+// reversible, and leave PRUNE and ARR-DELETE to a sweep that sees the same files
+// dead again at least repair.reconfirm_interval later (see actOnDeadEntry). What
+// the read contributes is the first sighting, so the wait starts here.
 func (m *Manager) onUsenetDeadContent(nzoID, filename string, dead, total int, cause error) {
 	if nzoID == "" {
 		return
@@ -56,6 +57,17 @@ func (m *Manager) onUsenetDeadContent(nzoID, filename string, dead, total int, c
 		Int("total_files", total).
 		Logger()
 
+	// The nzoID IS the entry's InfoHash for usenet entries — see the usenet add
+	// path, which stamps entry.InfoHash = meta.ID. No lookup table, and nothing
+	// to fall out of sync.
+	entry, err := m.GetEntry(nzoID)
+	if err != nil || entry == nil {
+		logger.Debug().Err(err).
+			Msg("No decypharr entry for a dead usenet NZB; nothing to condemn")
+		return
+	}
+	m.recordLiveDeadObservation(entry, filename)
+
 	if total <= 0 || dead < total {
 		// Partially dead, or a census we could not take. The surviving files
 		// still stream, so their symlinks stay valid and the arr keeps the
@@ -67,23 +79,6 @@ func (m *Manager) onUsenetDeadContent(nzoID, filename string, dead, total int, c
 		return
 	}
 
-	// The nzoID IS the entry's InfoHash for usenet entries — see the usenet add
-	// path, which stamps entry.InfoHash = meta.ID. No lookup table, and nothing
-	// to fall out of sync.
-	entry, err := m.GetEntry(nzoID)
-	if err != nil || entry == nil {
-		logger.Debug().Err(err).
-			Msg("No decypharr entry for a dead usenet NZB; nothing to condemn")
-		return
-	}
-
-	// MARK FIRST, PRUNE SECOND, AND THE MARK IS UNCONDITIONAL.
-	//
-	// Bad stops the entry being SERVED. Prune stops it being LISTED. They are
-	// different jobs and only one of them is destructive, so only one of them
-	// is gated. With prune off, or over budget, or failing, the entry still
-	// refuses every read — the honest degradation, and the same shape the
-	// debrid takedown path lands in.
 	// persistLinkEntryBad, NOT queue.Update. It was queue.Update here first, and
 	// that is the wrong-store defect this codebase has already shipped twice: an
 	// imported entry being streamed lives in the MAIN store, so the flag landed
@@ -97,30 +92,35 @@ func (m *Manager) onUsenetDeadContent(nzoID, filename string, dead, total int, c
 	}
 	logger.Warn().Err(cause).
 		Str("name", entry.Name).
-		Msg("Every file in this NZB is confirmed missing on every configured provider; condemning the entry")
+		Str("skip_reason", reasonAwaitingReconfirmation).
+		Msg("Every file in this NZB is missing on every configured provider; condemning the entry. It stops serving " +
+			"now and is deleted only if a later repair sweep finds the same files dead again")
+}
 
-	if !config.Get().Repair.Prune {
-		logger.Warn().
-			Str("name", entry.Name).
-			Msg("NZB is confirmed dead but repair.prune is off, so it stays in the mount listing and its library " +
-				"symlink keeps resolving; enable PRUNE to have the entry removed and the arr re-search it")
+// recordLiveDeadObservation notes on the entry's health record that a read found
+// filename dead, and makes the entry due so the next sweep looks for itself. It
+// only ever starts the clock: a read never extends or confirms a sighting,
+// whatever the time since the first one.
+func (m *Manager) recordLiveDeadObservation(entry *storage.Entry, filename string) {
+	folder := entry.GetFolder()
+	if folder == "" {
 		return
 	}
-
-	// pruneDeadEntryLive, not pruneTakenDownEntry: the same deletion, behind the
-	// live-prune budget shared with the debrid takedown path. ONE place decides
-	// whether an event-driven deletion is allowed, so a skipped prune has one
-	// explanation and one log line rather than two that can drift apart.
-	if pruneErr := m.pruneDeadEntryLive(entry); pruneErr != nil {
-		logger.Warn().Err(pruneErr).
-			Str("component", "PRUNE").
-			Str("name", entry.Name).
-			Msg("PRUNE: failed to delete dead NZB entry decypharr-side")
-		return
+	err := m.storage.UpdateEntryHealth(folder, func(h *storage.EntryHealth) *storage.EntryHealth {
+		if h == nil {
+			h = &storage.EntryHealth{EntryName: folder, Status: storage.HealthUnknown, Protocol: entry.Protocol}
+		}
+		key := storage.DeadObservationKey(entry.InfoHash, filename)
+		if _, seen := h.DeadObservations[key]; !seen {
+			h.ObserveDead(key, observedByRead, time.Now())
+		}
+		h.Dirty = true
+		h.DirtyReason = "usenet_read_found_dead_content"
+		h.NextCheckDueAt = time.Time{}
+		return h
+	})
+	if err != nil {
+		m.logger.Warn().Err(err).Str("infohash", entry.InfoHash).Str("filename", filename).
+			Msg("Could not record a dead usenet read for the next repair sweep")
 	}
-	logger.Info().
-		Str("component", "PRUNE").
-		Str("name", entry.Name).
-		Msg("PRUNE: requested deletion of a dead NZB entry decypharr-side (no arr call is made; if the live-prune " +
-			"budget deferred it, the line above says so)")
 }

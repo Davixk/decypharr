@@ -730,6 +730,13 @@ func (s *NZBStorage) HasSegmentedFiles(id string) (bool, error) {
 // could only report `usenet_probe_error`, while the serve path was already
 // answering 410 Gone for the very same file.
 func (s *NZBStorage) SampleFileMessageIDs(id, filename string, percent int) ([]string, error) {
+	return s.sampleFileMessageIDs(id, filename, percent, false)
+}
+
+// sampleFileMessageIDs samples a file's ids. ignoreDeleted samples a file that
+// is flagged IsDeleted too, for a probe that must re-ask the providers instead
+// of re-reading what an earlier observation recorded.
+func (s *NZBStorage) sampleFileMessageIDs(id, filename string, percent int, ignoreDeleted bool) ([]string, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
@@ -743,7 +750,7 @@ func (s *NZBStorage) SampleFileMessageIDs(id, filename string, percent int) ([]s
 	}
 
 	if isCodecV2(data) {
-		ids, _, err := decodeFileMessageIDsSampled(data, filename, percent)
+		ids, _, err := decodeFileMessageIDsSampled(data, filename, percent, ignoreDeleted)
 		if errors.Is(err, ErrFilePermanentlyFailed) {
 			return nil, fmt.Errorf("%w: %s/%s", ErrFilePermanentlyFailed, id, filename)
 		}
@@ -756,6 +763,14 @@ func (s *NZBStorage) SampleFileMessageIDs(id, filename string, percent int) ([]s
 		return nil, err
 	}
 	f := nzb.GetFileByName(filename)
+	if f == nil && ignoreDeleted {
+		for i := range nzb.Files {
+			if nzb.Files[i].Name == filename {
+				f = &nzb.Files[i]
+				break
+			}
+		}
+	}
 	if f == nil {
 		// GetFileByName skips deleted files, so an absence here is ambiguous.
 		// Resolve it against the raw file list instead of inferring.
