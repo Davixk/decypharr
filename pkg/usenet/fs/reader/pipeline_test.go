@@ -519,3 +519,50 @@ func pipelineYEnc(data []byte, name string) string {
 	_, _ = fmt.Fprintf(&encoded, "=yend size=%d\r\n", len(data))
 	return encoded.String()
 }
+
+// ReadAtContext must never report "no bytes, no error", nor a short count
+// without one: every caller reads that as end-of-content. The map here promises
+// 8 bytes from an article that holds 4.
+func TestReadPastSegmentDataIsAnErrorNotAnEmptySuccess(t *testing.T) {
+	appconfig.SetConfigPath(t.TempDir())
+	server := newPipelineNNTPServer(t, [][]byte{[]byte("abcd")})
+	t.Cleanup(server.Close)
+	server.releaseAll()
+	host, port := server.address(t)
+	client, err := nntp.NewClient(&appconfig.Config{
+		Usenet: appconfig.Usenet{Providers: []appconfig.UsenetProvider{{Host: host, Port: port, MaxConnections: 1}}},
+	})
+	if err != nil {
+		t.Fatalf("create NNTP client: %v", err)
+	}
+	t.Cleanup(func() { _ = client.Close() })
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	t.Cleanup(cancel)
+	segments := []SegmentMeta{{MessageID: "<segment-00@test>", Number: 1, Bytes: 4, StartOffset: 0, EndOffset: 7}}
+	stream, err := NewStreamingReader(ctx, client, segments, WithMaxConnections(1), WithPrefetchAhead(0), WithDiskPath(t.TempDir()))
+	if err != nil {
+		t.Fatalf("create streaming reader: %v", err)
+	}
+	t.Cleanup(func() { _ = stream.Close() })
+
+	for _, tc := range []struct {
+		name  string
+		off   int64
+		size  int
+		wantN int
+	}{
+		{"window spans the gap", 0, 8, 4},
+		{"window starts at the gap", 4, 4, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			n, readErr := stream.ReadAtContext(ctx, make([]byte, tc.size), tc.off)
+			if n != tc.wantN || !errors.Is(readErr, io.ErrUnexpectedEOF) {
+				t.Fatalf("ReadAtContext = (%d, %v), want (%d, io.ErrUnexpectedEOF)", n, readErr, tc.wantN)
+			}
+			if nntp.IsContentMissingError(readErr) {
+				t.Fatalf("a gap in our segment map was classified as missing content: %v", readErr)
+			}
+		})
+	}
+}

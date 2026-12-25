@@ -3,7 +3,6 @@ package reader
 import (
 	"context"
 	"errors"
-	"fmt"
 	"sync"
 	"time"
 
@@ -398,10 +397,7 @@ func validateSegmentLength(written, expected int64) error {
 	if written == expected {
 		return nil
 	}
-	return &nntp.Error{
-		Type:    nntp.ErrorTypeArticleNotFound,
-		Message: fmt.Sprintf("article body is short after decoding: got %d bytes, expected %d", written, expected),
-	}
+	return nntp.NewShortBodyError(written, expected)
 }
 
 // QueuePrefetch adds request-owned interest in a segment to the background

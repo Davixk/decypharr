@@ -118,14 +118,16 @@ func TestDownloadTimeoutDrivesAttemptDeadline(t *testing.T) {
 	}
 }
 
-func TestValidateSegmentLengthClassifiesShortBodiesAsMissing(t *testing.T) {
+// A short body proves the article EXISTS. It used to be typed article-not-found,
+// which made a truncated transfer a permanent, deletable content verdict.
+func TestValidateSegmentLengthNeverCallsAShortBodyMissing(t *testing.T) {
 	if err := validateSegmentLength(4, 4); err != nil {
 		t.Fatalf("exact segment length rejected: %v", err)
 	}
 
 	err := validateSegmentLength(3, 4)
-	if !nntp.IsArticleNotFoundError(err) {
-		t.Fatalf("short segment error = %v, want article-not-found classification", err)
+	if err == nil || nntp.IsContentMissingError(err) {
+		t.Fatalf("short segment error = %v, want an error that is not a content verdict", err)
 	}
 	if !strings.Contains(err.Error(), "got 3 bytes, expected 4") {
 		t.Fatalf("short segment error lacks byte counts: %v", err)

@@ -278,6 +278,12 @@ func (sr *StreamingReader) readFromCache(ctx context.Context, p []byte, off int6
 		}
 
 		totalRead += n
+		if int64(n) < copyLen {
+			// The segment holds fewer bytes than its mapped range. Returning a
+			// short count with a nil error reads as end-of-content to callers.
+			return totalRead, fmt.Errorf("segment %d holds %d of %d bytes mapped at offset %d: %w",
+				segIdx, n, copyLen, readStart, io.ErrUnexpectedEOF)
+		}
 	}
 
 	return totalRead, nil
@@ -331,6 +337,9 @@ func (sr *StreamingReader) readAtEncrypted(ctx context.Context, p []byte, off in
 
 	startOffset := off - alignedStart
 	if startOffset >= validDataEnd {
+		if err == nil {
+			err = io.ErrUnexpectedEOF
+		}
 		return 0, err
 	}
 
