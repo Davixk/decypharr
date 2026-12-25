@@ -19,6 +19,7 @@ import (
 	"github.com/sirrobot01/decypharr/internal/nntp"
 	"github.com/sirrobot01/decypharr/internal/utils"
 	"github.com/sirrobot01/decypharr/pkg/storage"
+	"github.com/sirrobot01/decypharr/pkg/usenet/archive"
 	"github.com/sirrobot01/decypharr/pkg/usenet/manifest"
 	"github.com/sourcegraph/conc/iter"
 	"golang.org/x/sync/errgroup"
@@ -271,41 +272,71 @@ func (p *NZBParser) processFileGroups(ctx context.Context, groups map[string]*Fi
 	// Network reads are bounded per NZB by the article broker's slots, so
 	// this is the only level of fan-out.
 	type groupResult struct {
-		files  []*storage.NZBFile
-		err    error
-		outage error
+		files   []*storage.NZBFile
+		dropped []error
+		err     error
+		outage  error
 	}
 	mapper := iter.Mapper[*FileGroup, groupResult]{MaxGoroutines: p.maxConcurrent}
 	results := mapper.Map(fileGroups, func(g **FileGroup) groupResult {
 		recording, probes := p.recordProbes()
 		files, err := recording.processFileGroup(ctx, *g, password)
-		return groupResult{files: files, err: err, outage: probes.outage()}
+		result := groupResult{files: files, dropped: (*g).dropped, err: err, outage: probes.outage()}
+		if err == nil && len(result.dropped) > 0 && result.outage != nil {
+			// The outage may be the reason why a file looked unusable.
+			result.err = errors.Join(result.dropped...)
+		}
+		return result
 	})
 
 	// Never silently omit a supported group: an invalid volume map or missing
 	// archive input must remain visible to the caller (and later repair path).
+	// Only a group that cannot be streamed by its nature may be left out, and
+	// only when a video remains.
+	type droppedGroup struct {
+		name   string
+		reason error
+	}
 	var files []storage.NZBFile
 	var groupErrors []error
 	var groupFailures probeFailureCounts
-	for _, result := range results {
+	var dropped []droppedGroup
+	refuse := false
+	for i, result := range results {
 		if result.err != nil {
 			// Each group gets its verdict here, while its error is still its own.
 			if result.outage != nil {
+				refuse = true
 				groupFailures.infrastructure++
 				if !isUnanswered(result.err) {
 					result.err = fmt.Errorf("%w (after an unanswered request: %w)", result.err, result.outage)
 				}
 			} else {
 				countGroupFailure(&groupFailures, result.err)
+				if isStructural(result.err) {
+					dropped = append(dropped, droppedGroup{fileGroups[i].BaseName, result.err})
+				} else {
+					refuse = true
+				}
 			}
 			groupErrors = append(groupErrors, result.err)
 			continue
+		}
+		for _, reason := range result.dropped {
+			dropped = append(dropped, droppedGroup{fileGroups[i].BaseName, reason})
 		}
 		for _, f := range result.files {
 			files = append(files, *f)
 		}
 	}
-	if len(groupErrors) > 0 {
+	if len(groupErrors) == 0 && len(dropped) > 0 && !hasVideo(files) {
+		var reasons []error
+		for _, d := range dropped {
+			reasons = append(reasons, d.reason)
+		}
+		return nil, fmt.Errorf("no video left that can be streamed: %w", errors.Join(reasons...))
+	}
+	if refuse || len(groupErrors) > 0 && !hasVideo(files) {
 		// Obfuscated posts fail group by group for one reason, so each reason
 		// is reported once.
 		var causes []error
@@ -322,7 +353,20 @@ func (p *NZBParser) processFileGroups(ctx context.Context, groups map[string]*Fi
 		}
 		return nil, err
 	}
+	for _, d := range dropped {
+		p.logger.Warn().Err(d.reason).Str("group", d.name).Msg("Left out files that cannot be streamed")
+	}
 	return files, nil
+}
+
+// hasVideo reports whether a video remains that is not just a sample or an
+// extra. Process names a lone file after the release, so past this point a
+// sample would pass for the video itself.
+func hasVideo(files []storage.NZBFile) bool {
+	cfg := config.Get()
+	return slices.ContainsFunc(files, func(f storage.NZBFile) bool {
+		return utils.IsMediaFile(f.Name) && !config.IsSample(f.Name) && cfg.IsFileAllowed(f.Name, f.Size) == nil
+	})
 }
 
 func (p *NZBParser) processFileGroup(ctx context.Context, group *FileGroup, password string) ([]*storage.NZBFile, error) {
@@ -339,7 +383,7 @@ func (p *NZBParser) processFileGroup(ctx context.Context, group *FileGroup, pass
 	case storage.NZBFileTypeRar, storage.NZBFileTypeSevenZip, storage.NZBFileTypeZip:
 		return p.processArchive(ctx, group, password)
 	default:
-		return nil, fmt.Errorf("unsupported file type: %v", group.Type)
+		return nil, fmt.Errorf("file type %v: %w", group.Type, archive.ErrUnsupported)
 	}
 }
 
