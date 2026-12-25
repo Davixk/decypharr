@@ -7,8 +7,10 @@ import (
 	"io"
 	"path"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
+	"sync/atomic"
 
 	"github.com/javi11/sevenzip"
 	"github.com/rs/zerolog"
@@ -16,7 +18,80 @@ import (
 	"github.com/sirrobot01/decypharr/internal/utils"
 	"github.com/sirrobot01/decypharr/pkg/storage"
 	"github.com/sirrobot01/decypharr/pkg/usenet/fs"
+	"github.com/sirrobot01/decypharr/pkg/usenet/types"
 )
+
+// archiveReader reads the posted volumes of an archive laid end to end, and
+// remembers the first failed fetch. The readers above it may take that for a
+// broken archive, or for the end of the data: a dropped connection wraps io.EOF.
+type archiveReader struct {
+	fs.PrefetchableReaderAt
+	size    int64
+	close   func()
+	failure atomic.Pointer[error]
+}
+
+func newArchiveReader(ctx context.Context, manager *nntp.Client, maxConcurrent int, baseSegments []storage.NZBSegment, logger zerolog.Logger) (*archiveReader, error) {
+	// The segments carry offsets within their own volume.
+	segments := slices.Clone(baseSegments)
+	var size int64
+	for i := range segments {
+		segments[i].StartOffset = size
+		size += segments[i].Bytes
+		segments[i].EndOffset = size - 1
+	}
+	volume := &types.Volume{Name: "archive", Size: size, Segments: segments}
+	usenetFS, err := fs.NewFS(ctx, manager, maxConcurrent, 0, []*types.Volume{volume}, logger) // 0 prefetch for parsing
+	if err != nil {
+		return nil, fmt.Errorf("failed to create usenet FS: %w", err)
+	}
+	readerAt, _, cleanup, err := usenetFS.CreateReaderAtForVolume(volume)
+	if err != nil {
+		return nil, err
+	}
+	return &archiveReader{PrefetchableReaderAt: readerAt, size: size, close: cleanup}, nil
+}
+
+func (r *archiveReader) ReadAt(p []byte, off int64) (int, error) {
+	n, err := r.PrefetchableReaderAt.ReadAt(p, off)
+	if err != nil && err != io.EOF {
+		r.failure.CompareAndSwap(nil, &err)
+	}
+	return n, err
+}
+
+// FetchErr returns the first failed fetch, or nil.
+func (r *archiveReader) FetchErr() error {
+	if err := r.failure.Load(); err != nil {
+		return *err
+	}
+	return nil
+}
+
+// embeddedRarReader reads a RAR volume that is itself stored in an archive.
+type embeddedRarReader struct {
+	*io.SectionReader
+	archive *archiveReader
+}
+
+func (r *embeddedRarReader) FetchErr() error { return r.archive.FetchErr() }
+
+func (r *embeddedRarReader) Position() int64 {
+	position, _ := r.Seek(0, io.SeekCurrent)
+	return position
+}
+
+func (r *embeddedRarReader) Skip(n int64) error {
+	if n > r.Size()-r.Position() {
+		return io.EOF
+	}
+	_, err := r.Seek(n, io.SeekCurrent)
+	return err
+}
+
+func (r *embeddedRarReader) AbsoluteToVolumeOffset(absolutePos int64) (int, int64) {
+	return 0, absolutePos
+}
 
 // SevenZParser parses 7z archives from NNTP segments
 type SevenZParser struct {
@@ -41,7 +116,10 @@ func (p *SevenZParser) Process(ctx context.Context, group *FileGroup, password s
 		return group.Files[i].Filename < group.Files[j].Filename
 	})
 
-	volumes := buildArchiveVolumeDescriptors(group)
+	volumes, err := buildArchiveVolumeDescriptors(group)
+	if err != nil {
+		return nil, err
+	}
 	if len(volumes) == 0 {
 		return nil, fmt.Errorf("no volumes built from group")
 	}
@@ -51,25 +129,23 @@ func (p *SevenZParser) Process(ctx context.Context, group *FileGroup, password s
 		return nil, fmt.Errorf("no base segments built from group")
 	}
 
-	usenetFS, err := fs.NewFS(ctx, p.manager, p.maxConcurrent, 0, volumes, p.logger) // 0 prefetch for parsing
-	if err != nil {
-		return nil, fmt.Errorf("failed to create usenet FS: %w", err)
-	}
-
-	readerAt, size, cleanup, err := usenetFS.CreateReaderAt()
+	readerAt, err := newArchiveReader(ctx, p.manager, p.maxConcurrent, baseSegments, p.logger)
 	if err != nil {
 		return nil, err
 	}
-	defer cleanup()
+	defer readerAt.close()
 
-	reader, err := sevenzip.NewReaderWithPassword(readerAt, size, password)
-	if err != nil {
-		return nil, fmt.Errorf("failed to open sevenzip reader: %w", err)
+	fileList, err := listSevenZip(readerAt, password)
+	if fetchErr := readerAt.FetchErr(); fetchErr != nil {
+		return nil, fmt.Errorf("failed to read 7z archive: %w", fetchErr)
 	}
-
-	fileList, err := reader.ListFilesWithOffsets()
 	if err != nil {
-		return nil, fmt.Errorf("failed to list files with offsets: %w", err)
+		var readErr *sevenzip.ReadError
+		if len(volumes) > 1 && !(errors.As(err, &readErr) && readErr.Encrypted) {
+			// The headers are at the end, where a set lacks its last volume.
+			err = fmt.Errorf("%w: %w", errArchiveIncomplete, err)
+		}
+		return nil, err
 	}
 
 	// Separate RAR files from non-RAR files
@@ -88,7 +164,13 @@ func (p *SevenZParser) Process(ctx context.Context, group *FileGroup, password s
 
 	// Parse RAR files by reading their headers directly from readerAt
 	if len(rarFiles) > 0 {
-		rarNZBFiles, err := p.processRARFilesFromPositions(ctx, rarFiles, group, readerAt, baseSegments, volumeInfos, password)
+		rarNZBFiles, err := p.processRARFilesFromPositions(rarFiles, group, readerAt, baseSegments, volumeInfos, password)
+		if fetchErr := readerAt.FetchErr(); fetchErr != nil {
+			return nil, fmt.Errorf("failed to read RAR files from 7z: %w", fetchErr)
+		}
+		if errors.Is(err, errArchiveIncomplete) {
+			return nil, fmt.Errorf("failed to process RAR files from 7z: %w", err)
+		}
 		if err != nil {
 			p.logger.Warn().
 				Err(err).
@@ -110,27 +192,26 @@ func (p *SevenZParser) Process(ctx context.Context, group *FileGroup, password s
 			name = path.Base(internal)
 		}
 
+		if file.Compressed {
+			// Its bytes are not in the articles, so no segment map can serve it.
+			p.logger.Warn().Str("file", internal).Msg("Skipping compressed file in 7z archive")
+			continue
+		}
+
 		// Slice segments for this file's byte range using offset from sevenzip
-		var segments []storage.NZBSegment
-		if file.Offset >= 0 && file.Size > 0 {
-			sliced, err := sliceSegmentsForRangeSimple(baseSegments, file.Offset, int64(file.Size))
-			if err != nil || len(sliced) == 0 {
-				// Fallback to all segments
-				segments = make([]storage.NZBSegment, len(baseSegments))
-				copy(segments, baseSegments)
-			} else {
-				segments = sliced
-			}
-		} else {
-			segments = make([]storage.NZBSegment, len(baseSegments))
-			copy(segments, baseSegments)
+		segments, err := sliceSegmentsForRangeSimple(baseSegments, file.Offset, int64(file.Size))
+		if err != nil {
+			return nil, fmt.Errorf("map %q to articles: %w", internal, err)
+		}
+		if _, err := storedFileSize(internal, int64(file.Size), segments); err != nil {
+			return nil, err
 		}
 
 		files = append(files, &storage.NZBFile{
 			Name:         name,
 			InternalPath: internal,
 			Size:         int64(file.Size),
-			IsStored:     !file.Compressed,
+			IsStored:     true,
 			Groups:       getGroupsList(group.Groups),
 			Segments:     segments,
 			Password:     password,
@@ -139,7 +220,7 @@ func (p *SevenZParser) Process(ctx context.Context, group *FileGroup, password s
 	}
 
 	if len(files) == 0 {
-		return nil, fmt.Errorf("no files found in 7z archive")
+		return nil, fmt.Errorf("no stored files found in 7z archive")
 	}
 
 	p.logger.Info().
@@ -149,13 +230,24 @@ func (p *SevenZParser) Process(ctx context.Context, group *FileGroup, password s
 	return files, nil
 }
 
+func listSevenZip(readerAt *archiveReader, password string) ([]sevenzip.FileInfo, error) {
+	reader, err := sevenzip.NewReaderWithPassword(readerAt, readerAt.size, password)
+	if err != nil {
+		return nil, fmt.Errorf("failed to open sevenzip reader: %w", err)
+	}
+	fileList, err := reader.ListFilesWithOffsets()
+	if err != nil {
+		return nil, fmt.Errorf("failed to list files with offsets: %w", err)
+	}
+	return fileList, nil
+}
+
 // processRARFilesFromPositions creates volume descriptors for RAR files based on their positions
 // within the 7z archive and passes them to the RAR parser
 func (p *SevenZParser) processRARFilesFromPositions(
-	ctx context.Context,
 	rarFiles []sevenzip.FileInfo,
 	group *FileGroup,
-	readerAt io.ReaderAt,
+	readerAt *archiveReader,
 	baseSegments []storage.NZBSegment,
 	volumeInfos []storage.ArchiveVolumeInfo,
 	password string,
@@ -164,105 +256,35 @@ func (p *SevenZParser) processRARFilesFromPositions(
 		return nil, nil
 	}
 
-	// Sort RAR files by their offset within the 7z archive
-	// This is the PHYSICAL order of the data, which for 7z-embedded RAR is typically:
-	// .r00, .r01, ..., .r51, .rar (opposite of RAR's logical naming!)
+	// The files lie in any order within the 7z, often with .rar after .r00.
 	sort.Slice(rarFiles, func(i, j int) bool {
+		oi, oj := getRARVolumeOrder(rarFiles[i].Name), getRARVolumeOrder(rarFiles[j].Name)
+		if oi != oj {
+			return oi < oj
+		}
 		return rarFiles[i].Offset < rarFiles[j].Offset
 	})
-	// Detect RAR version from first volume (by logical order)
-	firstRAR := rarFiles[0]
-	versionBuf := make([]byte, 8)
-	if _, err := readerAt.ReadAt(versionBuf, firstRAR.Offset); err != nil && !errors.Is(err, io.EOF) {
-		return nil, fmt.Errorf("failed to read RAR signature: %w", err)
-	}
-	version := detectRARVersion(versionBuf)
-	if version == RARVersionUnknown {
-		return nil, fmt.Errorf("unknown RAR format in 7z")
-	}
 
-	// Parse headers from volumes to find file info
-	// Strategy: Files may have their primary header in either the logical first volume
-	// (.rar by naming convention) OR the physical first volume (lowest offset)
-	// We'll check both approaches and aggregate
-	var allRawFiles []*RARFileEntry
-
-	// Find logical first volume (.rar)
-	logicalFirst := -1
-	for i, rf := range rarFiles {
-		if strings.HasSuffix(strings.ToLower(rf.Name), ".rar") {
-			logicalFirst = i
-			break
+	rarVolumes := make([]rarVolume, len(rarFiles))
+	for i, file := range rarFiles {
+		if file.Compressed {
+			return nil, fmt.Errorf("RAR volume %q is compressed within the 7z; cannot stream", file.Name)
+		}
+		rarVolumes[i] = rarVolume{
+			name:   filepath.Base(file.Name),
+			size:   int64(file.Size),
+			stream: &embeddedRarReader{SectionReader: io.NewSectionReader(readerAt, file.Offset, int64(file.Size)), archive: readerAt},
 		}
 	}
-
-	// Scan order: logical first (.rar), then physical first (.r00), then next few
-	volumesToScan := make([]int, 0, 6)
-	if logicalFirst >= 0 {
-		volumesToScan = append(volumesToScan, logicalFirst)
-	}
-	// Add first 3 by physical order if not already added
-	for i := 0; i < min(3, len(rarFiles)); i++ {
-		if i != logicalFirst {
-			volumesToScan = append(volumesToScan, i)
-		}
-	}
-
-	for _, volIndex := range volumesToScan {
-		rarFile := rarFiles[volIndex]
-
-		// Optimization: RAR headers are small - 64KB is usually enough
-		headerSize := min(int64(64*1024), int64(rarFile.Size))
-
-		headerData := make([]byte, headerSize)
-		n, err := readerAt.ReadAt(headerData, rarFile.Offset)
-		if err != nil && !errors.Is(err, io.EOF) {
-			continue
-		}
-		headerData = headerData[:n]
-
-		// Parse headers from this volume
-		var volumeFiles []*RARFileEntry
-		switch version {
-		case RARVersion5:
-			volumeFiles, _ = p.rarParser.parseRAR5Headers(headerData, volIndex, filepath.Base(rarFile.Name), password)
-		case RARVersion4:
-			volumeFiles, _ = p.rarParser.parseRAR4Headers(headerData, volIndex, filepath.Base(rarFile.Name))
-		}
-
-		allRawFiles = append(allRawFiles, volumeFiles...)
-
-		// Optimization: If we found files with names, we can stop scanning
-		// (first volume should have all file headers)
-		hasNamedFiles := false
-		for _, f := range allRawFiles {
-			if f.Name != "" {
-				hasNamedFiles = true
-				break
-			}
-		}
-		if hasNamedFiles {
-			break
-		}
-	}
-
-	if len(allRawFiles) == 0 {
-		return nil, fmt.Errorf("no files found in RAR volumes")
-	}
-
-	// Aggregate file parts across volumes (files spanning multiple volumes will have multiple entries)
-	rarFileEntries := p.rarParser.aggregateFileParts(allRawFiles)
-
-	// Build a map of RAR filename -> offset in 7z
-	rarFileOffsets := make(map[string]int64)
-	for _, rarFile := range rarFiles {
-		rarFileOffsets[filepath.Base(rarFile.Name)] = rarFile.Offset
+	archiveInfo, err := p.rarParser.parseVolumes(rarVolumes, password)
+	if err != nil {
+		return nil, err
 	}
 
 	// Build NZBFile list
 	var files []*storage.NZBFile
-	for _, rarEntry := range rarFileEntries {
-		if rarEntry.IsDirectory {
+	for _, rarEntry := range archiveInfo.Files {
+		if !rarEntry.hasData() {
 			continue
 		}
 
@@ -277,32 +299,25 @@ func (p *SevenZParser) processRARFilesFromPositions(
 		}
 
 		// get segments for this file by processing all its volume parts
-		fileSegments, err := p.buildSegmentsForRARFile(rarEntry, rarFileOffsets, baseSegments, volumeInfos)
+		fileSegments, err := p.buildSegmentsForRARFile(rarEntry, rarFiles, baseSegments, volumeInfos)
 		if err != nil {
-			p.logger.Warn().
-				Err(err).
-				Str("file", rarEntry.Name).
-				Msg("Failed to build segments for RAR file")
-			continue
+			return nil, err
 		}
-
-		if len(fileSegments) == 0 {
-			p.logger.Warn().
-				Str("file", rarEntry.Name).
-				Msg("No segments found for RAR file")
-			continue
+		size, err := storedFileSize(rarEntry.Name, rarEntry.UncompressedSize, fileSegments)
+		if err != nil {
+			return nil, err
 		}
 
 		p.logger.Debug().
 			Str("file", rarEntry.Name).
 			Int("segment_count", len(fileSegments)).
-			Int64("file_size", rarEntry.UncompressedSize).
+			Int64("file_size", size).
 			Msg("Built segments for RAR file in 7z")
 
 		files = append(files, &storage.NZBFile{
 			Name:         filename,
 			InternalPath: rarEntry.Name,
-			Size:         rarEntry.UncompressedSize,
+			Size:         size,
 			IsStored:     true,
 			Segments:     fileSegments,
 			Groups:       getGroupsList(group.Groups),
@@ -317,7 +332,7 @@ func (p *SevenZParser) processRARFilesFromPositions(
 // buildSegmentsForRARFile builds the segment list for a file across all RAR volume parts
 func (p *SevenZParser) buildSegmentsForRARFile(
 	rarEntry *RARFileEntry,
-	rarFileOffsets map[string]int64,
+	rarFiles []sevenzip.FileInfo,
 	baseSegments []storage.NZBSegment,
 	volumeInfos []storage.ArchiveVolumeInfo,
 ) ([]storage.NZBSegment, error) {
@@ -334,19 +349,13 @@ func (p *SevenZParser) buildSegmentsForRARFile(
 			continue
 		}
 
-		// get the RAR volume file's offset within the 7z
-		rarVolumeName := filepath.Base(part.Name)
-		rarVolumeOffset, ok := rarFileOffsets[rarVolumeName]
-		if !ok {
-			p.logger.Warn().
-				Str("part_name", part.Name).
-				Str("file", rarEntry.Name).
-				Msg("RAR part not found in 7z file list")
-			continue
+		rarFile := rarFiles[part.PartNumber]
+		if part.DataOffset+part.PackedSize > int64(rarFile.Size) {
+			return nil, fmt.Errorf("%w: %q ends after its volume %q", errArchiveIncomplete, rarEntry.Name, rarFile.Name)
 		}
 
-		// The file data starts at: rarVolumeOffset (in 7z) + part.DataOffset (in RAR volume)
-		absoluteDataOffset := rarVolumeOffset + part.DataOffset
+		// The file data starts at: RAR volume (in 7z) + part.DataOffset (in RAR volume)
+		absoluteDataOffset := rarFile.Offset + part.DataOffset
 
 		// Slice segments from the base 7z segments for this part's data range
 		partSegments, err := sliceSegmentsForRange(
@@ -357,16 +366,6 @@ func (p *SevenZParser) buildSegmentsForRARFile(
 		)
 		if err != nil {
 			return nil, fmt.Errorf("failed to slice segments for part %d of %s: %w", partIdx, rarEntry.Name, err)
-		}
-
-		if len(partSegments) == 0 {
-			p.logger.Warn().
-				Str("file", rarEntry.Name).
-				Int("part_index", partIdx).
-				Int64("offset", absoluteDataOffset).
-				Int64("size", part.PackedSize).
-				Msg("No segments found for RAR part")
-			continue
 		}
 
 		// Assign output-file positions cumulatively across parts (same

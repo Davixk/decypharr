@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 
@@ -11,6 +12,20 @@ import (
 	"github.com/sirrobot01/decypharr/internal/nntp"
 	"github.com/sirrobot01/decypharr/pkg/usenet/types"
 )
+
+var errRAR4HeadersEncrypted = errors.New("RAR4 archive has encrypted headers; cannot list its files")
+
+// rarStream is one RAR volume, read from its start.
+type rarStream interface {
+	io.Reader
+	Skip(n int64) error
+	Position() int64
+	AbsoluteToVolumeOffset(absolutePos int64) (volumeIndex int, offsetInVolume int64)
+	// FetchErr returns the failed article fetch that ended the stream, or nil.
+	// The header parsers take any error for the end of the headers, so only
+	// this tells a volume that was read from one that was cut off.
+	FetchErr() error
+}
 
 // rarReader provides a continuous stream across RAR volumes
 // It can efficiently skip large data sections without downloading them
@@ -24,6 +39,8 @@ type rarReader struct {
 	currentSegmentIndex  int
 	currentSegmentData   []byte
 	currentSegmentOffset int // Offset within current segment data
+
+	fetchErr error
 }
 
 func newRarReader(ctx context.Context, manager *nntp.Client, volumes []*types.Volume) *rarReader {
@@ -146,6 +163,7 @@ func (r *rarReader) loadNextSegment() error {
 			data = d
 			return e
 		})
+		r.fetchErr = err
 		if err != nil {
 			return fmt.Errorf("failed to fetch segment: %w", err)
 		}
@@ -156,6 +174,8 @@ func (r *rarReader) loadNextSegment() error {
 		return nil
 	}
 }
+
+func (r *rarReader) FetchErr() error { return r.fetchErr }
 
 // Position returns the current position in the stream
 func (r *rarReader) Position() int64 {
@@ -202,7 +222,7 @@ type parseRAR5StreamResult struct {
 // parseRAR5Stream parses RAR 5.0 headers from a stream reader
 // This properly tracks offsets by reading headers sequentially and skipping data
 // If password is provided and headers are encrypted, it will decrypt them
-func (p *RARParser) parseRAR5Stream(stream *rarReader, volumeIndex int, volumeName string, password string) (*parseRAR5StreamResult, error) {
+func (p *RARParser) parseRAR5Stream(stream rarStream, volumeIndex int, volumeName string, password string) (*parseRAR5StreamResult, error) {
 	result := &parseRAR5StreamResult{
 		Files: make([]*RARFileEntry, 0),
 	}
@@ -217,8 +237,8 @@ func (p *RARParser) parseRAR5Stream(stream *rarReader, volumeIndex int, volumeNa
 		// Read header
 		header, headerSize, dataSize, err := p.readRAR5HeaderFromStream(stream)
 		if err != nil {
-			if err == io.EOF {
-				break
+			if err != io.EOF && len(result.Files) == 0 {
+				return nil, fmt.Errorf("unreadable RAR5 header: %w", err)
 			}
 			break
 		}
@@ -255,6 +275,7 @@ func (p *RARParser) parseRAR5Stream(stream *rarReader, volumeIndex int, volumeNa
 			// Now we need to read encrypted headers
 			// Each encrypted header is: 16-byte IV + encrypted data (aligned to 16 bytes)
 			// Continue parsing with decryption enabled
+			passwordVerified := encHeader.HasPwCheck
 			for {
 				// Read IV (16 bytes)
 				iv := make([]byte, crypto.BlockSize)
@@ -269,8 +290,8 @@ func (p *RARParser) parseRAR5Stream(stream *rarReader, volumeIndex int, volumeNa
 				// Read encrypted header
 				encHeader, encHeaderSize, encDataSize, err := p.readAndDecryptRAR5Header(stream, encryptionKey, iv)
 				if err != nil {
-					if err == io.EOF {
-						break
+					if err != io.EOF && len(result.Files) == 0 && passwordVerified {
+						return nil, fmt.Errorf("unreadable encrypted RAR5 header: %w", err)
 					}
 					break
 				}
@@ -342,7 +363,7 @@ func (p *RARParser) parseRAR5Stream(stream *rarReader, volumeIndex int, volumeNa
 }
 
 // readAndDecryptRAR5Header reads an encrypted RAR5 header from stream
-func (p *RARParser) readAndDecryptRAR5Header(stream *rarReader, key, iv []byte) (*rar5HeaderData, int, int64, error) {
+func (p *RARParser) readAndDecryptRAR5Header(stream rarStream, key, iv []byte) (*rar5HeaderData, int, int64, error) {
 	// For encrypted headers, we need to read enough data and decrypt
 	// The header starts with encrypted CRC+size+type+flags...
 	// We read in blocks and decrypt
@@ -461,7 +482,7 @@ func (p *RARParser) readAndDecryptRAR5Header(stream *rarReader, key, iv []byte) 
 
 // readRAR5HeaderFromStream reads a RAR5 header from the stream
 // Optimized: reads header content in one call after getting header size
-func (p *RARParser) readRAR5HeaderFromStream(stream *rarReader) (*rar5HeaderData, int, int64, error) {
+func (p *RARParser) readRAR5HeaderFromStream(stream rarStream) (*rar5HeaderData, int, int64, error) {
 	// Read header CRC (4 bytes) + first few bytes that contain the header size vint
 	// We read a small initial buffer to get the CRC and header size
 	initialBuf := make([]byte, 16)                // 4 bytes CRC + up to 10 bytes vint + some extra
@@ -644,7 +665,7 @@ func readVInt(r *bytes.Reader) (uint64, error) {
 
 // parseRAR4Stream parses RAR 4.x headers from a stream reader
 // This properly tracks offsets by reading headers sequentially and skipping data
-func (p *RARParser) parseRAR4Stream(stream *rarReader, volumeIndex int, volumeName string, volumeSize int64) ([]*RARFileEntry, error) {
+func (p *RARParser) parseRAR4Stream(stream rarStream, volumeIndex int, volumeName string, volumeSize int64) ([]*RARFileEntry, error) {
 	var files []*RARFileEntry
 
 	// Stream position is already at 7 (after RAR4 signature)
@@ -654,10 +675,14 @@ func (p *RARParser) parseRAR4Stream(stream *rarReader, volumeIndex int, volumeNa
 		// Read RAR4 header
 		header, err := p.readRAR4HeaderFromStream(stream)
 		if err != nil {
-			if err == io.EOF {
-				break
+			if err != io.EOF && len(files) == 0 {
+				return nil, fmt.Errorf("unreadable RAR4 header: %w", err)
 			}
 			break
+		}
+
+		if header.Type == RAR4HeaderTypeArchive && header.Flags&RAR4ArchiveFlagPassword != 0 {
+			return nil, errRAR4HeadersEncrypted
 		}
 
 		// Data offset is immediately after the header
@@ -715,7 +740,7 @@ func (p *RARParser) parseRAR4Stream(stream *rarReader, volumeIndex int, volumeNa
 }
 
 // readRAR4HeaderFromStream reads a single RAR 4.x header from stream
-func (p *RARParser) readRAR4HeaderFromStream(stream *rarReader) (*rar4Header, error) {
+func (p *RARParser) readRAR4HeaderFromStream(stream rarStream) (*rar4Header, error) {
 	var header rar4Header
 
 	// Read header CRC (2 bytes)

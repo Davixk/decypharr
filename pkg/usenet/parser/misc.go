@@ -140,8 +140,10 @@ func getNZBSegments(index int, file nzbparser.NzbFile, group *FileGroup) (int64,
 	currentOffset := int64(0)
 	metadata := group.getMetadata()
 
-	fileSize := metadata.fileSize
-	if index == len(group.Files)-1 {
+	fileSize, segmentSize := metadata.fileSize, metadata.segmentSize
+	if measured, ok := group.volumeMeta[file.Segments[0].Id]; ok {
+		fileSize, segmentSize = measured.fileSize, measured.segmentSize
+	} else if group.volumeMeta == nil && index == len(group.Files)-1 {
 		fileSize = metadata.lastFileSize
 	}
 
@@ -151,24 +153,24 @@ func getNZBSegments(index int, file nzbparser.NzbFile, group *FileGroup) (int64,
 		if segment.Id == "" {
 			return 0, nil
 		}
-		segSize := metadata.segmentSize
+		segSize := segmentSize
 		if idx == len(file.Segments)-1 {
 			// Last segment may be smaller
 			// Last segment calculation
 			// Check if the file size metadata assumes a different file (e.g. mixed groups)
 			// Expected total size if all segments were full
-			fullSegsSize := metadata.segmentSize * int64(len(file.Segments)-1) // size of all previous segments
+			fullSegsSize := segmentSize * int64(len(file.Segments)-1) // size of all previous segments
 
 			// If fileSize is inconsistent with the number of segments (too small or too large),
 			// fallback to estimation for this last segment.
 			// Threshold: if difference > 1.5 segments
 			isSizeMismatch := false
-			expectedTotal := fullSegsSize + metadata.segmentSize // rough estimate
+			expectedTotal := fullSegsSize + segmentSize // rough estimate
 			diff := fileSize - expectedTotal
 			if diff < 0 {
 				diff = -diff
 			}
-			if diff > (metadata.segmentSize*3)/2 {
+			if diff > (segmentSize*3)/2 {
 				isSizeMismatch = true
 			}
 
@@ -229,12 +231,11 @@ func buildBaseSegments(group *FileGroup) ([]storage.NZBSegment, []storage.Archiv
 	return baseSegments, volumeInfos, currentOffset
 }
 
-func buildArchiveVolumeDescriptors(group *FileGroup) []*types.Volume {
+// buildArchiveVolumeDescriptors describes every posted volume of the group. A
+// volume whose segments do not add up fails the group: buildBaseSegments would
+// leave it out, and the files in the archive would come out shorter.
+func buildArchiveVolumeDescriptors(group *FileGroup) ([]*types.Volume, error) {
 	var volumes []*types.Volume
-
-	if len(group.Files) == 0 {
-		return volumes
-	}
 
 	for idx, nzbFile := range group.Files {
 		if len(nzbFile.Segments) == 0 {
@@ -243,7 +244,7 @@ func buildArchiveVolumeDescriptors(group *FileGroup) []*types.Volume {
 
 		totalSize, volumeSegments := getNZBSegments(idx, nzbFile, group)
 		if totalSize == 0 || len(volumeSegments) == 0 {
-			continue
+			return nil, fmt.Errorf("%w: volume %q has missing or inconsistent segments", errArchiveIncomplete, nzbFile.Filename)
 		}
 
 		volumeName := nzbFile.Filename
@@ -259,7 +260,24 @@ func buildArchiveVolumeDescriptors(group *FileGroup) []*types.Volume {
 		})
 	}
 
-	return volumes
+	return volumes, nil
+}
+
+// storedFileSize returns the size of a file whose bytes lie uncompressed in the
+// given segments. A file that declares more bytes than that has lost some of
+// its volumes. Encryption pads the data, so there may be more.
+func storedFileSize(name string, declared int64, segments []storage.NZBSegment) (int64, error) {
+	streamSize := int64(0)
+	for _, seg := range segments {
+		streamSize += seg.Bytes
+	}
+	if declared > streamSize {
+		return 0, fmt.Errorf("%w: only %d of %d bytes of %q were posted", errArchiveIncomplete, streamSize, declared, name)
+	}
+	if declared <= 0 {
+		return streamSize, nil
+	}
+	return declared, nil
 }
 
 func buildExtractedArchiveFiles(
@@ -267,12 +285,8 @@ func buildExtractedArchiveFiles(
 	password string,
 	fileType storage.NZBFileType,
 	baseSegments []storage.NZBSegment,
-	volumeInfos []storage.ArchiveVolumeInfo,
 	infos []*storage.ExtractedFileInfo,
-) []*storage.NZBFile {
-	if len(baseSegments) == 0 {
-		return nil
-	}
+) ([]*storage.NZBFile, error) {
 	files := make([]*storage.NZBFile, 0, len(infos))
 
 	for _, info := range infos {
@@ -288,25 +302,12 @@ func buildExtractedArchiveFiles(
 		}
 		name = utils.RemoveInvalidChars(name)
 
-		// Use pre-sliced segments if available, otherwise slice based on offset
-		var segments []storage.NZBSegment
-		if len(info.Segments) > 0 {
-			// Use pre-computed segments (from RAR parser, etc.)
-			segments = info.Segments
-		} else if info.DataOffset > 0 || info.FileSize > 0 {
-			// Slice segments for this file's byte range
-			sliced, err := sliceSegmentsForRangeSimple(baseSegments, info.DataOffset, info.FileSize)
-			if err != nil || len(sliced) == 0 {
-				// Fallback to all segments if slicing fails
-				segments = make([]storage.NZBSegment, len(baseSegments))
-				copy(segments, baseSegments)
-			} else {
-				segments = sliced
-			}
-		} else {
-			// No offset info, use all segments
-			segments = make([]storage.NZBSegment, len(baseSegments))
-			copy(segments, baseSegments)
+		segments, err := sliceSegmentsForRangeSimple(baseSegments, info.DataOffset, info.FileSize)
+		if err != nil {
+			return nil, fmt.Errorf("map %q to articles: %w", info.InternalPath, err)
+		}
+		if _, err := storedFileSize(info.InternalPath, info.FileSize, segments); err != nil {
+			return nil, err
 		}
 
 		files = append(files, &storage.NZBFile{
@@ -321,7 +322,7 @@ func buildExtractedArchiveFiles(
 		})
 	}
 
-	return files
+	return files, nil
 }
 
 func NormalizeArchivePath(name string) string {

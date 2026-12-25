@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"path"
@@ -100,12 +101,18 @@ type RARFileEntry struct {
 	DataOffset       int64 // Offset where compressed data starts
 	IsStored         bool  // True if stored (method 0), false if compressed
 	IsDirectory      bool
+	IsRedirect       bool                   // Link or reference to another file; its size is that of the target
 	IsEncrypted      bool                   // File data is encrypted
 	EncryptionKey    []byte                 // AES-256 key for data decryption (derived from extra area salt)
 	EncryptionIV     []byte                 // AES IV for data decryption (16 bytes, from extra area)
 	VolumeParts      []*types.RARVolumePart // Parts across volumes
 	CRC32            uint32
 	VolumeIndex      int // Which volume this file starts in
+}
+
+// hasData reports whether the entry is a file whose bytes lie in the archive.
+func (r *RARFileEntry) hasData() bool {
+	return !r.IsDirectory && !r.IsRedirect && (r.UncompressedSize > 0 || r.PackedSize > 0)
 }
 
 // RARParser handles parsing RAR archives from usenet segments
@@ -146,7 +153,10 @@ func (p *RARParser) Process(ctx context.Context, group *FileGroup, password stri
 		return group.Files[i].Number < group.Files[j].Number
 	})
 
-	volumes := buildArchiveVolumeDescriptors(group)
+	volumes, err := buildArchiveVolumeDescriptors(group)
+	if err != nil {
+		return nil, err
+	}
 	if len(volumes) == 0 {
 		return nil, fmt.Errorf("no RAR volumes found")
 	}
@@ -179,7 +189,7 @@ func (p *RARParser) Process(ctx context.Context, group *FileGroup, password stri
 
 	// Parse each file in the RAR archive
 	for _, rarFile := range archiveInfo.Files {
-		if rarFile.IsDirectory {
+		if !rarFile.hasData() {
 			continue
 		}
 		// Only process stored (uncompressed) files for streaming
@@ -193,25 +203,21 @@ func (p *RARParser) Process(ctx context.Context, group *FileGroup, password stri
 			name = filename
 		}
 
+		for _, part := range rarFile.VolumeParts {
+			// Past the end of its volume the map would run into the next one.
+			if vol := volumes[part.PartNumber]; part.DataOffset+part.PackedSize > vol.Size {
+				return nil, fmt.Errorf("%w: %q ends after its volume %q", errArchiveIncomplete, rarFile.Name, vol.Name)
+			}
+		}
+
 		// Build segments for this file across all its volume parts
 		fileSegments, err := p.buildSegmentsForFile(rarFile, baseSegments, volumeOffsetMap)
 		if err != nil {
-			continue
+			return nil, fmt.Errorf("%w: %w", errArchiveIncomplete, err)
 		}
-
-		if len(fileSegments) == 0 {
-			continue
-		}
-
-		streamSize := int64(0)
-		for _, seg := range fileSegments {
-			streamSize += seg.Bytes
-		}
-
-		size := rarFile.UncompressedSize
-		if size <= 0 || (streamSize > 0 && size > streamSize) {
-			// Clamp to streamable size to avoid advertising bytes we can't serve.
-			size = streamSize
+		size, err := storedFileSize(rarFile.Name, rarFile.UncompressedSize, fileSegments)
+		if err != nil {
+			return nil, err
 		}
 
 		file := &storage.NZBFile{
@@ -245,112 +251,74 @@ func (p *RARParser) Process(ctx context.Context, group *FileGroup, password stri
 	return files, nil
 }
 
-// ParseArchive parses all volumes and extracts file information
+// rarVolume is one volume of a set, positioned at its signature.
+type rarVolume struct {
+	name   string
+	size   int64
+	stream rarStream
+}
+
+// parseArchive parses all volumes and extracts file information
 func (p *RARParser) parseArchive(ctx context.Context, volumes []*types.Volume, password string) (*RARArchiveInfo, error) {
+	rarVolumes := make([]rarVolume, len(volumes))
+	for i, vol := range volumes {
+		rarVolumes[i] = rarVolume{name: vol.Name, size: vol.Size, stream: newRarReader(ctx, p.manager, []*types.Volume{vol})}
+	}
+	return p.parseVolumes(rarVolumes, password)
+}
+
+type rarVolumeResult struct {
+	version           RARVersion
+	files             []*RARFileEntry
+	isHeaderEncrypted bool
+	encryptionKey     []byte // AES-256 key for encrypted file data
+	err               error
+}
+
+func (p *RARParser) parseVolumes(volumes []rarVolume, password string) (*RARArchiveInfo, error) {
 	if len(volumes) == 0 {
 		return nil, fmt.Errorf("no volumes provided")
 	}
 
-	// Detect RAR version from first volume
-	firstStream := newRarReader(ctx, p.manager, []*types.Volume{volumes[0]})
-	sig := make([]byte, 8)
-	if _, err := io.ReadFull(firstStream, sig); err != nil {
-		return nil, fmt.Errorf("failed to read RAR signature: %w", err)
-	}
-
-	version := detectRARVersion(sig)
-	if version == RARVersionUnknown {
-		return nil, fmt.Errorf("unknown RAR format")
-	}
-
 	// Parse ALL volumes in parallel using worker pool
-	type volumeResult struct {
-		index             int
-		files             []*RARFileEntry
-		isHeaderEncrypted bool
-		encryptionKey     []byte // AES-256 key for encrypted file data
-		err               error
+	mapper := iter.Mapper[int, rarVolumeResult]{
+		MaxGoroutines: min(len(volumes), p.maxConcurrent),
 	}
-
-	type volumeInput struct {
-		idx int
-		vol *types.Volume
+	indexes := make([]int, len(volumes))
+	for i := range indexes {
+		indexes[i] = i
 	}
-
-	// Create a worker pool with up to 10 concurrent workers (or number of volumes, whichever is smaller)
-	maxWorkers := min(len(volumes), p.maxConcurrent)
-
-	// Create input slice with volume index and volume
-	inputs := make([]volumeInput, len(volumes))
-	for i, vol := range volumes {
-		inputs[i] = volumeInput{idx: i, vol: vol}
-	}
-
-	// Use iter.Mapper for parallel processing
-	mapper := iter.Mapper[volumeInput, volumeResult]{
-		MaxGoroutines: maxWorkers,
-	}
-
-	// Map function to parse each volume
-	results := mapper.Map(inputs, func(input *volumeInput) volumeResult {
-		volIdx := input.idx
-		vol := input.vol
-
-		// Create stream reader for this specific volume
-		stream := newRarReader(ctx, p.manager, []*types.Volume{vol})
-
-		// Skip signature (7 or 8 bytes depending on version)
-		sigSize := 8
-		if version == RARVersion4 {
-			sigSize = 7
+	results := mapper.Map(indexes, func(index *int) rarVolumeResult {
+		result := p.parseVolume(*index, volumes[*index], password)
+		if fetchErr := volumes[*index].stream.FetchErr(); fetchErr != nil {
+			result.err = fetchErr
 		}
-		sigBuf := make([]byte, sigSize)
-		if _, err := io.ReadFull(stream, sigBuf); err != nil {
-			return volumeResult{index: volIdx, files: nil, err: err}
-		}
-
-		// Parse this volume's file entries
-		var volumeFiles []*RARFileEntry
-		var isEncrypted bool
-		var err error
-
-		switch version {
-		case RARVersion5:
-			result, parseErr := p.parseRAR5Stream(stream, volIdx, vol.Name, password)
-			if parseErr != nil {
-				err = parseErr
-			} else if result != nil {
-				volumeFiles = result.Files
-				isEncrypted = result.IsHeaderEncrypted
-				// Store the encryption key from first encrypted volume
-				if len(result.EncryptionKey) > 0 {
-					return volumeResult{index: volIdx, files: volumeFiles, isHeaderEncrypted: isEncrypted, encryptionKey: result.EncryptionKey, err: nil}
-				}
-			}
-		case RARVersion4:
-			volumeFiles, err = p.parseRAR4Stream(stream, volIdx, vol.Name, vol.Size)
-		default:
-			err = fmt.Errorf("unsupported RAR version: %d", version)
-		}
-
-		if err != nil {
-			return volumeResult{index: volIdx, files: nil, err: err}
-		}
-
-		return volumeResult{index: volIdx, files: volumeFiles, isHeaderEncrypted: isEncrypted, err: nil}
+		return result
 	})
 
-	// Sort results by index to maintain order and collect files
-	sort.Slice(results, func(i, j int) bool {
-		return results[i].index < results[j].index
-	})
+	// Every volume carries a part of the files. Without one of them the listing
+	// still looks complete, only shorter, so none may be left out.
+	var failure error
+	failed := 0
+	for i, result := range results {
+		if result.err != nil {
+			failed++
+			failure = worseFailure(failure, classifyArchiveFailure(fmt.Errorf("volume %q: %w", volumes[i].name, result.err)))
+		}
+	}
+	if failure != nil {
+		failure = fmt.Errorf("%d of %d RAR volumes could not be read: %w", failed, len(volumes), failure)
+		locked := errors.Is(failure, crypto.ErrBadPassword) || errors.Is(failure, errRAR4HeadersEncrypted)
+		if len(volumes) > 1 && !isArchiveRefusal(failure) && !locked {
+			failure = fmt.Errorf("%w: %w", errArchiveIncomplete, failure)
+		}
+		return nil, failure
+	}
 
+	version := results[0].version
 	var allRawFiles []*RARFileEntry
 	isHeaderEncrypted := false
 	for _, result := range results {
-		if result.err != nil {
-			continue
-		}
 		if result.isHeaderEncrypted {
 			isHeaderEncrypted = true
 		}
@@ -394,6 +362,36 @@ func (p *RARParser) parseArchive(ctx context.Context, volumes []*types.Volume, p
 	return archiveInfo, nil
 }
 
+// parseVolume lists the file parts of one volume. Obfuscated posts are merged
+// into one set, so each volume tells its own version.
+func (p *RARParser) parseVolume(index int, vol rarVolume, password string) rarVolumeResult {
+	sig := make([]byte, len(RAR5Signature))
+	if _, err := io.ReadFull(vol.stream, sig[:len(RAR4Signature)]); err != nil {
+		return rarVolumeResult{err: fmt.Errorf("failed to read RAR signature: %w", err)}
+	}
+	if detectRARVersion(sig[:len(RAR4Signature)]) == RARVersion4 {
+		files, err := p.parseRAR4Stream(vol.stream, index, vol.name, vol.size)
+		return rarVolumeResult{version: RARVersion4, files: files, err: err}
+	}
+
+	if _, err := io.ReadFull(vol.stream, sig[len(RAR4Signature):]); err != nil {
+		return rarVolumeResult{err: fmt.Errorf("failed to read RAR signature: %w", err)}
+	}
+	if detectRARVersion(sig) != RARVersion5 {
+		return rarVolumeResult{err: fmt.Errorf("unknown RAR format")}
+	}
+	parsed, err := p.parseRAR5Stream(vol.stream, index, vol.name, password)
+	if err != nil {
+		return rarVolumeResult{version: RARVersion5, err: err}
+	}
+	return rarVolumeResult{
+		version:           RARVersion5,
+		files:             parsed.Files,
+		isHeaderEncrypted: parsed.IsHeaderEncrypted,
+		encryptionKey:     parsed.EncryptionKey,
+	}
+}
+
 // detectRARVersion detects RAR version from signature
 func detectRARVersion(data []byte) RARVersion {
 	if len(data) >= 8 && bytes.Equal(data[:8], []byte(RAR5Signature)) {
@@ -405,161 +403,11 @@ func detectRARVersion(data []byte) RARVersion {
 	return RARVersionUnknown
 }
 
-// parseRAR5Headers parses RAR 5.0 format headers by reading sequentially through the archive
-// This properly tracks offsets by reading headers and skipping data sections
-func (p *RARParser) parseRAR5Headers(data []byte, volumeIndex int, volumeName string, password string) ([]*RARFileEntry, error) {
-	r := bytes.NewReader(data)
-
-	// Skip signature (8 bytes)
-	if _, err := r.Seek(8, io.SeekStart); err != nil {
-		return nil, err
-	}
-
-	var files []*RARFileEntry
-	currentOffset := int64(8) // Current absolute position in the archive file
-
-	for {
-		// Save position before reading header
-		headerStartOffset := currentOffset
-
-		if r.Len() < 11 { // Minimum header size (CRC + vint sizes)
-			break
-		}
-
-		header, headerSize, dataSize, err := p.readRAR5Header(r)
-		if err != nil {
-			// Any error reading headers means we've hit corrupt data or
-			// reached beyond our snippet - stop parsing this volume
-			if err == io.EOF || strings.Contains(err.Error(), "EOF") {
-				break
-			}
-			// Only log unexpected errors (not snippet boundary issues)
-			if !strings.Contains(err.Error(), "invalid header size") &&
-				!strings.Contains(err.Error(), "too large") {
-				p.logger.Debug().Err(err).Msg("Unexpected error reading RAR5 header")
-			}
-			break
-		}
-
-		// Data starts immediately after the header
-		dataOffset := headerStartOffset + int64(headerSize)
-
-		// Parse file headers
-		if header.Type == RAR5HeaderTypeFile {
-			file := p.parseRAR5FileHeader(header.Data, volumeIndex, volumeName, dataOffset, dataSize, password)
-			if file != nil {
-				files = append(files, file)
-			}
-		}
-
-		// Move current offset past this header and its data
-		currentOffset = dataOffset + dataSize
-
-		// Try to skip the data area in the reader (if it fits in our snippet)
-		if dataSize > 0 && r.Len() >= int(dataSize) {
-			// Data is in our snippet, skip it
-			if _, err := r.Seek(dataSize, io.SeekCurrent); err != nil {
-				break
-			}
-		} else if dataSize > 0 {
-			// Data extends beyond our snippet
-			// We can't read more headers from this volume snippet
-			break
-		}
-
-		// Stop at end of archive header
-		if header.Type == RAR5HeaderTypeEndOfArc {
-			break
-		}
-	}
-
-	return files, nil
-}
-
 // rar5HeaderData represents a RAR 5.0 header
 type rar5HeaderData struct {
 	Type  uint64
 	Flags uint64
 	Data  []byte
-}
-
-// readRAR5Header reads a single RAR 5.0 header
-func (p *RARParser) readRAR5Header(r *bytes.Reader) (*rar5HeaderData, int, int64, error) {
-	startPos, _ := r.Seek(0, io.SeekCurrent)
-
-	// Read header CRC (4 bytes)
-	var headerCRC uint32
-	if err := binary.Read(r, binary.LittleEndian, &headerCRC); err != nil {
-		return nil, 0, 0, err
-	}
-
-	// Read header size (vint)
-	headerSize, err := readVInt(r)
-	if err != nil {
-		return nil, 0, 0, err
-	}
-	// Sanity check: RAR5 headers should not exceed 64KB
-	if headerSize > 65536 {
-		return nil, 0, 0, fmt.Errorf("invalid RAR5 header size: %d (too large)", headerSize)
-	}
-
-	// Read header type (vint)
-	headerType, err := readVInt(r)
-	if err != nil {
-		return nil, 0, 0, err
-	}
-
-	// Read header flags (vint)
-	headerFlags, err := readVInt(r)
-	if err != nil {
-		return nil, 0, 0, err
-	}
-
-	// Read extra area size if present
-	if headerFlags&RAR5HeaderFlagExtraArea != 0 {
-		_, err = readVInt(r)
-		if err != nil {
-			return nil, 0, 0, err
-		}
-	}
-
-	// Read data area size if present
-	var dataAreaSize int64
-	if headerFlags&RAR5HeaderFlagDataArea != 0 {
-		dataSize, err := readVInt(r)
-		if err != nil {
-			return nil, 0, 0, err
-		}
-		dataAreaSize = int64(dataSize)
-	}
-
-	// Calculate remaining header data size based on actual bytes consumed
-	currentPos, _ := r.Seek(0, io.SeekCurrent)
-	consumedSize := int(currentPos-startPos) - 4 // Exclude CRC
-	remainingHeaderSize := int(headerSize) - consumedSize
-
-	// Read remaining header data
-	// Protect against invalid size (corrupt/truncated data)
-	if remainingHeaderSize < 0 || remainingHeaderSize > 1024*1024 {
-		return nil, 0, 0, fmt.Errorf("invalid header size calculation: remaining=%d (headerSize=%d, consumed=%d)",
-			remainingHeaderSize, headerSize, consumedSize)
-	}
-
-	var headerData []byte
-	if remainingHeaderSize > 0 {
-		headerData = make([]byte, remainingHeaderSize)
-		if _, err := io.ReadFull(r, headerData); err != nil {
-			return nil, 0, 0, err
-		}
-	}
-
-	totalHeaderSize := int(headerSize) + 4 // Include CRC
-
-	return &rar5HeaderData{
-		Type:  headerType,
-		Flags: headerFlags,
-		Data:  headerData,
-	}, totalHeaderSize, dataAreaSize, nil
 }
 
 // parseRAR5FileHeader parses a RAR 5.0 file header
@@ -586,6 +434,10 @@ func (p *RARParser) parseRAR5FileHeader(data []byte, volumeIndex int, volumeName
 	unpackedSize, err := readVInt(r)
 	if err != nil {
 		return nil
+	}
+
+	if fileFlags&RAR5FileFlagUnpSizeUnknown != 0 {
+		unpackedSize = 0
 	}
 
 	// Read file attributes (vint)
@@ -670,7 +522,7 @@ func (p *RARParser) parseRAR5FileHeader(data []byte, volumeIndex int, volumeName
 
 	// Parse extra area if present (remaining bytes after filename)
 	// Extra area contains encryption info, hash, etc.
-	var isEncrypted bool
+	var isEncrypted, isRedirect bool
 	var encryptionIV []byte
 	var encryptionKey []byte
 
@@ -750,6 +602,7 @@ func (p *RARParser) parseRAR5FileHeader(data []byte, volumeIndex int, volumeName
 					_, _ = io.ReadFull(r, checkValue)
 				}
 			} else {
+				isRedirect = isRedirect || recordType == RAR5ExtraTypeRedirect
 				// Skip other record types
 				skipData := make([]byte, recordDataSize)
 				if _, err := io.ReadFull(r, skipData); err != nil {
@@ -766,6 +619,7 @@ func (p *RARParser) parseRAR5FileHeader(data []byte, volumeIndex int, volumeName
 		DataOffset:       dataOffset,
 		IsStored:         isStored,
 		IsDirectory:      isDirectory,
+		IsRedirect:       isRedirect,
 		IsEncrypted:      isEncrypted,
 		EncryptionKey:    encryptionKey,
 		EncryptionIV:     encryptionIV,
@@ -782,63 +636,6 @@ func (p *RARParser) parseRAR5FileHeader(data []byte, volumeIndex int, volumeName
 	}
 }
 
-// parseRAR4Headers parses RAR 4.x format headers
-func (p *RARParser) parseRAR4Headers(data []byte, volumeIndex int, volumeName string) ([]*RARFileEntry, error) {
-	r := bytes.NewReader(data)
-
-	// Skip marker block (7 bytes signature + marker header)
-	if _, err := r.Seek(7, io.SeekStart); err != nil {
-		return nil, err
-	}
-
-	var files []*RARFileEntry
-	currentOffset := int64(7)
-
-	// 7 = minimum RAR4 block size (CRC2 + Type1 + Flags2 + HeadSize2).
-	// Continue while at least one minimal header may remain.
-	for r.Len() >= 7 {
-		header, err := p.readRAR4Header(r)
-		if err != nil {
-			if err == io.EOF {
-				break
-			}
-			break
-		}
-
-		if header.Type == RAR4HeaderTypeFile {
-			file := p.parseRAR4FileHeader(header, volumeIndex, volumeName, currentOffset+int64(header.HeadSize))
-			if file != nil {
-				files = append(files, file)
-			}
-		}
-
-		// Move to next header
-		nextOffset := currentOffset + int64(header.HeadSize) + int64(header.AddSize)
-		if nextOffset <= currentOffset {
-			break
-		}
-
-		// Check if we have enough data in our snippet to continue
-		if nextOffset > int64(len(data)) {
-			// We've reached the actual file data which is beyond our snippet
-			// This is fine - we have the header info we need
-			break
-		}
-
-		currentOffset = nextOffset
-
-		if _, err := r.Seek(currentOffset, io.SeekStart); err != nil {
-			break
-		}
-
-		if header.Type == RAR4HeaderTypeEnd {
-			break
-		}
-	}
-
-	return files, nil
-}
-
 // rar4Header represents a RAR 4.x header
 type rar4Header struct {
 	CRC      uint16
@@ -847,65 +644,6 @@ type rar4Header struct {
 	HeadSize uint16
 	AddSize  uint32
 	Data     []byte
-}
-
-// readRAR4Header reads a single RAR 4.x header
-func (p *RARParser) readRAR4Header(r *bytes.Reader) (*rar4Header, error) {
-	var header rar4Header
-
-	// Read header CRC (2 bytes)
-	if err := binary.Read(r, binary.LittleEndian, &header.CRC); err != nil {
-		return nil, err
-	}
-
-	// Read header type (1 byte)
-	if err := binary.Read(r, binary.LittleEndian, &header.Type); err != nil {
-		return nil, err
-	}
-
-	// Read header flags (2 bytes)
-	if err := binary.Read(r, binary.LittleEndian, &header.Flags); err != nil {
-		return nil, err
-	}
-
-	// Read header size (2 bytes)
-	if err := binary.Read(r, binary.LittleEndian, &header.HeadSize); err != nil {
-		return nil, err
-	}
-
-	// Read additional size (4 bytes) if LONG_BLOCK flag is set
-	if header.Flags&RAR4HeaderFlagLongBlock != 0 {
-		if err := binary.Read(r, binary.LittleEndian, &header.AddSize); err != nil {
-			return nil, err
-		}
-	} else {
-		// For non-long blocks, AddSize is 16-bit
-		var addSize16 uint16
-		if header.HeadSize > 7 {
-			if err := binary.Read(r, binary.LittleEndian, &addSize16); err != nil {
-				return nil, err
-			}
-		}
-		header.AddSize = uint32(addSize16)
-	}
-
-	// Read remaining header data
-	baseHeaderSize := 7 // CRC(2) + Type(1) + Flags(2) + HeadSize(2)
-	if header.Flags&RAR4HeaderFlagLongBlock != 0 {
-		baseHeaderSize += 4
-	} else if header.HeadSize > 7 {
-		baseHeaderSize += 2
-	}
-
-	remainingSize := int(header.HeadSize) - baseHeaderSize
-	if remainingSize > 0 {
-		header.Data = make([]byte, remainingSize)
-		if _, err := io.ReadFull(r, header.Data); err != nil {
-			return nil, err
-		}
-	}
-
-	return &header, nil
 }
 
 // parseRAR4FileHeader parses RAR 4.x file header
@@ -1085,11 +823,7 @@ func (p *RARParser) buildSegmentsForFile(
 		// part.UnpackedSize = how many bytes of the file are in this part (this is what we stream!)
 		partSegments, err := p.buildSegmentsForVolumePart(part, baseSegments, volumeOffsetMap)
 		if err != nil {
-			continue
-		}
-
-		if len(partSegments) == 0 {
-			continue
+			return nil, fmt.Errorf("volume %q of file %s: %w", part.Name, rarFile.Name, err)
 		}
 
 		// Ensure part segments are ordered by their segment number.

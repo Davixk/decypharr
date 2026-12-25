@@ -51,6 +51,55 @@ func classifyProbeError(err error) error {
 	return ErrProbeInfrastructure
 }
 
+// errArchiveIncomplete marks an archive that is not posted completely. Unlike an
+// archive that cannot be streamed, it never leaves the rest of the NZB usable:
+// going on would import a release with a file missing or cut short.
+var errArchiveIncomplete = errors.New("archive volumes missing")
+
+// isUnanswered reports whether a request ended without any provider saying
+// something about the article.
+func isUnanswered(err error) bool {
+	return nntp.IsInfrastructureError(err) ||
+		errors.Is(err, context.Canceled) ||
+		errors.Is(err, context.DeadlineExceeded)
+}
+
+// classifyArchiveFailure adds the verdict of a failed article fetch to an
+// error met while reading an archive. Other errors are about the archive itself.
+func classifyArchiveFailure(err error) error {
+	var nntpErr *nntp.Error
+	if err == nil || isArchiveRefusal(err) || !errors.As(err, &nntpErr) && !isUnanswered(err) {
+		return err
+	}
+	return fmt.Errorf("%w: %w", classifyProbeError(err), err)
+}
+
+// isArchiveRefusal reports whether an archive failure fails the whole NZB. The
+// others only say that this archive cannot be streamed.
+func isArchiveRefusal(err error) bool {
+	return errors.Is(err, ErrProbeInfrastructure) || errors.Is(err, ErrArticlesUnavailable) || errors.Is(err, errArchiveIncomplete)
+}
+
+// worseFailure picks the failure that decides the verdict: as long as one
+// article got no answer, nothing is known about the release.
+func worseFailure(a, b error) error {
+	rank := func(err error) int {
+		switch {
+		case err == nil:
+			return 0
+		case errors.Is(err, ErrProbeInfrastructure):
+			return 3
+		case errors.Is(err, ErrArticlesUnavailable):
+			return 2
+		}
+		return 1
+	}
+	if rank(b) > rank(a) {
+		return b
+	}
+	return a
+}
+
 var (
 	// defaultMaxSnippetSize is used for content-type detection via magic bytes.
 	// TS sync-byte check at offset 188 is the deepest we go, so 512 bytes is ample.
@@ -98,7 +147,10 @@ type FileGroup struct {
 	Files          []nzbparser.NzbFile
 	metadata       *fileAnalysisResult
 	fileMeta       map[string]filePartMeta
-	Groups         map[string]struct{}
+	// volumeMeta holds the measured sizes of archive volumes by the ID of their
+	// first segment. The others are as large as the reference volume.
+	volumeMeta map[string]filePartMeta
+	Groups     map[string]struct{}
 }
 
 func (f *FileGroup) getMetadata() *fileAnalysisResult {
@@ -190,6 +242,11 @@ func (p *NZBParser) Parse(ctx context.Context, filename string, content []byte) 
 		}
 		return nil, nil, fmt.Errorf("no valid file groups found in NZB")
 	}
+	if probeFailures.refusal != nil && ctx.Err() == nil {
+		// A posted file could not be identified. It may be a volume of one of the
+		// groups or the content itself, so the groups may not be complete.
+		return nil, nil, fmt.Errorf("could not identify every file in NZB: %w", probeFailures.refusal)
+	}
 
 	// Stat the first segment to confirm connectivity
 	checked := false
@@ -247,7 +304,7 @@ func (p *NZBParser) Process(ctx context.Context, nzb *storage.NZB, groups map[st
 	// Parse each group (with deferred archive option)
 	files, groupFailures := p.processFileGroups(ctx, groups, nzb.Password)
 
-	if len(files) == 0 {
+	if len(files) == 0 || groupFailures.refusal != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			// Cancellation (shutdown) or an expired processing deadline is a
 			// workflow interruption, not a verdict about the NZB's content.
@@ -268,7 +325,16 @@ func (p *NZBParser) Process(ctx context.Context, nzb *storage.NZB, groups map[st
 			if groupFailures.infrastructure > 0 {
 				verdict = ErrProbeInfrastructure
 			}
+			if refusal := groupFailures.refusal; refusal != nil {
+				if errors.Is(refusal, verdict) {
+					return nil, refusal
+				}
+				return nil, fmt.Errorf("%w: %v", verdict, refusal)
+			}
 			return nil, fmt.Errorf("%w: no valid files found in NZB after %d file group failure(s)", verdict, groupFailures.total())
+		}
+		if groupFailures.refusal != nil {
+			return nil, groupFailures.refusal
 		}
 		return nil, fmt.Errorf("no valid files found in NZB")
 	}
@@ -460,6 +526,9 @@ type probeFailureCounts struct {
 	// infrastructure counts probes that failed without any article verdict
 	// (connection/timeout/auth/acquire failures and unknown errors).
 	infrastructure int
+	// refusal is the worst failure that fails the NZB even though other files
+	// came through: without it a part of the release would be silently missing.
+	refusal error
 }
 
 func (c probeFailureCounts) total() int {
@@ -527,6 +596,9 @@ func (p *NZBParser) batchDetectContentTypes(ctx context.Context, unknownFiles []
 			probeFailures.articlesMissing++
 		} else if errors.Is(r.err, ErrProbeInfrastructure) {
 			probeFailures.infrastructure++
+			if isUnanswered(r.err) {
+				probeFailures.refusal = worseFailure(probeFailures.refusal, r.err)
+			}
 		}
 		if r.fileType != storage.NZBFileTypeUnknown {
 			processed = append(processed, r)
@@ -746,7 +818,13 @@ func (p *NZBParser) processFileGroups(ctx context.Context, groups map[string]*Fi
 	// Filter nils and tally probe failures
 	var groupFailures probeFailureCounts
 	var files []storage.NZBFile
-	for _, result := range results {
+	for i, result := range results {
+		if isArchive(fileGroups[i].Type) {
+			result.err = classifyArchiveFailure(result.err)
+			if isArchiveRefusal(result.err) {
+				groupFailures.refusal = worseFailure(groupFailures.refusal, fmt.Errorf("archive %q: %w", fileGroups[i].BaseName, result.err))
+			}
+		}
 		countGroupFailure(&groupFailures, result.err)
 		for _, f := range result.files {
 			if f != nil {
@@ -768,13 +846,16 @@ func (p *NZBParser) processFileGroups(ctx context.Context, groups map[string]*Fi
 
 	// Count deferred archives
 	for _, g := range fileGroups {
-		switch g.Type {
-		case storage.NZBFileTypeRar, storage.NZBFileTypeSevenZip, storage.NZBFileTypeZip:
+		if isArchive(g.Type) {
 			deferredCounts++
 		}
 	}
 
 	return files, groupFailures
+}
+
+func isArchive(t storage.NZBFileType) bool {
+	return t == storage.NZBFileTypeRar || t == storage.NZBFileTypeSevenZip || t == storage.NZBFileTypeZip
 }
 
 // Simplified individual group processing
@@ -905,12 +986,67 @@ func (p *NZBParser) enrichGroupWithFileInfo(ctx context.Context, group *FileGrou
 			return fmt.Errorf("failed to fetch last segment header: %w", lastResult.err)
 		}
 		lastFileSize = lastResult.data.Size
+		if isArchive(group.Type) {
+			group.volumeMeta = map[string]filePartMeta{
+				lastSegment.Id:  measuredSize(lastResult.data),
+				firstSegment.Id: measuredSize(yencData),
+			}
+			if err := p.measureOddVolumes(ctx, group, len(firstFile.Segments)); err != nil {
+				return err
+			}
+		}
 	}
 
 	group.metadata = &fileAnalysisResult{
 		fileSize:     fileSize,
 		lastFileSize: lastFileSize,
 		segmentSize:  segmentSize,
+	}
+	return nil
+}
+
+func measuredSize(data *nntp.YencMetadata) filePartMeta {
+	return filePartMeta{fileSize: data.Size, segmentSize: data.End - data.Begin + 1}
+}
+
+// measureOddVolumes reads the size of every volume that is posted in another
+// number of segments than the reference volume. In a set that is the last one,
+// but a group can hold several sets, or list the last volume elsewhere. An
+// estimated size would cut the end off the file in that volume.
+func (p *NZBParser) measureOddVolumes(ctx context.Context, group *FileGroup, segments int) error {
+	var odd []string
+	for _, file := range group.Files {
+		if len(file.Segments) == 0 || len(file.Segments) == segments {
+			continue
+		}
+		if id := file.Segments[0].Id; group.volumeMeta[id] == (filePartMeta{}) {
+			odd = append(odd, id)
+		}
+	}
+	type measured struct {
+		size filePartMeta
+		err  error
+	}
+	mapper := iter.Mapper[string, measured]{MaxGoroutines: p.maxConcurrent}
+	results := mapper.Map(odd, func(id *string) measured {
+		var data *nntp.YencMetadata
+		err := p.manager.ExecuteWithFailover(ctx, func(conn *nntp.Connection) error {
+			d, e := conn.GetHeaderPrefix(*id, metadataOnly)
+			data = d
+			return e
+		})
+		if err != nil {
+			return measured{err: classifyArchiveFailure(err)}
+		}
+		return measured{size: measuredSize(data)}
+	})
+	var failure error
+	for i, result := range results {
+		failure = worseFailure(failure, result.err)
+		group.volumeMeta[odd[i]] = result.size
+	}
+	if failure != nil {
+		return fmt.Errorf("failed to fetch volume header: %w", failure)
 	}
 	return nil
 }

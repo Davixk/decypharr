@@ -1,0 +1,588 @@
+package parser
+
+import (
+	"archive/zip"
+	"bytes"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"hash/crc32"
+	"html"
+	"slices"
+	"strings"
+	"testing"
+	"unicode/utf16"
+
+	"github.com/sirrobot01/decypharr/pkg/storage"
+)
+
+const (
+	replyTooManyConnections = "502 too many connections"
+	replyMissing            = "430 no such article"
+)
+
+// posted is one file of a post. Name appears in the subject and in the yEnc
+// header.
+type posted struct {
+	name string
+	data []byte
+}
+
+// post is a Usenet post on a real NNTP server whose articles can be made to
+// fail.
+type post struct {
+	server *fakeStatServer
+	bodies map[string][]byte // decoded articles
+	nzb    []byte
+}
+
+// partID names an article by file name and part number, which starts at 1.
+func partID(name string, part int) string { return fmt.Sprintf("%s-%d@post", name, part) }
+
+func newPost(t *testing.T, articleSize int, files ...posted) *post {
+	t.Helper()
+	p := &post{server: newFakeStatServer(t, "223 0 %s"), bodies: map[string][]byte{}}
+	p.server.articles = map[string]string{}
+	var nzb strings.Builder
+	nzb.WriteString(`<nzb xmlns="http://www.newzbin.com/DTD/2003/nzb">`)
+	for i, file := range files {
+		parts := (len(file.data) + articleSize - 1) / articleSize
+		fmt.Fprintf(&nzb, `<file poster="p" date="1700000000" subject="%s"><groups><group>alt.test</group></groups><segments>`,
+			html.EscapeString(fmt.Sprintf(`[%d/%d] - "%s" yEnc (1/%d)`, i+1, len(files), file.name, parts)))
+		for part := range parts {
+			offset := part * articleSize
+			body := file.data[offset:min(offset+articleSize, len(file.data))]
+			id := partID(file.name, part+1)
+			p.bodies[id] = body
+			p.server.articles[id] = "222 0 <" + id + ">\r\n" + yencode(body, file.name, part+1, len(file.data), offset) + ".\r\n"
+			// Some posters write the decoded size here. The parser may only
+			// rely on it as an estimate.
+			fmt.Fprintf(&nzb, `<segment bytes="%d" number="%d">%s</segment>`, len(body), part+1, id)
+		}
+		nzb.WriteString(`</segments></file>`)
+	}
+	nzb.WriteString(`</nzb>`)
+	p.nzb = []byte(nzb.String())
+	return p
+}
+
+func yencode(data []byte, name string, part, size, offset int) string {
+	var out strings.Builder
+	fmt.Fprintf(&out, "=ybegin part=%d line=128 size=%d name=%s\r\n=ypart begin=%d end=%d\r\n", part, size, name, offset+1, offset+len(data))
+	col := 0
+	for _, b := range data {
+		b += 42
+		if b == 0 || b == '\n' || b == '\r' || b == '=' || b == '.' {
+			out.WriteByte('=')
+			b += 64
+			col++
+		}
+		out.WriteByte(b)
+		if col++; col >= 128 {
+			out.WriteString("\r\n")
+			col = 0
+		}
+	}
+	if col > 0 {
+		out.WriteString("\r\n")
+	}
+	fmt.Fprintf(&out, "=yend size=%d part=%d pcrc32=%08x\r\n", len(data), part, crc32.ChecksumIEEE(data))
+	return out.String()
+}
+
+// fail makes articles answer with reply instead of their content.
+func (p *post) fail(reply string, ids ...string) {
+	for _, id := range ids {
+		p.failAfter(0, reply, id)
+	}
+}
+
+// failAfter makes an article fail once it was served n times.
+func (p *post) failAfter(n int32, reply, id string) {
+	p.server.faults.Store(id, &articleFault{after: n, reply: reply})
+}
+
+func (p *post) parser(t *testing.T) *NZBParser {
+	t.Helper()
+	host, port := p.server.hostPort(t)
+	return newGatingParser(t, host, port)
+}
+
+// content reads a file the way it is streamed: through its segment map.
+func (p *post) content(t *testing.T, file storage.NZBFile) []byte {
+	t.Helper()
+	var out []byte
+	for _, s := range file.Segments {
+		body := p.bodies[strings.Trim(s.MessageID, "<>")]
+		if s.StartOffset != int64(len(out)) || s.EndOffset != s.StartOffset+s.Bytes-1 || s.SegmentDataStart+s.Bytes > int64(len(body)) {
+			t.Fatalf("segment %+v does not follow %d bytes or leaves its article of %d bytes", s, len(out), len(body))
+		}
+		out = append(out, body[s.SegmentDataStart:s.SegmentDataStart+s.Bytes]...)
+	}
+	return out
+}
+
+// rarPart is the part of a stored file that lies in one volume. size is that of
+// the whole file.
+type rarPart struct {
+	name string
+	size int
+	data []byte
+}
+
+func rar5Volume(parts ...rarPart) []byte {
+	out := slices.Concat([]byte(RAR5Signature), rar5Block(RAR5HeaderTypeMain, 0, []byte{RAR5MainFlagVolume}))
+	for _, part := range parts {
+		body := binary.AppendUvarint([]byte{0}, uint64(part.size))
+		body = append(body, 0, 0, 1, byte(len(part.name))) // attributes, stored, Unix
+		out = slices.Concat(out, rar5Block(RAR5HeaderTypeFile, len(part.data), append(body, part.name...)), part.data)
+	}
+	return append(out, rar5Block(RAR5HeaderTypeEndOfArc, 0, []byte{0})...)
+}
+
+func rar4Block(kind byte, flags uint16, body []byte) []byte {
+	out := []byte{0, 0, kind}
+	out = binary.LittleEndian.AppendUint16(out, flags)
+	out = binary.LittleEndian.AppendUint16(out, uint16(7+len(body)))
+	return append(out, body...)
+}
+
+func rar4Volume(parts ...rarPart) []byte {
+	out := slices.Concat([]byte(RAR4Signature), rar4Block(RAR4HeaderTypeArchive, 1, make([]byte, 6)))
+	for _, part := range parts {
+		body := binary.LittleEndian.AppendUint32(nil, uint32(len(part.data)))
+		body = binary.LittleEndian.AppendUint32(body, uint32(part.size))
+		body = append(body, 3, 0, 0, 0, 0, 0, 0, 0, 0, 29, RAR4CompressionMethodStore)
+		body = binary.LittleEndian.AppendUint16(body, uint16(len(part.name)))
+		body = append(append(body, 0xA4, 0x81, 0, 0), part.name...)
+		out = slices.Concat(out, rar4Block(RAR4HeaderTypeFile, RAR4HeaderFlagLongBlock, body), part.data)
+	}
+	return append(out, rar4Block(RAR4HeaderTypeEnd, 0, nil)...)
+}
+
+// rarSet splits one file over volumes that hold perVolume bytes each.
+func rarSet(pattern string, volume func(...rarPart) []byte, name string, data []byte, perVolume int) []posted {
+	var out []posted
+	for part := range slices.Chunk(data, perVolume) {
+		out = append(out, posted{fmt.Sprintf(pattern, len(out)+1), volume(rarPart{name, len(data), part})})
+	}
+	return out
+}
+
+// sevenZip stores files uncompressed in a 7z archive, all in one folder as 7-Zip
+// does.
+func sevenZip(files ...posted) []byte {
+	number := func(n int) []byte { return binary.LittleEndian.AppendUint64([]byte{0xFF}, uint64(n)) }
+	var data, sizes, names []byte
+	for i, file := range files {
+		data = append(data, file.data...)
+		if i < len(files)-1 { // the last size follows from the others
+			sizes = append(sizes, number(len(file.data))...)
+		}
+		for _, unit := range append(utf16.Encode([]rune(file.name)), 0) {
+			names = binary.LittleEndian.AppendUint16(names, unit)
+		}
+	}
+	header := slices.Concat(
+		[]byte{0x01, 0x04},
+		[]byte{0x06}, number(0), number(1), []byte{0x09}, number(len(data)), []byte{0x00},
+		[]byte{0x07, 0x0B}, number(1), []byte{0, 1, 1, 0, 0x0C}, number(len(data)), []byte{0x00}, // one coder: copy
+		[]byte{0x08, 0x0D}, number(len(files)), []byte{0x09}, sizes, []byte{0x00},
+		[]byte{0x00},
+		[]byte{0x05}, number(len(files)), []byte{0x11}, number(len(names)+1), []byte{0}, names, []byte{0x00},
+		[]byte{0x00},
+	)
+	start := binary.LittleEndian.AppendUint64(nil, uint64(len(data)))
+	start = binary.LittleEndian.AppendUint64(start, uint64(len(header)))
+	start = binary.LittleEndian.AppendUint32(start, crc32.ChecksumIEEE(header))
+	out := []byte{'7', 'z', 0xBC, 0xAF, 0x27, 0x1C, 0, 4}
+	out = binary.LittleEndian.AppendUint32(out, crc32.ChecksumIEEE(start))
+	return slices.Concat(out, start, data, header)
+}
+
+func storedZip(t *testing.T, name string, data []byte) []byte {
+	t.Helper()
+	var out bytes.Buffer
+	w := zip.NewWriter(&out)
+	entry, err := w.CreateRaw(&zip.FileHeader{Name: name, CompressedSize64: uint64(len(data)), UncompressedSize64: uint64(len(data))})
+	if err == nil {
+		_, err = entry.Write(data)
+	}
+	if err = errors.Join(err, w.Close()); err != nil {
+		t.Fatal(err)
+	}
+	return out.Bytes()
+}
+
+// split cuts an archive into numbered volumes.
+func split(pattern string, data []byte, size int) []posted {
+	var out []posted
+	for part := range slices.Chunk(data, size) {
+		out = append(out, posted{fmt.Sprintf(pattern, len(out)+1), part})
+	}
+	return out
+}
+
+func importPost(t *testing.T, p *post) (*storage.NZB, error) {
+	t.Helper()
+	parser := p.parser(t)
+	nzb, groups, err := parser.Parse(t.Context(), "Release.nzb", p.nzb)
+	if err != nil {
+		return nil, err
+	}
+	return parser.Process(t.Context(), nzb, groups)
+}
+
+// wantRefused checks that the import failed with exactly the given verdict.
+func wantRefused(t *testing.T, nzb *storage.NZB, err, verdict error) {
+	t.Helper()
+	if err == nil {
+		t.Fatalf("imported %q with %d bytes, want %v", nzb.Files[0].Name, nzb.Files[0].Size, verdict)
+	}
+	for _, sentinel := range []error{ErrProbeInfrastructure, ErrArticlesUnavailable, errArchiveIncomplete} {
+		if errors.Is(err, sentinel) != (sentinel == verdict) {
+			t.Fatalf("error = %v, want only %v", err, verdict)
+		}
+	}
+}
+
+func wantFile(t *testing.T, p *post, nzb *storage.NZB, want []byte) {
+	t.Helper()
+	if len(nzb.Files) != 1 {
+		t.Fatalf("%d files, want 1", len(nzb.Files))
+	}
+	file := nzb.Files[0]
+	if got := p.content(t, file); file.Size != int64(len(want)) || !bytes.Equal(got[:min(len(got), len(want))], want) {
+		t.Fatalf("%d bytes mapped onto %d are not the %d bytes posted", file.Size, len(got), len(want))
+	}
+}
+
+var sample = posted{"movie-extra.mkv", payload(500)}
+
+// A volume whose articles cannot be read used to vanish from the set, and the
+// film came out shorter without an error.
+func TestUnreadableRARVolumeFailsTheParse(t *testing.T) {
+	const articleSize, perVolume = 300, 1000 // a volume takes four articles
+	for format, volume := range map[string]func(...rarPart) []byte{"RAR5": rar5Volume, "RAR4": rar4Volume} {
+		set := rarSet("movie.part%02d.rar", volume, "movie.mkv", payload(5500), perVolume)
+		for name, tc := range map[string]struct {
+			id string
+			// after counts the header probes before the volume is parsed.
+			after int32
+		}{
+			"middle volume":             {partID("movie.part03.rar", 1), 0},
+			"end of the middle volume":  {partID("movie.part03.rar", 4), 0},
+			"last volume":               {partID("movie.part06.rar", 1), 1},
+			"end of the last volume":    {partID("movie.part06.rar", 2), 0},
+			"first volume, second read": {partID("movie.part01.rar", 1), 1},
+		} {
+			for reply, verdict := range map[string]error{replyTooManyConnections: ErrProbeInfrastructure, replyMissing: ErrArticlesUnavailable} {
+				t.Run(format+" "+name+" "+reply[:3], func(t *testing.T) {
+					p := newPost(t, articleSize, set...)
+					p.failAfter(tc.after, reply, tc.id)
+					nzb, err := importPost(t, p)
+					wantRefused(t, nzb, err, verdict)
+
+					// What else is in the post must not pass for the release.
+					p = newPost(t, articleSize, append(slices.Clone(set), sample)...)
+					p.failAfter(tc.after, reply, tc.id)
+					nzb, err = importPost(t, p)
+					wantRefused(t, nzb, err, verdict)
+				})
+			}
+		}
+	}
+}
+
+// A failed read between two files of a volume looks like the end of its headers.
+// The first file is complete, so only the read itself tells of the second.
+func TestFileBehindUnreadableHeaderIsNotDropped(t *testing.T) {
+	first, second := rarPart{"e01.mkv", 5000, payload(5000)}, rarPart{"e02.mkv", 5001, payload(5001)}
+	for format, volume := range map[string]func(...rarPart) []byte{"RAR5": rar5Volume, "RAR4": rar4Volume} {
+		both := volume(first, second)
+		header := bytes.Index(both, first.data) + len(first.data) // of the second file
+		inSevenZip := sevenZip(posted{"season.rar", both})
+		for name, tc := range map[string]struct {
+			file        posted
+			articleSize int
+			part        int
+		}{
+			"":       {posted{"season.rar", both}, header, 2},
+			" in 7z": {posted{"season.7z", inSevenZip}, 1000, (bytes.Index(inSevenZip, both)+header)/1000 + 1},
+		} {
+			for reply, verdict := range map[string]error{replyTooManyConnections: ErrProbeInfrastructure, replyMissing: ErrArticlesUnavailable} {
+				t.Run(format+name+" "+reply[:3], func(t *testing.T) {
+					p := newPost(t, tc.articleSize, tc.file)
+					nzb, err := importPost(t, p)
+					if err != nil || len(nzb.Files) != 2 {
+						t.Fatalf("complete post: %v, %v", nzb, err)
+					}
+					p.fail(reply, partID(tc.file.name, tc.part))
+					nzb, err = importPost(t, p)
+					wantRefused(t, nzb, err, verdict)
+				})
+			}
+		}
+	}
+}
+
+// One volume without an answer leaves the verdict open, whatever the others say.
+func TestUnansweredVolumeOutweighsMissingOne(t *testing.T) {
+	p := newPost(t, 300, rarSet("movie.part%02d.rar", rar5Volume, "movie.mkv", payload(5500), 1000)...)
+	p.fail(replyMissing, partID("movie.part02.rar", 1), partID("movie.part05.rar", 1))
+	p.fail(replyTooManyConnections, partID("movie.part04.rar", 1))
+	nzb, err := importPost(t, p)
+	wantRefused(t, nzb, err, ErrProbeInfrastructure)
+}
+
+// Obfuscated volumes are recognized by their content, so a failed read loses
+// them before the archive is even looked at.
+func TestUnidentifiedFileFailsTheParse(t *testing.T) {
+	set := rarSet("%08x", rar5Volume, "movie.mkv", payload(5500), 1000)
+	p := newPost(t, 300, set...)
+	p.fail(replyTooManyConnections, partID(set[2].name, 1))
+	nzb, err := importPost(t, p)
+	wantRefused(t, nzb, err, ErrProbeInfrastructure)
+
+	p = newPost(t, 300, set...)
+	if nzb, err = importPost(t, p); err != nil {
+		t.Fatal(err)
+	}
+	wantFile(t, p, nzb, payload(5500))
+}
+
+// A file that declares more bytes than its volumes carry used to be cut to size.
+func TestIncompleteRARSetIsRefused(t *testing.T) {
+	for format, volume := range map[string]func(...rarPart) []byte{"RAR5": rar5Volume, "RAR4": rar4Volume} {
+		set := rarSet("movie.part%02d.rar", volume, "movie.mkv", payload(5500), 1000)
+		cut := slices.Clone(set)
+		cut[2].data = cut[2].data[:600] // two of its four articles
+		garbage := slices.Clone(set)
+		garbage[2].data = payload(len(garbage[2].data))
+		for name, files := range map[string][]posted{
+			"first":          set[1:],
+			"middle":         slices.Delete(slices.Clone(set), 2, 3),
+			"last":           set[:len(set)-1],
+			"middle cut":     cut,
+			"middle garbage": garbage,
+		} {
+			t.Run(format+" "+name, func(t *testing.T) {
+				nzb, err := importPost(t, newPost(t, 300, files...))
+				wantRefused(t, nzb, err, errArchiveIncomplete)
+				nzb, err = importPost(t, newPost(t, 300, append(slices.Clone(files), sample)...))
+				wantRefused(t, nzb, err, errArchiveIncomplete)
+			})
+		}
+	}
+}
+
+// A file without any of its data used to be left out of the import.
+func TestStoredFileWithoutDataIsRefused(t *testing.T) {
+	film := rarPart{"e01.mkv", 700, payload(700)}
+	for format, volume := range map[string]func(...rarPart) []byte{"RAR5": rar5Volume, "RAR4": rar4Volume} {
+		t.Run(format, func(t *testing.T) {
+			nzb, err := importPost(t, newPost(t, 300, posted{"season.rar", volume(film, rarPart{"e02.mkv", 900, nil})}))
+			wantRefused(t, nzb, err, errArchiveIncomplete)
+		})
+	}
+}
+
+// The NZB itself can lack articles of a volume. The other volumes may still hold
+// complete files.
+func TestVolumeWithSegmentGapIsRefused(t *testing.T) {
+	p := newPost(t, 300,
+		posted{"season.part1.rar", rar5Volume(rarPart{"e01.mkv", 1000, payload(1000)})},
+		posted{"season.part2.rar", rar5Volume(rarPart{"e02.mkv", 1000, payload(1000)})},
+		posted{"season.part3.rar", rar5Volume(rarPart{"e03.mkv", 1000, payload(1000)})})
+	gap := fmt.Sprintf(`<segment bytes="300" number="2">%s</segment>`, partID("season.part2.rar", 2))
+	if !bytes.Contains(p.nzb, []byte(gap)) {
+		t.Fatal("segment not found")
+	}
+	p.nzb = bytes.Replace(p.nzb, []byte(gap), nil, 1)
+	nzb, err := importPost(t, p)
+	wantRefused(t, nzb, err, errArchiveIncomplete)
+}
+
+func TestHealthyRARSetMapsExactly(t *testing.T) {
+	want := payload(25)
+	p := newPost(t, 40, rarSet("movie.part%d.rar", rar5Volume, "m.mkv", want, 10)...)
+	nzb, err := importPost(t, p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantFile(t, p, nzb, want)
+	var got []string
+	for _, s := range nzb.Files[0].Segments {
+		got = append(got, fmt.Sprintf("%s %d+%d at %d-%d", s.MessageID, s.SegmentDataStart, s.Bytes, s.StartOffset, s.EndOffset))
+	}
+	// 8 bytes of signature, 8 of main header and 19 of file header come first.
+	wantMap := []string{
+		"movie.part1.rar-1@post 35+5 at 0-4",
+		"movie.part1.rar-2@post 0+5 at 5-9",
+		"movie.part2.rar-1@post 35+5 at 10-14",
+		"movie.part2.rar-2@post 0+5 at 15-19",
+		"movie.part3.rar-1@post 35+5 at 20-24",
+	}
+	if !slices.Equal(got, wantMap) {
+		t.Fatalf("segment map:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(wantMap, "\n"))
+	}
+}
+
+// The last volume is not always posted last, and a post can hold several sets.
+// Its size must be measured then: an estimate cuts the end off the file.
+func TestShortVolumesAreMeasured(t *testing.T) {
+	for format, volume := range map[string]func(...rarPart) []byte{"RAR5": rar5Volume, "RAR4": rar4Volume} {
+		t.Run(format, func(t *testing.T) {
+			want := payload(65500)
+			set := rarSet("movie.r%02d", volume, "movie.mkv", want, 10000)
+			set[0].name = "movie.rar"
+			for i := range set[1:] {
+				set[i+1].name = fmt.Sprintf("movie.r%02d", i)
+			}
+			p := newPost(t, 1000, append(slices.Clone(set[1:]), set[0])...)
+			nzb, err := importPost(t, p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			wantFile(t, p, nzb, want)
+		})
+	}
+}
+
+// Archives that cannot be streamed, and entries without data, do not cost the
+// release its film.
+func TestUnstreamableArchiveDoesNotRefuse(t *testing.T) {
+	want := payload(2500)
+	set := rarSet("movie.part%d.rar", rar5Volume, "movie.mkv", want, 1000)
+	compressed := rar5Volume(rarPart{"movie.srt", 900, payload(300)})
+	// The compression info follows flags, size (two bytes) and attributes.
+	at := bytes.Index(compressed, []byte("\x00\x01\x09movie.srt"))
+	compressed = slices.Concat(compressed[:at], []byte{0x80, 0x03}, compressed[at+1:])
+	compressed[at-6]++ // header size
+	locked := append([]byte(RAR4Signature), rar4Block(RAR4HeaderTypeArchive, RAR4ArchiveFlagPassword, make([]byte, 6))...)
+	locked = append(locked, payload(200)...)
+	for name, extras := range map[string][]posted{
+		"compressed RAR":         {{"extras.rar", compressed}},
+		"RAR4 encrypted headers": {{"extras.part1.rar", locked}, {"extras.part2.rar", locked}},
+		"not an archive":         {{"extras.rar", payload(200)}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			p := newPost(t, 300, append(slices.Clone(set), extras...)...)
+			nzb, err := importPost(t, p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			wantFile(t, p, nzb, want)
+		})
+	}
+
+	t.Run("reference to another file", func(t *testing.T) {
+		data := payload(200)
+		volume := rar5Volume(rarPart{"movie.mkv", len(data), data})
+		end := rar5Block(RAR5HeaderTypeEndOfArc, 0, []byte{0})
+		link := append([]byte{0, 0xC8, 0x01, 0, 0, 1, 8}, "copy.mkv"...)
+		link = append(link, 12, RAR5ExtraTypeRedirect, 5, 0, 8)
+		link = append(link, "movie.mk"...)
+		volume = slices.Concat(volume[:len(volume)-len(end)], rar5Block(RAR5HeaderTypeFile, 0, link), end)
+		p := newPost(t, 300, posted{"movie.rar", volume})
+		nzb, err := importPost(t, p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantFile(t, p, nzb, data)
+	})
+}
+
+func TestSevenZip(t *testing.T) {
+	movie := payload(5500)
+	stored := split("movie.7z.%03d", sevenZip(posted{"movie.mkv", movie}), 1000)
+	rars := rarSet("movie.r%02d", rar5Volume, "movie.mkv", movie, 1000)
+	rars[0].name = "movie.rar"
+	for i := range rars[1:] {
+		rars[i+1].name = fmt.Sprintf("movie.r%02d", i)
+	}
+	nested := func(files ...posted) []posted { return []posted{{"movie.7z", sevenZip(files...)}} }
+	// In name order the first volume comes last.
+	inOrder := append(slices.Clone(rars[1:]), rars[0])
+
+	for name, files := range map[string][]posted{"stored": stored, "RAR": nested(inOrder...)} {
+		t.Run(name, func(t *testing.T) {
+			p := newPost(t, 300, files...)
+			nzb, err := importPost(t, p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			wantFile(t, p, nzb, movie)
+		})
+	}
+
+	for name, files := range map[string][]posted{
+		"without its last volume":    stored[:len(stored)-1],
+		"without a middle volume":    slices.Delete(slices.Clone(stored), 2, 3),
+		"RAR without a volume":       nested(slices.Delete(slices.Clone(inOrder), 2, 3)...),
+		"RAR without a volume, more": nested(append(slices.Delete(slices.Clone(inOrder), 2, 3), sample)...),
+	} {
+		t.Run(name, func(t *testing.T) {
+			nzb, err := importPost(t, newPost(t, 300, files...))
+			wantRefused(t, nzb, err, errArchiveIncomplete)
+		})
+	}
+
+	for reply, verdict := range map[string]error{replyTooManyConnections: ErrProbeInfrastructure, replyMissing: ErrArticlesUnavailable} {
+		t.Run("unreadable "+reply[:3], func(t *testing.T) {
+			p := newPost(t, 300, append(slices.Clone(stored), sample)...)
+			p.fail(reply, partID(stored[len(stored)-1].name, 2))
+			nzb, err := importPost(t, p)
+			wantRefused(t, nzb, err, verdict)
+
+			p = newPost(t, 300, nested(append(slices.Clone(inOrder), sample)...)...)
+			p.fail(reply, partID("movie.7z", 8)) // the start of the third volume
+			nzb, err = importPost(t, p)
+			wantRefused(t, nzb, err, verdict)
+		})
+	}
+
+	// The dropped connection must not pass for the end of the archive.
+	t.Run("connection lost", func(t *testing.T) {
+		p := newPost(t, 300, stored...)
+		p.fail("", partID(stored[len(stored)-1].name, 2))
+		nzb, err := importPost(t, p)
+		wantRefused(t, nzb, err, ErrProbeInfrastructure)
+	})
+}
+
+func TestZIP(t *testing.T) {
+	movie := payload(5500)
+	archive := storedZip(t, "movie.mkv", movie)
+	directory := bytes.Index(archive, []byte("PK\x01\x02"))
+	end := bytes.Index(archive, []byte("PK\x05\x06"))
+
+	p := newPost(t, 300, posted{"movie.zip", archive})
+	nzb, err := importPost(t, p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantFile(t, p, nzb, movie)
+
+	tooLarge := bytes.Clone(archive)
+	binary.LittleEndian.PutUint32(tooLarge[directory+20:], 9000)
+	binary.LittleEndian.PutUint32(tooLarge[directory+24:], 9000)
+	moreEntries := bytes.Clone(archive)
+	binary.LittleEndian.PutUint16(moreEntries[end+10:], 2)
+	for name, data := range map[string][]byte{"declared size": tooLarge, "directory entry": moreEntries} {
+		t.Run("missing "+name, func(t *testing.T) {
+			nzb, err := importPost(t, newPost(t, 300, posted{"movie.zip", data}))
+			wantRefused(t, nzb, err, errArchiveIncomplete)
+		})
+	}
+
+	// The local header says where the data starts. A guess would shift the file.
+	for reply, verdict := range map[string]error{replyTooManyConnections: ErrProbeInfrastructure, replyMissing: ErrArticlesUnavailable} {
+		t.Run("unreadable "+reply[:3], func(t *testing.T) {
+			p := newPost(t, 300, posted{"movie.zip", archive})
+			p.failAfter(1, reply, partID("movie.zip", 1)) // served to the size probe
+			nzb, err := importPost(t, p)
+			wantRefused(t, nzb, err, verdict)
+		})
+	}
+}

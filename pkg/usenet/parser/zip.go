@@ -6,7 +6,6 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
-	fs2 "io/fs"
 	"path"
 	"path/filepath"
 	"sort"
@@ -16,7 +15,6 @@ import (
 	"github.com/sirrobot01/decypharr/internal/nntp"
 	"github.com/sirrobot01/decypharr/internal/utils"
 	"github.com/sirrobot01/decypharr/pkg/storage"
-	"github.com/sirrobot01/decypharr/pkg/usenet/fs"
 	"github.com/sirrobot01/decypharr/pkg/usenet/types"
 )
 
@@ -79,12 +77,15 @@ func (p *ZIPParser) Process(ctx context.Context, group *FileGroup, password stri
 		return group.Files[i].Filename < group.Files[j].Filename
 	})
 
-	volumes := buildArchiveVolumeDescriptors(group)
+	volumes, err := buildArchiveVolumeDescriptors(group)
+	if err != nil {
+		return nil, err
+	}
 	if len(volumes) == 0 {
 		return nil, fmt.Errorf("no volumes built from group")
 	}
 
-	baseSegments, volumeInfos, _ := buildBaseSegments(group)
+	baseSegments, _, _ := buildBaseSegments(group)
 	if len(baseSegments) == 0 {
 		return nil, fmt.Errorf("no base segments built from group")
 	}
@@ -94,6 +95,12 @@ func (p *ZIPParser) Process(ctx context.Context, group *FileGroup, password stri
 	if err != nil {
 		return nil, fmt.Errorf("failed to parse ZIP archive: %w", err)
 	}
+
+	readerAt, err := newArchiveReader(ctx, p.manager, p.maxConcurrent, baseSegments, p.logger)
+	if err != nil {
+		return nil, err
+	}
+	defer readerAt.close()
 
 	var extracted []*storage.ExtractedFileInfo
 	for _, file := range archiveInfo.Files {
@@ -126,7 +133,10 @@ func (p *ZIPParser) Process(ctx context.Context, group *FileGroup, password stri
 		// directory's. Read the local header to get the exact data offset;
 		// without this the stream is shifted by the header length (garbage
 		// prefix + truncated tail) and the file won't play.
-		dataOffset, err := p.calculateZIPDataOffset(ctx, volumes, file)
+		dataOffset, err := p.calculateZIPDataOffset(readerAt, file)
+		if fetchErr := readerAt.FetchErr(); fetchErr != nil {
+			return nil, fmt.Errorf("failed to read local header of %q: %w", internal, fetchErr)
+		}
 		if err != nil {
 			// Best effort: assume no local extra field (common for archives
 			// that only store extra data in the central directory).
@@ -146,7 +156,7 @@ func (p *ZIPParser) Process(ctx context.Context, group *FileGroup, password stri
 		return nil, fmt.Errorf("no stored files found in ZIP archive")
 	}
 
-	return buildExtractedArchiveFiles(group, password, storage.NZBFileTypeZip, baseSegments, volumeInfos, extracted), nil
+	return buildExtractedArchiveFiles(group, password, storage.NZBFileTypeZip, baseSegments, extracted)
 }
 
 // ParseArchive parses ZIP archive from volumes
@@ -292,13 +302,7 @@ func (p *ZIPParser) parseCentralDirectory(data []byte, eocd *endOfCentralDirReco
 
 	dirStart := dirEnd - centralDirSize
 	if dirStart < 0 {
-		// Central directory extends beyond our snippet: it starts mid-entry,
-		// so realign to the first entry signature we can find and parse the
-		// (partial) rest.
-		dirStart = 0
-		for dirStart+4 <= dirEnd && binary.LittleEndian.Uint32(data[dirStart:]) != ZIPCentralDirectoryHeaderSig {
-			dirStart++
-		}
+		return nil, fmt.Errorf("central directory of %d bytes does not fit the %d bytes read from the end of the archive", centralDirSize, dirEnd)
 	}
 
 	r := bytes.NewReader(data[dirStart:dirEnd])
@@ -307,9 +311,7 @@ func (p *ZIPParser) parseCentralDirectory(data []byte, eocd *endOfCentralDirReco
 	for i := int64(0); i < totalEntries; i++ {
 		file, err := p.parseCentralDirEntry(r)
 		if err != nil {
-			// If we can't parse, we've likely run out of data
-			p.logger.Debug().Err(err).Int64("parsed", i).Msg("Stopped parsing central directory")
-			break
+			return nil, fmt.Errorf("%w: only %d of %d central directory entries are readable: %w", errArchiveIncomplete, i, totalEntries, err)
 		}
 
 		if file != nil {
@@ -475,19 +477,13 @@ func countStoredZIPFiles(files []*ZIPFileEntry) int {
 }
 
 // calculateZIPDataOffset calculates the actual data offset by reading the local file header
-func (p *ZIPParser) calculateZIPDataOffset(ctx context.Context, volumes []*types.Volume, file *ZIPFileEntry) (int64, error) {
+func (p *ZIPParser) calculateZIPDataOffset(readerAt *archiveReader, file *ZIPFileEntry) (int64, error) {
 	// We need to read the local file header at LocalHeaderOffset to get:
 	// - Filename length (2 bytes at offset 26)
 	// - Extra field length (2 bytes at offset 28)
 	// Data starts at: LocalHeaderOffset + 30 + filename_length + extra_field_length
 
 	headerOffset := file.LocalHeaderOffset
-
-	// Create a temporary FS to read the local header
-	usenetFS, err := fs.NewFS(ctx, p.manager, p.maxConcurrent, 0, volumes, p.logger) // 0 prefetch for parsing
-	if err != nil {
-		return 0, fmt.Errorf("failed to create FS: %w", err)
-	}
 
 	// We only need to read 30 bytes to get filename and extra field lengths
 	// Local header structure:
@@ -497,26 +493,8 @@ func (p *ZIPParser) calculateZIPDataOffset(ctx context.Context, volumes []*types
 	// 28-29: extra field length (uint16)
 	headerData := make([]byte, 30)
 
-	// Open the volume
-	f, err := usenetFS.Open(volumes[0].Name)
-	if err != nil {
-		return 0, fmt.Errorf("failed to open volume: %w", err)
-	}
-	defer func(f fs2.File) {
-		_ = f.Close()
-	}(f)
-
-	// Seek to local header
-	if seeker, ok := f.(io.Seeker); ok {
-		if _, err := seeker.Seek(headerOffset, io.SeekStart); err != nil {
-			return 0, fmt.Errorf("failed to seek: %w", err)
-		}
-	} else {
-		return 0, fmt.Errorf("volume does not support seeking")
-	}
-
 	// Read the header
-	if _, err := io.ReadFull(f, headerData); err != nil {
+	if n, err := readerAt.ReadAt(headerData, headerOffset); n < len(headerData) {
 		return 0, fmt.Errorf("failed to read local header: %w", err)
 	}
 
