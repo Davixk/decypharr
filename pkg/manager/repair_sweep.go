@@ -429,6 +429,9 @@ const (
 	// reasonRepairCancelled: the run's context ended before the re-acquire was
 	// answered. Nothing is known about the entry, so this is not a failure.
 	reasonRepairCancelled = "repair_cancelled"
+	// reasonRepairInProgress: someone else's repair of this entry was still
+	// running when the sweep stopped waiting. Its outcome decides, next run.
+	reasonRepairInProgress = "repair_in_progress"
 
 	// reasonPruneNoBrokenFiles / reasonPrunePartialEntry / reasonPruneNoInfohash
 	// are the three ways pruneEligible declines. reasonPrunePartialEntry is the
@@ -476,6 +479,7 @@ type repairAttempt struct {
 	attempted   bool   // at least one re-acquire was actually invoked
 	err         string // reason the last failed attempt failed
 	skip        string // reason REPAIR declined, when it never attempted anything
+	undecided   bool   // a repair was cut short or is still running: delete nothing this run
 }
 
 // executeSweep is the body of a sweep: enumerate, filter due, probe, repair.
@@ -722,7 +726,7 @@ func (r *Repair) probeAndHealCandidates(ctx context.Context, run *storage.Repair
 			// Still dead after REPAIR (re-acquire): run the destructive
 			// components (PRUNE and/or ARR-DELETE) for just this item, bounded by
 			// the per-run deletion budget. Independent and knob-gated.
-			if h.Status == storage.HealthBroken {
+			if h.Status == storage.HealthBroken && !attempt.undecided {
 				r.actOnDeadEntry(gctx, run, &runMu, name, h, actions, budget)
 			}
 
@@ -2024,7 +2028,14 @@ func (r *Repair) tryReacquireInfoHash(ctx context.Context, infoHash, entryName s
 	err = heal.do(infoHash, func() error { return r.manager.ReinsertEntry(ctx, entry) })
 	if ctxErr := ctx.Err(); ctxErr != nil && errors.Is(err, ctxErr) {
 		attempt.skip = reasonRepairCancelled
+		attempt.undecided = true
 		log.Debug().Err(err).Msg("REPAIR: cancelled before any answer; not counted as an attempt")
+		return false
+	}
+	if errors.Is(err, errRepairInProgress) {
+		attempt.skip = reasonRepairInProgress
+		attempt.undecided = true
+		log.Info().Err(err).Msg("REPAIR: another repair of this entry is still running; leaving it alone this run")
 		return false
 	}
 	attempt.attempted = true
@@ -2146,8 +2157,9 @@ func (r *Repair) repairBroken(ctx context.Context, run *storage.RepairRun, healt
 // item's broken infohashes across providers. On success (every broken infohash
 // re-acquired) it clears the entry's broken health so the next CHECK confirms
 // it, records the Reacquired outcome, and returns true so the caller skips the
-// destructive components for this item. Non-destructive: it never consumes a
-// deletion slot and makes ZERO arr calls.
+// destructive components for this item. It returns true without healing anything
+// when a repair was left undecided. Non-destructive: it never consumes a deletion
+// slot and makes ZERO arr calls.
 //
 // THIS IS WHERE `/api/repair/fix` WENT INERT. The old selector was
 //
@@ -2211,7 +2223,7 @@ func (r *Repair) reacquireDeadEntry(ctx context.Context, run *storage.RepairRun,
 		// only thing that writes the reason.
 		r.applyRepairAttempt(h, attempt)
 		r.saveHealth(h)
-		return false
+		return attempt.undecided
 	}
 
 	r.logger.Info().Str("component", "REPAIR").Str("entry", name).Msg("REPAIR: re-acquired dead item across providers")
@@ -3359,8 +3371,8 @@ func (r *Repair) RecheckEntry(ctx context.Context, entryName string, sel *Manual
 		// TARGETED: an operator asked for this entry by name, so a non-verdict is
 		// retried inside the check rather than reported as `unknown` on the first
 		// inconclusive answer. See probeFileWithRetry.
-		final, _ := r.probeEntry(ctx, runID, c, heal, RepairRunOptions{Targeted: true}, actions.repair)
-		if final == nil || final.Status != storage.HealthBroken || !actions.destructive() {
+		final, attempt := r.probeEntry(ctx, runID, c, heal, RepairRunOptions{Targeted: true}, actions.repair)
+		if final == nil || final.Status != storage.HealthBroken || attempt.undecided || !actions.destructive() {
 			return
 		}
 		pseudo := &storage.RepairRun{ID: runID, Stats: storage.RepairRunStats{}}

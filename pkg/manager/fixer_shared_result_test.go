@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -22,7 +23,7 @@ import (
 // Every caller that joins a repair gets its result. One of them used to take it
 // from a one-slot channel while the rest waited out a five-minute timeout.
 func TestConcurrentRepairsShareOneResult(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
+	inBubble(t, func(t *testing.T) {
 		m := newProviderLifecycleManager(t)
 		hash := strings.Repeat("b", 39) + "4"
 		persistLifecycleEntry(t, m, lifecycleEntry(hash, "target", "target-old"))
@@ -72,7 +73,7 @@ func TestConcurrentRepairsShareOneResult(t *testing.T) {
 // A repair that panics leaves no result. Its waiters must get an error: a nil
 // result with a nil error would crash the caller that reads it.
 func TestRepairThatPanicsReturnsAnErrorToItsWaiters(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
+	inBubble(t, func(t *testing.T) {
 		m := newProviderLifecycleManager(t)
 		hash := strings.Repeat("b", 39) + "5"
 		snapshot := persistLifecycleEntry(t, m, lifecycleEntry(hash, "target", "target-old"))
@@ -113,7 +114,7 @@ func TestRepairThatPanicsReturnsAnErrorToItsWaiters(t *testing.T) {
 // are counted at their first log line, before the re-insertion mutex would hide
 // a second one, and many rounds are raced because the window is short.
 func TestConcurrentRepairsHaveOneOwner(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
+	inBubble(t, func(t *testing.T) {
 		m := newProviderLifecycleManager(t)
 		m.fixer.providerOrder = []string{"target"}
 		var owners atomic.Int32
@@ -153,7 +154,7 @@ func TestConcurrentRepairsHaveOneOwner(t *testing.T) {
 // A repair its owner cancelled says nothing about the entry. The waiters retake
 // it, one of them as the new owner, and none inherits the cancellation.
 func TestCancelledRepairIsRetakenByOneWaiter(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
+	inBubble(t, func(t *testing.T) {
 		f := newCancelledRepairFixture(t)
 		snapshot := func() *storage.Entry {
 			entry, err := f.m.storage.Get(f.hash)
@@ -204,7 +205,7 @@ func TestCancelledRepairIsRetakenByOneWaiter(t *testing.T) {
 // A stream starts a repair and hangs up while a sweep waits on it. The sweep
 // must try its own repair, not count a failure and let PRUNE delete the entry.
 func TestSweepRepairsAfterAStreamRepairIsCancelled(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
+	inBubble(t, func(t *testing.T) {
 		f := newCancelledRepairFixture(t)
 		entry, err := f.m.storage.Get(f.hash)
 		if err != nil {
@@ -232,15 +233,19 @@ func TestSweepRepairsAfterAStreamRepairIsCancelled(t *testing.T) {
 	})
 }
 
+// repairPasses are the three ways REPAIR and the destructive steps run together.
+var repairPasses = map[string]func(*cancelledRepairFixture, *testing.T, context.Context) *storage.RepairRun{
+	"sweep":   (*cancelledRepairFixture).sweep,
+	"batch":   (*cancelledRepairFixture).batch,
+	"recheck": (*cancelledRepairFixture).recheck,
+}
+
 // A pass whose own context ends during REPAIR never got an answer, so it neither
 // records a failed repair nor goes on to delete the entry.
 func TestPassCancelledDuringRepairDeletesNothing(t *testing.T) {
-	for name, pass := range map[string]func(*cancelledRepairFixture, *testing.T, context.Context) *storage.RepairRun{
-		"sweep": (*cancelledRepairFixture).sweep,
-		"batch": (*cancelledRepairFixture).batch,
-	} {
+	for name, pass := range repairPasses {
 		t.Run(name, func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
+			inBubble(t, func(t *testing.T) {
 				f := newCancelledRepairFixture(t)
 				ctx, cancel := context.WithCancel(context.Background())
 				done := make(chan *storage.RepairRun, 1)
@@ -254,13 +259,60 @@ func TestPassCancelledDuringRepairDeletesNothing(t *testing.T) {
 				run := <-done
 
 				f.requireNotFailed(t, run)
-				h, err := f.m.storage.GetEntryHealth(f.name)
+				f.requireNotAttempted(t, reasonRepairCancelled)
+			})
+		})
+	}
+}
+
+// The destructive step itself refuses a cancelled run, whatever REPAIR said.
+func TestCancelledRunDoesNotReachDeletion(t *testing.T) {
+	f := newCancelledRepairFixture(t)
+	h, err := f.m.storage.GetEntryHealth(f.name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	run := newRun(t, f.m)
+	act := func(ctx context.Context) {
+		f.r.actOnDeadEntry(ctx, run, new(sync.Mutex), f.name, h, repairActions{prune: true}, f.r.newDeletionBudget(run.ID))
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	act(ctx)
+	if run.Stats.Pruned != 0 || !entryExists(t, f.m, f.hash) {
+		t.Fatal("a cancelled run deleted the entry")
+	}
+	act(context.Background())
+	if run.Stats.Pruned != 1 {
+		t.Fatal("a live run did not delete the same entry, so this test proves nothing")
+	}
+}
+
+// A pass that stops waiting for someone else's repair does not know how it ends.
+// The entry is left alone for this run, and the running repair decides.
+func TestPassThatStopsWaitingDeletesNothing(t *testing.T) {
+	for name, pass := range repairPasses {
+		t.Run(name, func(t *testing.T) {
+			inBubble(t, func(t *testing.T) {
+				f := newCancelledRepairFixture(t)
+				entry, err := f.m.storage.Get(f.hash)
 				if err != nil {
 					t.Fatal(err)
 				}
-				if !h.LastRepairAt.IsZero() || h.ActionSkips[componentRepair] != reasonRepairCancelled {
-					t.Errorf("last repair = %v, skip = %q; want no attempt and %q", h.LastRepairAt, h.ActionSkips[componentRepair], reasonRepairCancelled)
+				owner := make(chan error, 1)
+				go func() { owner <- f.m.ReinsertEntry(context.Background(), entry) }()
+				synctest.Wait()
+
+				start := time.Now()
+				run := pass(f, t, context.Background())
+				if waited := time.Since(start); waited != repairWaitLimit {
+					t.Errorf("the pass waited %s, want %s", waited, repairWaitLimit)
 				}
+				f.requireNotFailed(t, run)
+				f.requireNotAttempted(t, reasonRepairInProgress)
+
+				close(f.release)
+				<-owner
 			})
 		})
 	}
@@ -328,6 +380,26 @@ func (f *cancelledRepairFixture) batch(t *testing.T, ctx context.Context) *stora
 	healths, _ := f.r.collectBrokenHealths([]string{f.name}, false)
 	f.r.repairBroken(ctx, run, healths, repairActions{repair: true, prune: true}, f.r.newDeletionBudget(run.ID))
 	return run
+}
+
+// recheck is the single-entry path an operator starts by name.
+func (f *cancelledRepairFixture) recheck(t *testing.T, ctx context.Context) *storage.RepairRun {
+	if _, err := f.r.RecheckEntry(ctx, f.name, &ManualActions{Repair: true, Prune: true}, false); err != nil {
+		t.Errorf("RecheckEntry: %v", err)
+	}
+	f.r.runWG.Wait()
+	return &storage.RepairRun{} // it keeps no run record
+}
+
+func (f *cancelledRepairFixture) requireNotAttempted(t *testing.T, reason string) {
+	t.Helper()
+	h, err := f.m.storage.GetEntryHealth(f.name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !h.LastRepairAt.IsZero() || h.ActionSkips[componentRepair] != reason {
+		t.Errorf("last repair = %v, skip = %q; want no attempt and %q", h.LastRepairAt, h.ActionSkips[componentRepair], reason)
+	}
 }
 
 func (f *cancelledRepairFixture) requireNotFailed(t *testing.T, run *storage.RepairRun) {

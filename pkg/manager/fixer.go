@@ -64,6 +64,13 @@ type FixResult struct {
 	AttemptsCount int
 }
 
+// errRepairInProgress is a waiter giving up on a repair that is still running.
+// The repair's outcome is unknown, so nothing may treat this as its failure.
+var errRepairInProgress = errors.New("a repair is still in progress")
+
+// repairWaitLimit bounds how long a caller waits on someone else's repair.
+const repairWaitLimit = 5 * time.Minute
+
 // NewFixer creates a new Fixer instance
 func NewFixer(manager *Manager) *Fixer {
 	// GetReader debrid order from config
@@ -128,8 +135,8 @@ func (f *Fixer) FixTorrent(ctx context.Context, entry *storage.Entry, skipCurren
 			return inFlight.result, nil
 		case <-ctx.Done():
 			return nil, ctx.Err()
-		case <-time.After(5 * time.Minute):
-			return nil, fmt.Errorf("repair timeout for %s", entry.Name)
+		case <-time.After(repairWaitLimit):
+			return nil, fmt.Errorf("%w for %s after %s", errRepairInProgress, entry.Name, repairWaitLimit)
 		}
 	}
 	// The slot is freed before the waiters wake, so one that retakes the repair

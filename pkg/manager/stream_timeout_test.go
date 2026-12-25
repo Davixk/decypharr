@@ -17,6 +17,7 @@ import (
 
 	"github.com/sirrobot01/decypharr/internal/config"
 	"github.com/sirrobot01/decypharr/internal/customerror"
+	"github.com/sirrobot01/decypharr/internal/logger"
 	"github.com/sirrobot01/decypharr/pkg/storage"
 )
 
@@ -234,7 +235,7 @@ func TestStreamHTTPURLStallReturnsSentinel(t *testing.T) {
 // It runs on virtual time, which moves only while every goroutine waits, so a
 // busy machine cannot stretch the gap between two bytes past the deadline.
 func TestStreamHTTPURLSlowButAliveCompletes(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
+	inBubble(t, func(t *testing.T) {
 		const idle, gap = 200 * time.Millisecond, 40 * time.Millisecond
 		source := []byte(strings.Repeat("A", 20))
 		transport := servePipes(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -267,6 +268,17 @@ func TestStreamHTTPURLSlowButAliveCompletes(t *testing.T) {
 			t.Fatalf("the stream took %s of virtual time, want %s", took, want)
 		}
 	})
+}
+
+// inBubble runs fn in a synctest bubble. The shared log file starts a goroutine
+// for the life of the process on its first write, and a bubble cannot end while
+// one of its goroutines lives, so that write is made here first.
+func inBubble(t *testing.T, fn func(t *testing.T)) {
+	t.Helper()
+	config.SetConfigPath(t.TempDir())
+	log := logger.Default()
+	log.Log().Msg("starting the log writer")
+	synctest.Test(t, fn)
 }
 
 // servePipes serves handler over in-memory connections and returns a transport

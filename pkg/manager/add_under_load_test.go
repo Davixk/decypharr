@@ -7,13 +7,11 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
-	"testing/synctest"
 	"time"
 
 	"errors"
 
 	"github.com/sirrobot01/decypharr/internal/config"
-	"github.com/sirrobot01/decypharr/internal/logger"
 	"github.com/sirrobot01/decypharr/internal/request"
 	"github.com/sirrobot01/decypharr/pkg/arr"
 	debridTypes "github.com/sirrobot01/decypharr/pkg/debrid/types"
@@ -243,13 +241,7 @@ func TestAddAnswersWithinTheSyncWindowUnderLoad(t *testing.T) {
 	addSyncWindow = 50 * time.Millisecond
 	t.Cleanup(func() { addSyncWindow = originalWindow })
 
-	// The shared log file starts a goroutine for the life of the process on its
-	// first write. Write once here, or that goroutine lands inside the bubble.
-	config.SetConfigPath(t.TempDir())
-	log := logger.Default()
-	log.Log().Msg("starting the log writer")
-
-	synctest.Test(t, func(t *testing.T) {
+	inBubble(t, func(t *testing.T) {
 		// Runs last: an abandoned token wait sleeps on until its turn comes, and a
 		// bubble may not end before its goroutines do. Virtual, so it costs nothing.
 		t.Cleanup(func() { time.Sleep(time.Hour) })
