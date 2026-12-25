@@ -469,6 +469,13 @@ func (ad *AllDebrid) flattenFiles(torrentId string, files []MagnetFile, parentPa
 }
 
 func magnetForID(res *MagnetStatusResponse, torrentID string) (magnetInfo, error) {
+	if len(res.Data.Magnets) == 0 {
+		return magnetInfo{}, fmt.Errorf(
+			"%w: alldebrid magnet status for ID %q: expected exactly one magnet, got 0",
+			customerror.TorrentNotFoundError,
+			torrentID,
+		)
+	}
 	if len(res.Data.Magnets) != 1 {
 		return magnetInfo{}, fmt.Errorf(
 			"alldebrid magnet status for ID %q: expected exactly one magnet, got %d",
@@ -587,13 +594,13 @@ func (ad *AllDebrid) CheckStatus(torrent *types.Torrent) (*types.Torrent, error)
 			return torrent, nil
 		case types.TorrentStatusDownloading:
 			if !torrent.DownloadUncached {
-				return torrent, fmt.Errorf("torrent: %s not cached", torrent.Name)
+				return torrent, fmt.Errorf("torrent: %s: %w", torrent.Name, customerror.TorrentNotCachedError)
 			}
 			return torrent, nil
 		case types.TorrentStatusError:
-			return torrent, fmt.Errorf("torrent: %s has error", torrent.Name)
+			return torrent, fmt.Errorf("torrent: %s has error: %w", torrent.Name, customerror.TorrentFailedError)
 		default:
-			return torrent, fmt.Errorf("torrent: %s has error", torrent.Name)
+			return torrent, fmt.Errorf("torrent: %s has error: %w", torrent.Name, customerror.TorrentFailedError)
 		}
 	}
 }
