@@ -19,6 +19,7 @@ import (
 
 	"github.com/sirrobot01/decypharr/internal/crypto"
 	"github.com/sirrobot01/decypharr/pkg/storage"
+	"github.com/sirrobot01/decypharr/pkg/usenet/archive"
 )
 
 // These tests build their archives here, so every byte position is known and
@@ -362,13 +363,13 @@ func TestMissingMiddleVolumeIsRefused(t *testing.T) {
 	if err == nil {
 		t.Fatal("a set without its fifth volume was imported")
 	}
-	wantVerdict(t, err, nil)
+	wantMissingVolumes(t, err)
 
 	// The sizes cannot show the hole when the last volume is gone as well.
 	if _, err = parsePost(t, newPost("", 700, slices.Delete(slices.Clone(set), 4, 5)[:len(set)-2]...)); err == nil {
 		t.Fatal("a set without its fifth and last volume was imported")
 	}
-	wantVerdict(t, err, nil)
+	wantMissingVolumes(t, err)
 }
 
 // The last article of a file is short. When it is the first one found, its size
@@ -413,7 +414,7 @@ func TestRAR4VolumesWithoutNumbers(t *testing.T) {
 	if err == nil {
 		t.Fatal("volumes out of order were imported")
 	}
-	wantVerdict(t, err, nil)
+	wantMissingVolumes(t, err)
 
 	files = append(files[len(files)-1:], files[:len(files)-1]...)
 	p := newPost("", 8192, files...)
@@ -425,7 +426,7 @@ func TestRAR4VolumesWithoutNumbers(t *testing.T) {
 	if _, err = parsePost(t, newPost("", 8192, slices.Delete(slices.Clone(files), 4, 5)...)); err == nil {
 		t.Fatal("a set without its fifth volume was imported")
 	}
-	wantVerdict(t, err, nil)
+	wantMissingVolumes(t, err)
 
 	want := []byte{}
 	for _, file := range files {
@@ -537,6 +538,17 @@ func TestMissingLastVolumeIsRefused(t *testing.T) {
 				t.Errorf("error does not say why: %v", err)
 			}
 		})
+	}
+}
+
+// wantMissingVolumes checks that a set was refused because of its volumes. The
+// check of the final segment map refuses many of these sets as well, but it
+// must not be the only one to notice.
+func wantMissingVolumes(t *testing.T, err error) {
+	t.Helper()
+	wantVerdict(t, err, nil)
+	if !errors.Is(err, archive.ErrVolumes) {
+		t.Errorf("refused for another reason: %v", err)
 	}
 }
 
