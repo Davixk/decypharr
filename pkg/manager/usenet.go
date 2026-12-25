@@ -470,28 +470,35 @@ func (m *Manager) processNZB(ctx context.Context, entry *storage.Entry, metadata
 	return nil
 }
 
+// rebuildNZBCompletionFiles gives entry one row per file, keyed by its FileID: a
+// path on the mount must keep naming one file. An entry from before FileIDs has
+// a single row for a shared name. Library symlinks may point at that path, so it
+// stays as it is and goes on naming the file it always served.
 func rebuildNZBCompletionFiles(entry *storage.Entry, metadata *storage.NZB) {
 	previous := entry.Files
 	files := make(map[string]*storage.File, len(metadata.Files))
+	ids := metadata.FileIDs()
 	for i, file := range metadata.Files {
-		if metadata.ResolveFile(file.Name) != i {
-			// The map holds one file per name. Keep the one pkg/usenet serves
-			// for that name, or the advertised size belongs to other bytes.
-			continue
+		key := ids[i]
+		if key != file.Name && previous[file.Name] != nil {
+			if metadata.ResolveFile(file.Name) != i {
+				continue
+			}
+			key = file.Name
 		}
 		tFile := &storage.File{
-			Name:     file.Name,
+			Name:     key,
 			Size:     file.Size,
 			InfoHash: entry.InfoHash,
 			AddedOn:  entry.AddedOn,
 		}
-		if durable := previous[file.Name]; durable != nil {
+		if durable := previous[key]; durable != nil {
 			// These fields represent explicit durable/user state rather than a
 			// parser snapshot. Preserve them only for files still present in the
 			// authoritative metadata; absent names are intentionally dropped.
 			preserveDurableNZBFileState(tFile, durable)
 		}
-		files[file.Name] = tFile
+		files[key] = tFile
 	}
 	entry.Files = files
 }

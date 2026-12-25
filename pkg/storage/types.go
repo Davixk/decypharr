@@ -290,13 +290,13 @@ func (e *Entry) AddUsenetProvider(metadata *NZB) *ProviderEntry {
 		Status:   debridTypes.TorrentStatusDownloaded,
 		Files:    make(map[string]*ProviderFile),
 	}
-	for _, f := range metadata.Files {
-		providerEntry.Files[f.Name] = &ProviderFile{
-			Id:   f.Name,
-			Link: path.Join(e.MountPath, f.Name),
-			Path: path.Join(e.MountPath, f.Name),
+	for _, id := range metadata.FileIDs() {
+		providerEntry.Files[id] = &ProviderFile{
+			Id:   id,
+			Link: path.Join(e.MountPath, id),
+			Path: path.Join(e.MountPath, id),
 		}
-		e.Providers[f.Name] = providerEntry
+		e.Providers[id] = providerEntry
 	}
 	e.Providers["usenet"] = providerEntry
 	return providerEntry

@@ -73,13 +73,10 @@ func normalizedNZBEntrySizes(entry *storage.Entry, metadata *storage.NZB) (map[s
 		return nil, fmt.Errorf("%w: entry generation %q, metadata generation %q", usenet.ErrStaleNZBGeneration, entry.NZBGeneration, metadata.Generation)
 	}
 
-	sizes := make(map[string]int64, len(metadata.Files))
-	for i, nzbFile := range metadata.Files {
-		if metadata.ResolveFile(nzbFile.Name) != i {
-			continue // a namesake; the entry row describes the file its name resolves to
-		}
-		if _, ok := entry.Files[nzbFile.Name]; ok && nzbFile.Size > 0 {
-			sizes[nzbFile.Name] = nzbFile.Size
+	sizes := make(map[string]int64, len(entry.Files))
+	for key := range entry.Files {
+		if i := metadata.ResolveFile(key); i >= 0 && metadata.Files[i].Size > 0 {
+			sizes[key] = metadata.Files[i].Size
 		}
 	}
 	return sizes, nil

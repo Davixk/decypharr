@@ -724,6 +724,9 @@ func (p *NZBParser) processFileGroups(ctx context.Context, groups map[string]*Fi
 		}
 		fileGroups = append(fileGroups, *g)
 	}
+	// Files that share a name are told apart by their position, so parsing the
+	// same NZB again has to yield the same order.
+	sort.Slice(fileGroups, func(i, j int) bool { return fileGroups[i].BaseName < fileGroups[j].BaseName })
 
 	// Use a Mapper with limited concurrency to prevent goroutine explosion
 	// when nested with RAR/archive parsers that also use parallel processing

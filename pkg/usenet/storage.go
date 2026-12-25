@@ -404,10 +404,7 @@ type fileDeathCensus struct {
 	dead  int
 	total int
 
-	name     string   // the marked file's name
-	fileID   string   // and its identity, see storage.NZB.FileID
-	refs     []string // everything a caller may have addressed that file by
-	nameDead bool     // no other live file carries the name
+	refs []string // every key an entry may hold the marked file under
 }
 
 // allDead reports whether nothing in this NZB survives. total == 0 is NOT all
@@ -463,15 +460,11 @@ func (s *NZBStorage) markFilePermanentlyFailedWithLifecycleHeld(id, generation, 
 	if index < 0 {
 		return census, fmt.Errorf("file %q not found in NZB %s", filename, id)
 	}
-	marked := &nzb.Files[index]
-	marked.IsDeleted = true
-	census.name = marked.Name
-	census.fileID = nzb.FileID(index)
-	census.refs = []string{marked.Name, census.fileID}
-	if marked.InternalPath != "" {
-		census.refs = append(census.refs, marked.InternalPath)
+	nzb.Files[index].IsDeleted = true
+	census.refs = []string{nzb.FileIDs()[index]}
+	if name := nzb.Files[index].Name; name != census.refs[0] && nzb.ResolveFile(name) == index {
+		census.refs = append(census.refs, name)
 	}
-	census.nameDead = nzb.Files[nzb.ResolveFile(marked.Name)].IsDeleted
 	nzb.FailMessage = reason
 
 	// Counted AFTER the mark and BEFORE the write, so it describes exactly the

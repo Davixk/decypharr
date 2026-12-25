@@ -223,10 +223,10 @@ func TestSampleFileMessageIDsDistinguishesDeletedFromAbsent(t *testing.T) {
 	}
 }
 
-// TestSampleFileMessageIDsLiveNamesakeWins guards the widened lookup. Remembering
-// a deleted namesake must not condemn a file that is still live under the same
-// name — "permanently failed" means nothing of that name can be served.
-func TestSampleFileMessageIDsLiveNamesakeWins(t *testing.T) {
+// TestSampleFileMessageIDsStaysOnTheFirstNamesake: a shared name means the first
+// file carrying it. A dead second file must not condemn it, and once the first is
+// dead the answer must not come from the second.
+func TestSampleFileMessageIDsStaysOnTheFirstNamesake(t *testing.T) {
 	const (
 		id       = "namesake"
 		filename = "movie.mkv"
@@ -251,6 +251,12 @@ func TestSampleFileMessageIDsLiveNamesakeWins(t *testing.T) {
 			}
 
 			ids, err := store.SampleFileMessageIDs(id, filename, 100)
+			if order == "deleted-first" {
+				if !errors.Is(err, ErrFilePermanentlyFailed) {
+					t.Fatalf("sample = %v, %v; want ErrFilePermanentlyFailed", ids, err)
+				}
+				return
+			}
 			if err != nil {
 				t.Fatalf("a live file was reported failed because a deleted namesake exists: %v", err)
 			}

@@ -1043,7 +1043,7 @@ func TestGenerationReadyStreamRejectsReplacementAfterReaderAcquisition(t *testin
 	}
 	u := newTestUsenet(store)
 	u.fs = xsync.NewMap[string, *fsEntry]()
-	entry := &fsEntry{fileID: filename, generation: old.Generation}
+	entry := &fsEntry{generation: old.Generation}
 	entry.readerOnce.Do(func() {
 		entry.reader = staticPrefetchReader("old!")
 		entry.readerSize = 4
@@ -1104,7 +1104,7 @@ func TestGenerationReadyStreamReportsExactRetainedReader(t *testing.T) {
 	}
 	u := newTestUsenet(store)
 	u.fs = xsync.NewMap[string, *fsEntry]()
-	entry := &fsEntry{fileID: filename, generation: nzb.Generation}
+	entry := &fsEntry{generation: nzb.Generation}
 	entry.readerOnce.Do(func() {
 		entry.reader = staticPrefetchReader("exact")
 		entry.readerSize = 5

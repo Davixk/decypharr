@@ -6,11 +6,13 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"testing"
 
+	"github.com/Tensai75/nzbparser"
 	"github.com/rs/zerolog"
 	"github.com/sirrobot01/decypharr/internal/config"
 	"github.com/sirrobot01/decypharr/internal/nntp"
@@ -37,6 +39,7 @@ const gatingTestNZB = `<?xml version="1.0" encoding="UTF-8"?>
 type fakeStatServer struct {
 	listener  net.Listener
 	statReply string
+	body      string // answer to BODY; empty means the command is unknown
 
 	closeOnce sync.Once
 	mu        sync.Mutex
@@ -112,7 +115,16 @@ func (s *fakeStatServer) serveConnection(conn net.Conn) {
 		if len(fields) == 0 {
 			continue
 		}
-		switch strings.ToUpper(fields[0]) {
+		command := strings.ToUpper(fields[0])
+		if command == "BODY" && s.body == "" {
+			command = ""
+		}
+		switch command {
+		case "BODY":
+			_, _ = writer.WriteString(s.body)
+			if err := writer.Flush(); err != nil {
+				return
+			}
 		case "STAT":
 			reply := s.statReply
 			if strings.Contains(reply, "%s") && len(fields) == 2 {
@@ -360,5 +372,35 @@ func TestClassifyProbeError(t *testing.T) {
 				t.Fatalf("classifyProbeError(%v) = %v, want %v", tc.err, got, tc.want)
 			}
 		})
+	}
+}
+
+// Files that share a name are told apart by their position, so the order must
+// not follow map iteration.
+func TestProcessKeepsOneFileOrder(t *testing.T) {
+	server := newFakeStatServer(t, "223 0 %s")
+	server.body = "222 0 <x>\r\n=ybegin line=128 size=4 name=x.mkv\r\nabcd\r\n=yend size=4\r\n.\r\n"
+	host, port := server.hostPort(t)
+	parser := newGatingParser(t, host, port)
+
+	var want []string
+	groups := map[string]*FileGroup{}
+	for _, base := range []string{"a", "b", "c", "d", "e", "f", "g", "h"} {
+		want = append(want, base+".mkv")
+		groups[base] = &FileGroup{
+			BaseName: base, ActualFilename: base + ".mkv", Type: storage.NZBFileTypeMedia, Groups: map[string]struct{}{},
+			Files: []nzbparser.NzbFile{{
+				Filename: base + ".mkv", Number: 1, TotalSegments: 1,
+				Segments: nzbparser.NzbSegments{{Number: 1, Bytes: 4, Id: base + "@test"}},
+			}},
+		}
+	}
+	files, failures := parser.processFileGroups(context.Background(), groups, "")
+	var got []string
+	for _, file := range files {
+		got = append(got, file.Name)
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("files = %q (%+v), want %q", got, failures, want)
 	}
 }

@@ -67,7 +67,7 @@ func newStreamTestUsenet(t *testing.T, nzoID, filename string, reader *stubReade
 	u.fs = xsync.NewMap[string, *fsEntry]()
 	u.readTimeout = 5 * time.Second
 
-	entry := &fsEntry{fileID: filename, reader: reader, readerSize: int64(len(reader.data))}
+	entry := &fsEntry{reader: reader, readerSize: int64(len(reader.data))}
 	// Consume the lazy-init Once so getOrCreateReader hands back the stub.
 	entry.readerOnce.Do(func() {})
 	u.fs.Store(fsKey(nzoID, filename), entry)

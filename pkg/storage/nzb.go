@@ -1,9 +1,13 @@
 package storage
 
 import (
-	"strconv"
+	"fmt"
+	"path"
+	"slices"
 	"strings"
 	"time"
+
+	"github.com/sirrobot01/decypharr/internal/utils"
 )
 
 type NZBFileType string
@@ -68,82 +72,88 @@ type NZBFile struct {
 	IsEncrypted   bool         `json:"is_encrypted,omitempty" msgpack:"is_encrypted,omitempty"`     // True if file data is encrypted
 }
 
-// fileIDSeparator joins name and index in an index-based FileID. NUL cannot
-// occur in a file name, so such an ID never collides with a real one.
-const fileIDSeparator = "\x00"
+// maxFileIDBytes is the longest name a filesystem accepts for one file.
+const maxFileIDBytes = 255
 
-// FileID returns the identity of Files[i] within this NZB.
+// FileIDs returns the identity of every file within this NZB, by index. It is
+// also the key of the file's row in the entry, and so its name on the mount.
 //
 // Name alone is not one: an archive with "a/x.ifo" and "b/x.ifo" yields two
-// files named "x.ifo". The ID is the name while that is unique, else the
-// InternalPath when that singles the file out, else name plus index. File order
-// is durable, and replacing the metadata changes its generation, so an index is
-// stable for as long as the ID is meaningful. Resolve one with ResolveFile.
-func (nzb *NZB) FileID(i int) string {
-	file := &nzb.Files[i]
-	nameIsUnique, pathIsUnique := true, file.InternalPath != ""
-	for j := range nzb.Files {
-		if j != i && nzb.Files[j].Name == file.Name {
-			nameIsUnique = false
-		}
-		if (j != i && nzb.Files[j].InternalPath == file.InternalPath) || nzb.Files[j].Name == file.InternalPath {
-			pathIsUnique = false
+// files named "x.ifo". The ID is the name while that is unique, else the path
+// inside the archive written as one name ("a - x.ifo"), else the name with the
+// file's position ("x (2).ifo"). The ID of a namesake never equals the Name of
+// any file, so ResolveFile can tell the two apart.
+func (nzb *NZB) FileIDs() []string {
+	names := make(map[string]int, len(nzb.Files))
+	for i := range nzb.Files {
+		names[nzb.Files[i].Name]++
+	}
+	ids := make([]string, len(nzb.Files))
+	paths := make(map[string]int)
+	for i := range nzb.Files {
+		file := &nzb.Files[i]
+		if names[file.Name] == 1 {
+			ids[i] = file.Name
+		} else if ids[i] = flattenInternalPath(file); ids[i] != "" {
+			paths[ids[i]]++
 		}
 	}
-	switch {
-	case nameIsUnique:
-		return file.Name
-	case pathIsUnique:
-		return file.InternalPath
-	default:
-		return file.Name + fileIDSeparator + strconv.Itoa(i)
+	taken := func(id string) bool { return names[id] > 0 || paths[id] > 0 }
+	for i := range nzb.Files {
+		name := nzb.Files[i].Name
+		if names[name] == 1 || (paths[ids[i]] == 1 && names[ids[i]] == 0) {
+			continue
+		}
+		number := i + 1
+		for ids[i] = numberedName(name, number); taken(ids[i]); ids[i] = numberedName(name, number) {
+			number += len(nzb.Files)
+		}
+		paths[ids[i]]++
 	}
+	return ids
+}
+
+// flattenInternalPath writes a file's path inside its archive as a single name,
+// or returns "" when that does not make a usable one.
+func flattenInternalPath(file *NZBFile) string {
+	var parts []string
+	for _, part := range strings.FieldsFunc(file.InternalPath, func(r rune) bool { return r == '/' || r == '\\' }) {
+		if part = strings.TrimSpace(utils.RemoveInvalidChars(part)); part != "" && part != "." && part != ".." {
+			parts = append(parts, part)
+		}
+	}
+	flat := strings.Join(parts, " - ")
+	// Players and arrs go by the extension, and an obfuscated path may lack it.
+	if len(flat) > maxFileIDBytes || !strings.EqualFold(path.Ext(flat), path.Ext(file.Name)) {
+		return ""
+	}
+	return flat
+}
+
+func numberedName(name string, number int) string {
+	ext := path.Ext(name)
+	stem := strings.TrimSuffix(name, ext)
+	suffix := fmt.Sprintf(" (%d)%s", number, ext)
+	if room := max(maxFileIDBytes-len(suffix), 0); len(stem) > room {
+		stem = strings.ToValidUTF8(stem[:room], "")
+	}
+	return stem + suffix
 }
 
 // ResolveFile returns the index of the one file ref designates, or -1.
 //
-// ref is a FileID, an unambiguous InternalPath, or a bare name. A bare name
-// shared by several files means the first LIVE one, and the first one when all
-// are deleted: a name is only dead once nothing carrying it can be served.
-// Every size, read, probe and failure mark resolves through here, so they
-// cannot disagree about which of two namesakes a name stands for.
-//
-// A deleted mark belongs to exactly the record that carries it, including marks
-// written before file identities existed: those were always recorded against the
-// same first name match whose articles had just been read.
+// ref is one of FileIDs, or a bare name. A bare name shared by several files
+// always means the FIRST one, live or dead. Entries written before file
+// identities existed hold one row for the shared name, and that is the file it
+// has always served: moving on to a live namesake would put other bytes under
+// the same path.
 func (nzb *NZB) ResolveFile(ref string) int {
-	first := -1
 	for i := range nzb.Files {
-		if nzb.Files[i].Name != ref {
-			continue
-		}
-		if !nzb.Files[i].IsDeleted {
+		if nzb.Files[i].Name == ref {
 			return i
 		}
-		if first < 0 {
-			first = i
-		}
 	}
-	if first >= 0 || ref == "" {
-		return first
-	}
-	if name, index, ok := strings.Cut(ref, fileIDSeparator); ok {
-		i, err := strconv.Atoi(index)
-		if err != nil || i < 0 || i >= len(nzb.Files) || nzb.Files[i].Name != name {
-			return -1
-		}
-		return i
-	}
-	for i := range nzb.Files {
-		if nzb.Files[i].InternalPath != ref {
-			continue
-		}
-		if first >= 0 {
-			return -1 // the path is repeated across archives; it names no single file
-		}
-		first = i
-	}
-	return first
+	return slices.Index(nzb.FileIDs(), ref)
 }
 
 func (nzb *NZB) GetFiles() []NZBFile {
