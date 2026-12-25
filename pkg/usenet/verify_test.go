@@ -160,6 +160,20 @@ func wantInvalidPayload(t *testing.T, u *Usenet, nzb *storage.NZB, err error, cl
 	return invalid
 }
 
+// wantRefusedWithoutKey asserts an encrypted archive with no usable key was
+// refused as such: a structural refusal, never an outage or missing-articles
+// verdict, and never imported.
+func wantRefusedWithoutKey(t *testing.T, u *Usenet, nzb *storage.NZB, err error) {
+	t.Helper()
+	if err == nil || !strings.Contains(err.Error(), "encrypted without a usable key") {
+		t.Fatalf("Process = %v, want a refusal for an archive encrypted without a usable key", err)
+	}
+	if errors.Is(err, parser.ErrProbeInfrastructure) || errors.Is(err, parser.ErrArticlesUnavailable) || isDeadVerdict(err) {
+		t.Fatalf("a missing key was reported as another verdict: %v", err)
+	}
+	wantStatus(t, u, nzb.ID, NZBStatusFailed)
+}
+
 func TestImportAcceptsKnownContainers(t *testing.T) {
 	u, server := newNewsUsenet(t)
 	for name, data := range containers {
@@ -202,14 +216,17 @@ func TestImportRefusesCiphertextOfEncryptedArchives(t *testing.T) {
 	movie := containers["matroska.mkv"]
 	u, server := newNewsUsenet(t)
 
+	// Without a usable key the parser refuses the archive itself, before the
+	// content check: it knows the data is encrypted. The wrong-password case
+	// below decrypts to garbage, which only the content check can see.
 	t.Run("7z", func(t *testing.T) {
 		nzb, err := addNZB(t, u, server.Post(1000, testutil.PostedFile{Name: "movie.7z", Data: encryptedSevenZip(t, "movie.mkv", movie)}))
-		wantInvalidPayload(t, u, nzb, err, PayloadNoContainer)
+		wantRefusedWithoutKey(t, u, nzb, err)
 	})
 	rar := testutil.PostedFile{Name: "movie.rar", Data: encryptedRAR(t, "movie.mkv", movie, "secret")}
 	t.Run("RAR without its password", func(t *testing.T) {
 		nzb, err := addNZB(t, u, server.Post(1000, rar))
-		wantInvalidPayload(t, u, nzb, err, PayloadNoContainer)
+		wantRefusedWithoutKey(t, u, nzb, err)
 	})
 	t.Run("RAR with a wrong password", func(t *testing.T) {
 		nzb, err := addNZB(t, u, withPassword(server.Post(1000, rar), "guess"))
@@ -346,6 +363,18 @@ func encryptCBC(t *testing.T, data, key, iv []byte) []byte {
 	return out
 }
 
+// RAR5 format constants for building fixtures, taken from the RAR5 spec. Kept
+// local so a fixture builder doesn't depend on any parser's internal names.
+const (
+	testRAR5Signature           = "Rar!\x1A\x07\x01\x00"
+	testRAR5HeaderTypeMain      = 1
+	testRAR5HeaderTypeFile      = 2
+	testRAR5HeaderTypeEndOfArc  = 5
+	testRAR5HeaderFlagExtraArea = 0x0001
+	testRAR5HeaderFlagDataArea  = 0x0002
+	testRAR5ExtraTypeEncryption = 0x01
+)
+
 // encryptedRAR stores one encrypted file in a RAR5 archive with readable headers.
 func encryptedRAR(t *testing.T, name string, data []byte, password string) []byte {
 	t.Helper()
@@ -356,14 +385,14 @@ func encryptedRAR(t *testing.T, name string, data []byte, password string) []byt
 		content = append(binary.AppendUvarint(nil, uint64(len(content))), content...)
 		return append(binary.LittleEndian.AppendUint32(nil, crc32.ChecksumIEEE(content)), content...)
 	}
-	record := slices.Concat([]byte{36, parser.RAR5ExtraTypeEncryption, 0, 0, kdfCount}, salt, iv)
-	file := []byte{parser.RAR5HeaderTypeFile, parser.RAR5HeaderFlagExtraArea | parser.RAR5HeaderFlagDataArea, byte(len(record))}
+	record := slices.Concat([]byte{36, testRAR5ExtraTypeEncryption, 0, 0, kdfCount}, salt, iv)
+	file := []byte{testRAR5HeaderTypeFile, testRAR5HeaderFlagExtraArea | testRAR5HeaderFlagDataArea, byte(len(record))}
 	file = binary.AppendUvarint(file, uint64(len(packed)))
 	file = binary.AppendUvarint(append(file, 0), uint64(len(data)))
 	file = append(file, 0, 0, 1, byte(len(name))) // attributes, stored, Unix
 	file = append(append(file, name...), record...)
-	return slices.Concat([]byte(parser.RAR5Signature), header([]byte{parser.RAR5HeaderTypeMain, 0, 0}), header(file), packed,
-		header([]byte{parser.RAR5HeaderTypeEndOfArc, 0, 0}))
+	return slices.Concat([]byte(testRAR5Signature), header([]byte{testRAR5HeaderTypeMain, 0, 0}), header(file), packed,
+		header([]byte{testRAR5HeaderTypeEndOfArc, 0, 0}))
 }
 
 // encryptedSevenZip stores one file in a 7z archive whose only coder is AES, as
