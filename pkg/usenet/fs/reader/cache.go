@@ -224,7 +224,7 @@ func NewSegmentCache(
 // computeOffsets calculates cumulative byte offsets for segment lookup.
 func computeOffsets(segments []SegmentMeta) []int64 {
 	offsets := make([]int64, len(segments)+1)
-	if len(segments) > 0 && segments[0].EndOffset > 0 {
+	if len(segments) > 0 && segments[0].EndOffset > 0 && offsetsAscend(segments) {
 		for i, seg := range segments {
 			offsets[i] = seg.StartOffset
 		}
@@ -244,6 +244,23 @@ func computeOffsets(segments []SegmentMeta) []int64 {
 		offsets[len(segments)] = cumulative
 	}
 	return offsets
+}
+
+// offsetsAscend reports whether the stored segment offsets cover disjoint,
+// ascending byte ranges. binarySearchSegment and readFromCache both depend on
+// that; a table that breaks it makes reads double-count bytes and report more
+// than the caller's buffer holds. A .meta written by an older version can carry
+// zero-filled or out-of-order slots, so stored offsets are only used when they
+// hold up. The cumulative fallback stays self-consistent: every read and write
+// goes through segOffsets.
+func offsetsAscend(segments []SegmentMeta) bool {
+	for i := 1; i < len(segments); i++ {
+		if segments[i].StartOffset <= segments[i-1].EndOffset {
+			return false
+		}
+	}
+	last := segments[len(segments)-1]
+	return last.EndOffset >= last.StartOffset-1
 }
 
 // Get returns segment data, loading via the buffer.
