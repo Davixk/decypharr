@@ -64,7 +64,8 @@ func New(dc config.Debrid, ratelimits map[string]ratelimit.Limiter) (*AllDebrid,
 		request.WithHeaders(headers),
 		request.WithRateLimiter(ratelimits["main"]),
 		request.WithMaxRetries(cfg.Retries),
-		request.WithRetryableStatus(http.StatusTooManyRequests, http.StatusBadGateway),
+		// AllDebrid documents 503 as its other rate-limit answer, next to 429.
+		request.WithRetryableStatus(http.StatusTooManyRequests, http.StatusBadGateway, http.StatusServiceUnavailable),
 	}
 	if dc.Proxy != "" {
 		opts = append(opts, request.WithProxy(dc.Proxy))
@@ -73,7 +74,7 @@ func New(dc config.Debrid, ratelimits map[string]ratelimit.Limiter) (*AllDebrid,
 		request.WithHeaders(headers),
 		request.WithRateLimiter(ratelimits["repair"]),
 		request.WithMaxRetries(4),
-		request.WithRetryableStatus(http.StatusTooManyRequests),
+		request.WithRetryableStatus(http.StatusTooManyRequests, http.StatusServiceUnavailable),
 	}
 	if dc.Proxy != "" {
 		repairOpts = append(repairOpts, request.WithProxy(dc.Proxy))
@@ -127,6 +128,10 @@ func (ad *AllDebrid) Logger() zerolog.Logger {
 const (
 	adErrMagnetTooManyActive = "MAGNET_TOO_MANY_ACTIVE"
 	adErrMagnetTooMany       = "MAGNET_TOO_MANY"
+
+	// adErrMagnetInvalidID answers a request about a magnet id AllDebrid no
+	// longer has.
+	adErrMagnetInvalidID = "MAGNET_INVALID_ID"
 )
 
 func newAllDebridAPIError(apiErr *errorResponse) error {
@@ -139,6 +144,9 @@ func newAllDebridAPIError(apiErr *errorResponse) error {
 	// caller has to re-parse. The original text is preserved by wrapping.
 	if typed := allDebridLimitError(apiErr); typed != nil {
 		return typed
+	}
+	if apiErr.Code == adErrMagnetInvalidID {
+		return fmt.Errorf("%w: alldebrid %s: %s", customerror.TorrentNotFoundError, apiErr.Code, apiErr.Message)
 	}
 
 	switch {
@@ -345,6 +353,9 @@ func (ad *AllDebrid) addTorrentFile(torrent *types.Torrent) (*types.Torrent, err
 	if f.Error != nil {
 		return nil, fmt.Errorf("alldebrid file upload: %w", newAllDebridAPIError(f.Error))
 	}
+	if f.ID == 0 {
+		return nil, fmt.Errorf("alldebrid file upload: no magnet ID returned")
+	}
 	torrent.Id = strconv.Itoa(f.ID)
 	torrent.Added = time.Now()
 	return torrent, nil
@@ -363,6 +374,14 @@ func (ad *AllDebrid) addMagnetLink(torrent *types.Torrent) (*types.Torrent, erro
 		return nil, fmt.Errorf("error adding torrent. No magnets returned")
 	}
 	magnet := magnets[0]
+	// AllDebrid refuses a single magnet inside an HTTP 200 "success" envelope.
+	// Without this check the refusal was recorded as an accepted add with ID 0.
+	if magnet.Error != nil {
+		return nil, fmt.Errorf("alldebrid magnet upload: %w", newAllDebridAPIError(magnet.Error))
+	}
+	if magnet.ID == 0 {
+		return nil, fmt.Errorf("alldebrid magnet upload: no magnet ID returned")
+	}
 	torrent.Id = strconv.Itoa(magnet.ID)
 	torrent.Added = time.Now()
 	return torrent, nil
@@ -473,6 +492,22 @@ func magnetForID(res *MagnetStatusResponse, torrentID string) (magnetInfo, error
 	return magnet, nil
 }
 
+// magnetAdded returns when AllDebrid completed the magnet, or when it was
+// uploaded while it is unfinished. An unfinished magnet has completionDate 0,
+// which as a Unix time is 1970: old enough for every age check to call it
+// abandoned. With neither date the zero time says "unknown", which those checks
+// already treat as no verdict.
+func magnetAdded(magnet magnetInfo) time.Time {
+	switch {
+	case magnet.CompletionDate > 0:
+		return time.Unix(magnet.CompletionDate, 0)
+	case magnet.UploadDate > 0:
+		return time.Unix(magnet.UploadDate, 0)
+	default:
+		return time.Time{}
+	}
+}
+
 func (ad *AllDebrid) applyMagnetInfo(t *types.Torrent, data magnetInfo) {
 	status := getAlldebridStatus(data.StatusCode)
 	name := data.Filename
@@ -490,7 +525,7 @@ func (ad *AllDebrid) applyMagnetInfo(t *types.Torrent, data magnetInfo) {
 	if data.Hash != "" {
 		t.InfoHash = data.Hash
 	}
-	t.Added = time.Unix(data.CompletionDate, 0)
+	t.Added = magnetAdded(data)
 	if status == types.TorrentStatusDownloaded {
 		t.Progress = 100
 		index := -1
@@ -659,7 +694,7 @@ func (ad *AllDebrid) listMagnets(params map[string]string) ([]*types.Torrent, er
 			Files:            make(map[string]types.File),
 			InfoHash:         magnet.Hash,
 			Debrid:           ad.config.Name,
-			Added:            time.Unix(magnet.CompletionDate, 0),
+			Added:            magnetAdded(magnet),
 		}
 		for _, f := range magnet.Files {
 			if err := cfg.IsFileAllowed(f.Name, f.Size); err != nil {

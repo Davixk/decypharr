@@ -36,6 +36,15 @@ func NewManager(debridConf config.Debrid, downloadRL ratelimit.Limiter, logger z
 	}
 	cfg := config.Get()
 
+	retryableStatus := []int{http.StatusTooManyRequests, http.StatusBadGateway, 447}
+	if debridConf.Provider == "alldebrid" {
+		// AllDebrid answers a rate limit with 503 as well as 429. Only for
+		// AllDebrid: RealDebrid sends real link verdicts (hoster unavailable,
+		// traffic exceeded) as 503, and retrying those to exhaustion would
+		// replace the typed error with an untyped give-up.
+		retryableStatus = append(retryableStatus, http.StatusServiceUnavailable)
+	}
+
 	var firstAccount *Account
 	for idx, token := range debridConf.DownloadAPIKeys {
 		if token == "" {
@@ -50,7 +59,7 @@ func NewManager(debridConf config.Debrid, downloadRL ratelimit.Limiter, logger z
 			request.WithRateLimiter(downloadRL),
 			request.WithHeaders(headers),
 			request.WithMaxRetries(cfg.Retries),
-			request.WithRetryableStatus(http.StatusTooManyRequests, http.StatusBadGateway, 447),
+			request.WithRetryableStatus(retryableStatus...),
 		}
 		if debridConf.Proxy != "" {
 			opts = append(opts, request.WithProxy(debridConf.Proxy))
