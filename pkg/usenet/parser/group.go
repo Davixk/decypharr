@@ -429,9 +429,15 @@ func (p *NZBParser) inspectFileByContent(ctx context.Context, file manifest.File
 	return result, nil
 }
 
+// decodedPartSize returns the decoded size of a full part of the file.
 func decodedPartSize(data *nntp.YencMetadata) int64 {
 	if data == nil {
 		return 0
+	}
+	// The last part is short, but its position still gives the size of the parts
+	// before it.
+	if before := data.Part - 1; before > 0 && data.Begin > 1 && (data.Begin-1)%before == 0 {
+		return (data.Begin - 1) / before
 	}
 	if data.PartSize > 0 {
 		return data.PartSize
