@@ -1,11 +1,12 @@
 package arr
 
 import (
+	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	gourl "net/url"
-	"time"
 )
 
 type ImportResponseSchema struct {
@@ -15,88 +16,18 @@ type ImportResponseSchema struct {
 	Name         string `json:"name"`
 	Size         int    `json:"size"`
 	Series       struct {
-		Title     string `json:"title"`
-		SortTitle string `json:"sortTitle"`
-		Status    string `json:"status"`
-		Ended     bool   `json:"ended"`
-		Overview  string `json:"overview"`
-		Network   string `json:"network"`
-		AirTime   string `json:"airTime"`
-		Images    []struct {
-			CoverType string `json:"coverType"`
-			RemoteUrl string `json:"remoteUrl"`
-		} `json:"images"`
-		OriginalLanguage struct {
-			Id   int    `json:"id"`
-			Name string `json:"name"`
-		} `json:"originalLanguage"`
-		Seasons []struct {
-			SeasonNumber int  `json:"seasonNumber"`
-			Monitored    bool `json:"monitored"`
-		} `json:"seasons"`
-		Year              int       `json:"year"`
-		Path              string    `json:"path"`
-		QualityProfileId  int       `json:"qualityProfileId"`
-		SeasonFolder      bool      `json:"seasonFolder"`
-		Monitored         bool      `json:"monitored"`
-		MonitorNewItems   string    `json:"monitorNewItems"`
-		UseSceneNumbering bool      `json:"useSceneNumbering"`
-		Runtime           int       `json:"runtime"`
-		TvdbId            int       `json:"tvdbId"`
-		TvRageId          int       `json:"tvRageId"`
-		TvMazeId          int       `json:"tvMazeId"`
-		TmdbId            int       `json:"tmdbId"`
-		FirstAired        time.Time `json:"firstAired"`
-		LastAired         time.Time `json:"lastAired"`
-		SeriesType        string    `json:"seriesType"`
-		CleanTitle        string    `json:"cleanTitle"`
-		ImdbId            string    `json:"imdbId"`
-		TitleSlug         string    `json:"titleSlug"`
-		Certification     string    `json:"certification"`
-		Genres            []string  `json:"genres"`
-		Tags              []any     `json:"tags"`
-		Added             time.Time `json:"added"`
-		Ratings           struct {
-			Votes int     `json:"votes"`
-			Value float64 `json:"value"`
-		} `json:"ratings"`
-		LanguageProfileId int `json:"languageProfileId"`
-		Id                int `json:"id"`
+		Id int `json:"id"`
 	} `json:"series"`
+	Movie struct {
+		Id int `json:"id"`
+	} `json:"movie"`
 	SeasonNumber int `json:"seasonNumber"`
 	Episodes     []struct {
-		SeriesId                 int       `json:"seriesId"`
-		TvdbId                   int       `json:"tvdbId"`
-		EpisodeFileId            int       `json:"episodeFileId"`
-		SeasonNumber             int       `json:"seasonNumber"`
-		EpisodeNumber            int       `json:"episodeNumber"`
-		Title                    string    `json:"title"`
-		AirDate                  string    `json:"airDate"`
-		AirDateUtc               time.Time `json:"airDateUtc"`
-		Runtime                  int       `json:"runtime"`
-		Overview                 string    `json:"overview"`
-		HasFile                  bool      `json:"hasFile"`
-		Monitored                bool      `json:"monitored"`
-		AbsoluteEpisodeNumber    int       `json:"absoluteEpisodeNumber"`
-		UnverifiedSceneNumbering bool      `json:"unverifiedSceneNumbering"`
-		Id                       int       `json:"id"`
-		FinaleType               string    `json:"finaleType,omitempty"`
+		Id int `json:"id"`
 	} `json:"episodes"`
-	ReleaseGroup string `json:"releaseGroup"`
-	Quality      struct {
-		Quality struct {
-			Id         int    `json:"id"`
-			Name       string `json:"name"`
-			Source     string `json:"source"`
-			Resolution int    `json:"resolution"`
-		} `json:"quality"`
-		Revision struct {
-			Version  int  `json:"version"`
-			Real     int  `json:"real"`
-			IsRepack bool `json:"isRepack"`
-		} `json:"revision"`
-	} `json:"quality"`
-	Languages []struct {
+	ReleaseGroup string          `json:"releaseGroup"`
+	Quality      json.RawMessage `json:"quality"`
+	Languages    []struct {
 		Id   int    `json:"id"`
 		Name string `json:"name"`
 	} `json:"languages"`
@@ -112,27 +43,18 @@ type ImportResponseSchema struct {
 	Id int `json:"id"`
 }
 
+// ManualImportRequestFile is one file of a ManualImport command. Quality is
+// passed through untouched: Sonarr and Radarr shape it differently.
 type ManualImportRequestFile struct {
-	DownloadId   string `json:"downloadId"`
-	FolderName   string `json:"folderName"`
-	Path         string `json:"path"`
-	SeriesId     int    `json:"seriesId"`
-	SeasonNumber int    `json:"seasonNumber"`
-	EpisodeIds   []int  `json:"episodeIds"`
-	Quality      struct {
-		Quality struct {
-			Id         int    `json:"id"`
-			Name       string `json:"name"`
-			Source     string `json:"source"`
-			Resolution int    `json:"resolution"`
-		} `json:"quality"`
-		Revision struct {
-			Version  int  `json:"version"`
-			Real     int  `json:"real"`
-			IsRepack bool `json:"isRepack"`
-		} `json:"revision"`
-	} `json:"quality"`
-	Languages []struct {
+	DownloadId   string          `json:"downloadId"`
+	FolderName   string          `json:"folderName"`
+	Path         string          `json:"path"`
+	MovieId      int             `json:"movieId,omitzero"`
+	SeriesId     int             `json:"seriesId,omitzero"`
+	SeasonNumber int             `json:"seasonNumber,omitzero"`
+	EpisodeIds   []int           `json:"episodeIds,omitempty"`
+	Quality      json.RawMessage `json:"quality"`
+	Languages    []struct {
 		Id   int    `json:"id"`
 		Name string `json:"name"`
 	} `json:"languages"`
@@ -140,7 +62,7 @@ type ManualImportRequestFile struct {
 	CustomFormats     []any  `json:"customFormats"`
 	CustomFormatScore int    `json:"customFormatScore"`
 	IndexerFlags      int    `json:"indexerFlags"`
-	ReleaseType       string `json:"releaseType"`
+	ReleaseType       string `json:"releaseType,omitempty"`
 	Rejections        []struct {
 		Reason string `json:"reason"`
 		Type   string `json:"type"`
@@ -152,6 +74,11 @@ type ManualImportRequestSchema struct {
 	Files      []ManualImportRequestFile `json:"files"`
 	ImportMode string                    `json:"importMode"`
 }
+
+// errImportRefused marks a manual import we declined to submit because the arr's
+// own lookup gave us nothing importable. Asking again gives the same answer
+// until the queue item changes, and every lookup makes the arr scan the files.
+var errImportRefused = errors.New("manual import refused")
 
 func (a *Arr) Import(downloadID string) (io.ReadCloser, error) {
 	query := gourl.Values{}
@@ -171,8 +98,17 @@ func (a *Arr) Import(downloadID string) (io.ReadCloser, error) {
 		}
 		return nil, fmt.Errorf("failed to import: manual-import lookup failed: %s", resp.Status)
 	}
-	var files []ManualImportRequestFile
+	if len(data) == 0 {
+		return nil, fmt.Errorf("%w: no files found for download %q", errImportRefused, downloadID)
+	}
+	files := make([]ManualImportRequestFile, 0, len(data))
 	for _, d := range data {
+		if a.Type == Radarr && d.Movie.Id <= 0 {
+			return nil, fmt.Errorf("%w: no movie matched for %q", errImportRefused, d.Path)
+		}
+		if len(d.Quality) == 0 || string(d.Quality) == "null" {
+			return nil, fmt.Errorf("%w: no quality returned for %q", errImportRefused, d.Path)
+		}
 		var episodesIds []int
 		for _, e := range d.Episodes {
 			episodesIds = append(episodesIds, e.Id)
@@ -181,6 +117,7 @@ func (a *Arr) Import(downloadID string) (io.ReadCloser, error) {
 			DownloadId:        downloadID,
 			Path:              d.Path,
 			FolderName:        d.FolderName,
+			MovieId:           d.Movie.Id,
 			SeriesId:          d.Series.Id,
 			SeasonNumber:      d.SeasonNumber,
 			EpisodeIds:        episodesIds,
