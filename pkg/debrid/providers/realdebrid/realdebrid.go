@@ -13,8 +13,6 @@ import (
 	"sync"
 	"time"
 
-	json "github.com/bytedance/sonic"
-
 	"github.com/sirrobot01/decypharr/internal/customerror"
 	"github.com/sirrobot01/decypharr/internal/request"
 	"github.com/sirrobot01/decypharr/internal/utils"
@@ -170,7 +168,7 @@ func (r *RealDebrid) doGet(endpoint string, result any) (*http.Response, error) 
 	defer resp.Body.Close()
 
 	if result != nil && resp.StatusCode >= 200 && resp.StatusCode < 300 && resp.ContentLength != 0 {
-		if err := json.ConfigDefault.NewDecoder(resp.Body).Decode(result); err != nil {
+		if err := request.DecodeJSON(resp, result); err != nil {
 			return resp, err
 		}
 	}
@@ -198,7 +196,7 @@ func (r *RealDebrid) doPostForm(endpoint string, formData map[string]string, res
 	defer resp.Body.Close()
 
 	if result != nil && resp.StatusCode >= 200 && resp.StatusCode < 300 && resp.ContentLength != 0 {
-		if err := json.ConfigDefault.NewDecoder(resp.Body).Decode(result); err != nil {
+		if err := request.DecodeJSON(resp, result); err != nil {
 			return resp, err
 		}
 	}
@@ -228,7 +226,7 @@ func (r *RealDebrid) doPut(endpoint string, body []byte, contentType string, res
 	defer resp.Body.Close()
 
 	if result != nil && resp.StatusCode >= 200 && resp.StatusCode < 300 && resp.ContentLength != 0 {
-		if err := json.ConfigDefault.NewDecoder(resp.Body).Decode(result); err != nil {
+		if err := request.DecodeJSON(resp, result); err != nil {
 			return resp, err
 		}
 	}
@@ -263,7 +261,7 @@ func (r *RealDebrid) doGetWithClient(client *request.Client, fullURL string, que
 	defer resp.Body.Close()
 
 	if result != nil && resp.StatusCode >= 200 && resp.StatusCode < 300 && resp.ContentLength != 0 {
-		if err := json.ConfigDefault.NewDecoder(resp.Body).Decode(result); err != nil {
+		if err := request.DecodeJSON(resp, result); err != nil {
 			return resp, err
 		}
 	}
@@ -292,13 +290,13 @@ func (r *RealDebrid) doPostFormWithClient(ctx context.Context, client *request.C
 
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 		if result != nil && resp.ContentLength != 0 {
-			if err := json.ConfigDefault.NewDecoder(resp.Body).Decode(result); err != nil {
+			if err := request.DecodeJSON(resp, result); err != nil {
 				return resp, err
 			}
 		}
 	} else {
 		if errorResult != nil && resp.ContentLength != 0 {
-			if err := json.ConfigDefault.NewDecoder(resp.Body).Decode(errorResult); err != nil {
+			if err := request.DecodeJSON(resp, errorResult); err != nil {
 				return resp, err
 			}
 		}
@@ -1281,7 +1279,7 @@ func (r *RealDebrid) getTorrents(offset int, limit int, downloadedOnly bool) (in
 	}
 
 	var data []TorrentsResponse
-	if err := json.ConfigDefault.NewDecoder(resp.Body).Decode(&data); err != nil {
+	if err := request.DecodeJSON(resp, &data); err != nil {
 		return 0, torrents, err
 	}
 

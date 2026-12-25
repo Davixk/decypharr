@@ -2,6 +2,7 @@ package manager
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -149,6 +150,10 @@ func TestAnIncompleteListingRemovesNothing(t *testing.T) {
 				m, err := refreshAgainst(t, p, []string{first, second}, replies)
 				if err == nil {
 					t.Error("the refresh reported success on an incomplete listing")
+				}
+				// io.EOF means an empty body, which some callers accept.
+				if strings.Contains(name, "cut") && errors.Is(err, io.EOF) {
+					t.Errorf("a cut listing reads as an empty body: %v", err)
 				}
 				for _, hash := range []string{first, second} {
 					entry, getErr := m.storage.Get(hash)
