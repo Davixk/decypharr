@@ -370,7 +370,7 @@ func (p *RARParser) readAndDecryptRAR5Header(stream *rarReader, key, iv []byte) 
 
 	// Read header size from decrypted data
 	r := bytes.NewReader(firstBlock[4:])
-	headerSize, err := readVInt(r)
+	headerSize, sizeBytes, err := readVIntFromReader(r)
 	if err != nil {
 		return nil, 0, 0, err
 	}
@@ -381,7 +381,8 @@ func (p *RARParser) readAndDecryptRAR5Header(stream *rarReader, key, iv []byte) 
 		return nil, 0, 0, fmt.Errorf("encrypted header size too large: %d", headerSize)
 	}
 
-	totalEncryptedSize := int(headerSize) + 4 // header + CRC
+	// headerSize counts from after its own field.
+	totalEncryptedSize := 4 + sizeBytes + int(headerSize) // CRC + size field + header
 	totalEncryptedSize = ((totalEncryptedSize + crypto.BlockSize - 1) / crypto.BlockSize) * crypto.BlockSize
 
 	if totalEncryptedSize > crypto.BlockSize {
@@ -404,7 +405,7 @@ func (p *RARParser) readAndDecryptRAR5Header(stream *rarReader, key, iv []byte) 
 	r = bytes.NewReader(firstBlock[4:]) // Skip CRC
 
 	// Read header size again
-	headerSize, vintBytes, _, err := readVIntFromReaderWithBytes(r)
+	headerSize, _, err = readVIntFromReader(r)
 	if err != nil {
 		return nil, 0, 0, err
 	}
@@ -419,7 +420,7 @@ func (p *RARParser) readAndDecryptRAR5Header(stream *rarReader, key, iv []byte) 
 		return nil, 0, 0, err
 	}
 
-	bytesConsumed := vintBytes + n + n2
+	bytesConsumed := n + n2 // of headerSize, which leaves out its own field
 
 	// Read extra area size if present
 	if headerFlags&RAR5HeaderFlagExtraArea != 0 {
