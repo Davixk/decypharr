@@ -4,13 +4,16 @@
 set -eu
 cd "$(dirname "$0")"
 : "${RARBIN:?set RARBIN}"
-rm -rf src && mkdir src
+rm -rf src && mkdir -p src/tail
 python3 - <<'PY'
 import random
 r = random.Random(1)
 open("src/movie.mkv", "wb").write(b"\x1a\x45\xdf\xa3" + bytes(r.getrandbits(8) for _ in range(512 * 1024 - 4)))
 open("src/small.mkv", "wb").write(b"\x1a\x45\xdf\xa3" + bytes(r.getrandbits(8) for _ in range(96 * 1024 - 4)))
 open("src/movie.nfo", "w").write("release notes\n" * 40)
+# 14 bytes more than a multiple of the AES block size.
+r = random.Random(2)
+open("src/tail/movie.mkv", "wb").write(b"\x1a\x45\xdf\xa3" + bytes(r.getrandbits(8) for _ in range(30014 - 4)))
 open("src/text.mkv", "wb").write(b"\x1a\x45\xdf\xa3" + b"compressible " * 8000)
 PY
 rar() { docker run --rm --platform linux/amd64 -v "$PWD:/w" -v "$RARBIN:/rb" -w /w debian:12-slim "/rb/$1" "${@:2}" >/dev/null; }
@@ -39,6 +42,12 @@ mk zip-stored;    (cd src && zip -q -0 ../zip-stored/movie.zip small.mkv movie.n
 mk zip-split;     (cd src && zip -q -0 -s 64k ../zip-split/movie.zip movie.mkv)
 mk zip-crypt;     (cd src && zip -q -0 -P secret ../zip-crypt/movie.zip small.mkv)
 mk zip-deflate;   (cd src && zip -q -9 ../zip-deflate/movie.zip movie.nfo)
+
+mk 7z-tail;       (cd src/tail && 7zz a -mx0 ../../7z-tail/movie.7z movie.mkv >/dev/null)
+mk 7z-aes-tail;   (cd src/tail && 7zz a -mx0 -mhe=on -psecret ../../7z-aes-tail/movie.7z movie.mkv >/dev/null)
+mk zip-tail;      (cd src/tail && zip -q -0 ../../zip-tail/movie.zip movie.mkv)
+mk rar5-aes-tail; rar rar/rar a -ep -m0 -v12k -ma5 -psecret rar5-aes-tail/movie.rar src/tail/movie.mkv
+mk rar4-aes-tail; rar r6/rar/rar a -ep -m0 -v12k -ma4 -vn -psecret rar4-aes-tail/movie.rar src/tail/movie.mkv
 
 mk media; cp src/small.mkv media/movie.mkv
 rm -rf src

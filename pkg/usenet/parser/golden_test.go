@@ -112,6 +112,11 @@ var goldenCases = []goldenCase{
 	{dir: "zip-crypt", password: "secret"},
 	{dir: "zip-deflate"},
 	{dir: "media"},
+	{dir: "7z-tail"},
+	{dir: "zip-tail"},
+	{dir: "7z-aes-tail", password: "secret"},
+	{dir: "rar5-aes-tail", password: "secret"},
+	{dir: "rar4-aes-tail", password: "secret"},
 }
 
 // newFixture posts every file of a fixture case to an in-memory backend and
