@@ -426,6 +426,9 @@ const (
 	// reasonRepairNoInfohash: nothing broken on this entry carries an infohash,
 	// so REPAIR has no handle to act on.
 	reasonRepairNoInfohash = "repair_no_infohash"
+	// reasonRepairCancelled: the run's context ended before the re-acquire was
+	// answered. Nothing is known about the entry, so this is not a failure.
+	reasonRepairCancelled = "repair_cancelled"
 
 	// reasonPruneNoBrokenFiles / reasonPrunePartialEntry / reasonPruneNoInfohash
 	// are the three ways pruneEligible declines. reasonPrunePartialEntry is the
@@ -2018,8 +2021,14 @@ func (r *Repair) tryReacquireInfoHash(ctx context.Context, infoHash, entryName s
 		return false
 	}
 
+	err = heal.do(infoHash, func() error { return r.manager.ReinsertEntry(ctx, entry) })
+	if ctxErr := ctx.Err(); ctxErr != nil && errors.Is(err, ctxErr) {
+		attempt.skip = reasonRepairCancelled
+		log.Debug().Err(err).Msg("REPAIR: cancelled before any answer; not counted as an attempt")
+		return false
+	}
 	attempt.attempted = true
-	if err := heal.do(infoHash, func() error { return r.manager.ReinsertEntry(ctx, entry) }); err != nil {
+	if err != nil {
 		// A FAILED repair must be counted and named. As a bare `continue` it
 		// produced reacquired=0 AND repair_failed=0 AND last_repair_at=never,
 		// all at once — a run record in which a failed attempt and no attempt
@@ -2307,6 +2316,11 @@ func brokenFileReasons(h *storage.EntryHealth) []string {
 // (arrDeleteDeadEntry) touches the arr.
 func (r *Repair) actOnDeadEntry(ctx context.Context, run *storage.RepairRun, statsMu *sync.Mutex, name string, h *storage.EntryHealth, actions repairActions, budget *repairDeletionBudget) {
 	if h == nil || h.Status != storage.HealthBroken {
+		return
+	}
+	// 🛑 A CANCELLED RUN DELETES NOTHING. Its REPAIR may have been cut short, so
+	// "still dead" is not established. The entry stays broken and due.
+	if ctx != nil && ctx.Err() != nil {
 		return
 	}
 
