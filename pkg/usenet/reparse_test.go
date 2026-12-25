@@ -1,0 +1,504 @@
+package usenet
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/sirrobot01/decypharr/internal/config"
+	"github.com/sirrobot01/decypharr/internal/testutil/nntpd"
+	"github.com/sirrobot01/decypharr/pkg/storage"
+)
+
+var ebmlMagic = []byte{0x1a, 0x45, 0xdf, 0xa3} // how every MKV starts
+
+// importedPost is a release that was imported over NNTP.
+type importedPost struct {
+	u        *Usenet
+	server   *nntpd.Server
+	id       string
+	document []byte
+}
+
+func importPost(t *testing.T, dir, password string) *importedPost {
+	t.Helper()
+	server, err := nntpd.New(nntpd.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(server.Close)
+	p := &importedPost{server: server}
+	p.document = postDirectory(t, server, filepath.Join("archive", "testdata", dir), password, 10000, false)
+
+	config.Reset()
+	config.SetConfigPath(t.TempDir())
+	t.Cleanup(config.Reset)
+	host, port := server.Addr()
+	cfg := config.Get()
+	cfg.Usenet.DiskBufferPath = filepath.Join(t.TempDir(), "streams")
+	cfg.Usenet.Providers = []config.UsenetProvider{{Host: host, Port: port, MaxConnections: 8}}
+	if p.u, err = New(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = p.u.Close() })
+	nzb, groups, err := p.u.Parse(t.Context(), "Release.nzb", p.document, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.u.Process(t.Context(), nzb, groups); err != nil {
+		t.Fatal(err)
+	}
+	p.id = nzb.ID
+	p.change(t, func(nzb *storage.NZB) { nzb.Status = NZBStatusCompleted })
+	return p
+}
+
+// change rewrites the stored metadata and returns its bytes.
+func (p *importedPost) change(t *testing.T, change func(*storage.NZB)) []byte {
+	t.Helper()
+	nzb, err := p.u.GetNZB(p.id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	change(nzb)
+	p.u.nzbStorage.mu.Lock()
+	defer p.u.nzbStorage.mu.Unlock()
+	if err := p.u.nzbStorage.writeNZBLocked(nzb); err != nil {
+		t.Fatal(err)
+	}
+	p.u.clearNZBHotCaches(p.id)
+	return p.metaLocked(t)
+}
+
+func (p *importedPost) metaLocked(t *testing.T) []byte {
+	t.Helper()
+	data, err := os.ReadFile(p.u.nzbStorage.metaFilePath(p.id))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return data
+}
+
+func (p *importedPost) serve(t *testing.T, name string, size int64) []byte {
+	t.Helper()
+	var out bytes.Buffer
+	if err := p.u.Stream(t.Context(), p.id, name, 0, size-1, &out); err != nil {
+		t.Fatal(err)
+	}
+	return out.Bytes()
+}
+
+func (p *importedPost) reparse(t *testing.T, opts ReparseOptions, wantAction string) *ReparseResult {
+	t.Helper()
+	result, err := p.u.Reparse(t.Context(), p.id, p.document, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Action != wantAction {
+		t.Fatalf("action = %s (reasons %q, error %q, files %+v), want %s", result.Action, result.Reasons, result.Error, result.Files, wantAction)
+	}
+	return result
+}
+
+// storeOldEncryptedMap writes what the previous parser stored for 7z-aes-tail:
+// nothing says that the data is encrypted, and it ends with the file instead of
+// with the AES block.
+func (p *importedPost) storeOldEncryptedMap(t *testing.T) []byte {
+	t.Helper()
+	return p.change(t, func(nzb *storage.NZB) {
+		file := &nzb.Files[0]
+		if !file.IsEncrypted || len(file.Segments) != 4 {
+			t.Fatalf("the fixture imports as %d segments, encrypted = %v", len(file.Segments), file.IsEncrypted)
+		}
+		file.IsEncrypted, file.EncryptionKey, file.EncryptionIV = false, nil, nil
+		last := &file.Segments[len(file.Segments)-1]
+		last.Bytes, last.EndOffset = 46, file.Size-1
+		for i := range file.Segments {
+			file.Segments[i].Group = "movie"
+		}
+	})
+}
+
+func journalFiles(t *testing.T) []string {
+	t.Helper()
+	names, err := filepath.Glob(filepath.Join(reparseJournalDir(), "reparse-nzb-*"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return names
+}
+
+func TestReparseRepairsAnEncryptedEntryInPlace(t *testing.T) {
+	archive, err := os.ReadFile(filepath.Join("archive", "testdata", "7z-tail", "movie.7z"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	const size = 30014
+	plain := archive[32 : 32+size]
+
+	p := importPost(t, "7z-aes-tail", "secret")
+	p.storeOldEncryptedMap(t)
+	// A failure that was concluded from the wrong map.
+	old := p.change(t, func(nzb *storage.NZB) {
+		nzb.Files[0].IsDeleted, nzb.IsBad, nzb.FailMessage = true, true, "unreadable"
+	})
+	before, err := p.u.GetNZB(p.id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	name := before.Files[0].Name
+	key := fsKey(p.id, name)
+
+	// A dry run writes nothing at all.
+	p.u.failedFiles.Store(key, errors.New("scrambled"))
+	journal := NewReparseJournal()
+	commit := func(c ReparseCommit) error { return journal.Append(p.id, c, map[string]int{"size": 1}) }
+	result := p.reparse(t, ReparseOptions{DryRun: true, Commit: commit}, ReparseWouldRepair)
+	if len(result.Files) != 1 || !slices.Equal(result.Files[0].Changes, []string{"encrypted", "segments"}) || !slices.Equal(result.FailedMarks, []string{name}) {
+		t.Errorf("differences = %+v, failed marks %q", result.Files, result.FailedMarks)
+	}
+	if !bytes.Equal(p.metaLocked(t), old) || len(journalFiles(t)) != 0 {
+		t.Fatal("a dry run wrote metadata or a journal")
+	}
+	if _, failed := p.u.failedFiles.Load(key); !failed {
+		t.Error("a dry run cleared the failure in memory")
+	}
+
+	p.reparse(t, ReparseOptions{Commit: commit}, ReparseRepaired)
+	after, err := p.u.GetNZB(p.id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after.ID != before.ID || after.Name != before.Name || after.Files[0].Name != name || after.TotalSize != size {
+		t.Errorf("the identity changed: %+v", after)
+	}
+	if after.Files[0].IsDeleted || after.IsBad || after.FailMessage != "" {
+		t.Error("the failure is still recorded")
+	}
+	if _, failed := p.u.failedFiles.Load(key); failed {
+		t.Error("the failure is still in memory")
+	}
+	served := p.serve(t, name, size)
+	if !bytes.HasPrefix(served, ebmlMagic) {
+		t.Errorf("served %x..., want the magic of an MKV", served[:8])
+	}
+	if !bytes.Equal(served, plain) {
+		t.Error("the served bytes are not the plain file")
+	}
+	p.reparse(t, ReparseOptions{Commit: commit}, ReparseUnchanged)
+
+	// Undo.
+	written := p.metaLocked(t)
+	journalName, records, err := journal.Close()
+	if err != nil || records != 1 {
+		t.Fatalf("journal has %d records, %v", records, err)
+	}
+	info, err := os.Stat(filepath.Join(reparseJournalDir(), journalName))
+	if err != nil || info.Mode().Perm() != 0o600 {
+		t.Errorf("journal mode = %v, %v; it holds passwords", info.Mode(), err)
+	}
+	var record ReparseJournalRecord
+	if err := ReadReparseJournal(journalName, func(r ReparseJournalRecord) error { record = r; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if record.NZOID != p.id || !bytes.Equal(record.Meta, old) || string(record.Entry) != `{"size":1}` {
+		t.Fatalf("the record is not the old metadata: %+v", record)
+	}
+	if restored, err := p.u.RestoreReparsed(record, false, true); err != nil || !restored || !bytes.Equal(p.metaLocked(t), written) {
+		t.Fatalf("dry restore = %v, %v, or it wrote", restored, err)
+	}
+	// Written again since the repair: only force may overwrite that.
+	p.change(t, func(nzb *storage.NZB) { nzb.Files[0].IsDeleted = true })
+	if _, err := p.u.RestoreReparsed(record, false, false); !errors.Is(err, ErrReparseFenced) {
+		t.Fatalf("restore over newer metadata = %v, want ErrReparseFenced", err)
+	}
+	if restored, err := p.u.RestoreReparsed(record, true, false); err != nil || !restored {
+		t.Fatalf("forced restore = %v, %v", restored, err)
+	}
+	if !bytes.Equal(p.metaLocked(t), old) {
+		t.Error("the restore is not byte for byte")
+	}
+	if restored, err := p.u.RestoreReparsed(record, false, false); err != nil || restored {
+		t.Errorf("second restore = %v, %v, want nothing to do", restored, err)
+	}
+	if err := p.u.nzbStorage.DeleteNZB(p.id); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.u.RestoreReparsed(record, true, false); !errors.Is(err, ErrNZBNotFound) {
+		t.Errorf("restore of a deleted NZB = %v, want ErrNZBNotFound", err)
+	}
+}
+
+// A reader that is already open must not go on with the old map.
+func TestReparseReplacesOpenReaders(t *testing.T) {
+	p := importPost(t, "7z-aes-tail", "secret")
+	p.storeOldEncryptedMap(t)
+	const size = 30014
+	if served := p.serve(t, "Release.mkv", size); bytes.HasPrefix(served, ebmlMagic) {
+		t.Fatal("the old map serves plain bytes; it proves nothing")
+	}
+	p.reparse(t, ReparseOptions{}, ReparseRepaired)
+	if served := p.serve(t, "Release.mkv", size); !bytes.HasPrefix(served, ebmlMagic) {
+		t.Errorf("served %x... after the repair, want the magic of an MKV", served[:8])
+	}
+}
+
+// The volumes of this map are in the wrong order. The articles are the same.
+func TestReparseRepairsVolumeOrder(t *testing.T) {
+	p := importPost(t, "rar5-multi", "")
+	var name string
+	var size int64
+	p.change(t, func(nzb *storage.NZB) {
+		i := slices.IndexFunc(nzb.Files, func(f storage.NZBFile) bool { return f.InternalPath == "movie.mkv" })
+		file := &nzb.Files[i]
+		name, size = file.Name, file.Size
+		// Two volumes of the same length trade places.
+		for j := range file.Segments {
+			for k := len(file.Segments) - 1; k > j; k-- {
+				a, b := &file.Segments[j], &file.Segments[k]
+				if a.Bytes == b.Bytes && a.SegmentDataStart == b.SegmentDataStart {
+					a.MessageID, b.MessageID = b.MessageID, a.MessageID
+					return
+				}
+			}
+		}
+		t.Fatal("no two segments to swap")
+	})
+	hash := func() string {
+		sum := sha256.Sum256(p.serve(t, name, size))
+		return hex.EncodeToString(sum[:])
+	}
+	want := goldenHash(t, "rar5-multi", "movie.mkv")
+	if hash() == want {
+		t.Fatal("the wrong order serves the right bytes; it proves nothing")
+	}
+	result := p.reparse(t, ReparseOptions{DryRun: true}, ReparseWouldRepair)
+	if ids := result.MessageIDs; ids.Added != 0 || ids.Missing != 0 || ids.Stored != ids.Parsed || len(result.Files) != 1 || !slices.Equal(result.Files[0].Changes, []string{"segments"}) {
+		t.Errorf("message IDs %+v, files %+v", ids, result.Files)
+	}
+	p.reparse(t, ReparseOptions{}, ReparseRepaired)
+	if got := hash(); got != want {
+		t.Errorf("served hash %s, want %s", got, want)
+	}
+}
+
+func TestReparseRefusesADifferentPost(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		change         func(*storage.NZBFile)
+		added, missing int
+	}{
+		{"one ID swapped", func(f *storage.NZBFile) { f.Segments[2].MessageID = "other@post" }, 1, 1},
+		{"one ID more in the new parse", func(f *storage.NZBFile) { f.Segments[2].MessageID = f.Segments[1].MessageID }, 1, 0},
+		{"one ID less in the new parse", func(f *storage.NZBFile) {
+			f.Segments = append(f.Segments, storage.NZBSegment{Number: 5, MessageID: "extra@post", Bytes: 1, StartOffset: f.Size, EndOffset: f.Size})
+		}, 0, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := importPost(t, "7z-aes-tail", "secret")
+			old := p.change(t, func(nzb *storage.NZB) { tc.change(&nzb.Files[0]) })
+			commit := func(ReparseCommit) error { t.Error("something was committed"); return nil }
+			for _, opts := range []ReparseOptions{{DryRun: true}, {Commit: commit}, {Force: true, Commit: commit}} {
+				result := p.reparse(t, opts, ReparseConflict)
+				if len(result.Reasons) != 1 || result.Reasons[0] != "different post (message-ids differ)" {
+					t.Errorf("reasons = %q", result.Reasons)
+				}
+				if ids := result.MessageIDs; ids.Added != tc.added || ids.Missing != tc.missing {
+					t.Errorf("message IDs = %+v, want %d added and %d missing", ids, tc.added, tc.missing)
+				}
+			}
+			if !bytes.Equal(p.metaLocked(t), old) {
+				t.Fatal("a conflict was written")
+			}
+			p.reparse(t, ReparseOptions{AllowDifferentPost: true}, ReparseRepaired)
+		})
+	}
+}
+
+func TestReparseRefusesToChangeNames(t *testing.T) {
+	for _, tc := range []struct {
+		name, reason string
+		change       func(*storage.NZB)
+	}{
+		{"rename", `would rename "Old.Name.mkv" to "Release.mkv"`, func(nzb *storage.NZB) { nzb.Files[0].Name = "Old.Name.mkv" }},
+		// Both files use the same articles, so only the names can object.
+		{"remove", `would remove "Extra.mkv"`, func(nzb *storage.NZB) {
+			extra := nzb.Files[0]
+			extra.Name, extra.InternalPath = "Extra.mkv", "extra.mkv"
+			nzb.Files = append(nzb.Files, extra)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := importPost(t, "7z-aes-tail", "secret")
+			old := p.change(t, tc.change)
+			for _, opts := range []ReparseOptions{{DryRun: true}, {}, {AllowDifferentPost: true}} {
+				if result := p.reparse(t, opts, ReparseConflict); !slices.Equal(result.Reasons, []string{tc.reason}) {
+					t.Errorf("reasons = %q, want %q", result.Reasons, tc.reason)
+				}
+			}
+			if !bytes.Equal(p.metaLocked(t), old) {
+				t.Fatal("a conflict was written")
+			}
+			if result := p.reparse(t, ReparseOptions{Force: true}, ReparseRepaired); !result.Renamed {
+				t.Error("the change of names is not reported to the caller")
+			}
+			nzb, err := p.u.GetNZB(p.id)
+			if err != nil || len(nzb.Files) != 1 || nzb.Files[0].Name != "Release.mkv" {
+				t.Errorf("after force: %+v, %v", nzb.Files, err)
+			}
+		})
+	}
+}
+
+// A file the stored map lacks is new, and so are its articles.
+func TestReparseReportsAnAddedFile(t *testing.T) {
+	file := func(name string, ids ...string) storage.NZBFile {
+		f := storage.NZBFile{Name: name, InternalPath: name}
+		for _, id := range ids {
+			f.Segments = append(f.Segments, storage.NZBSegment{MessageID: id})
+		}
+		return f
+	}
+	stored := &storage.NZB{Files: []storage.NZBFile{file("a.mkv", "1")}}
+	parsed := &storage.NZB{Files: []storage.NZBFile{file("b.mkv", "2"), file("a.mkv", "1")}}
+	var result ReparseResult
+	if conflicts := compareReparsed(stored, parsed, &result); !slices.Equal(conflicts, []string{`would add "b.mkv"`}) {
+		t.Errorf("conflicts = %q", conflicts)
+	}
+	if len(result.Files) != 1 || result.Changed[0] || !result.Changed[1] || parsed.Files[0].Name != "a.mkv" {
+		t.Errorf("files %+v, changed %v, order %q", result.Files, result.Changed, parsed.FileIDs())
+	}
+}
+
+// Files of a pack that share a name are told apart by their position, so a parser
+// that lists them in another order must not exchange them.
+func TestReparseKeepsFilesWithTheSameName(t *testing.T) {
+	file := func(path, id string, size int64) storage.NZBFile {
+		return storage.NZBFile{Name: "movie.mkv", InternalPath: path, Size: size, Segments: []storage.NZBSegment{{MessageID: id, Bytes: size}}}
+	}
+	for _, paths := range [][2]string{{"", ""}, {"one/movie.mkv", "two/movie.mkv"}} {
+		stored := &storage.NZB{Files: []storage.NZBFile{file(paths[0], "a", 1), file(paths[1], "b", 2)}}
+		parsed := &storage.NZB{Files: []storage.NZBFile{file(paths[1], "<b>", 2), file(paths[0], "<a>", 1)}}
+		var result ReparseResult
+		if conflicts := compareReparsed(stored, parsed, &result); len(conflicts) != 0 || len(result.Files) != 0 {
+			t.Errorf("conflicts %q, files %+v, want no difference", conflicts, result.Files)
+		}
+		if parsed.Files[0].Size != 1 || parsed.Files[1].Size != 2 {
+			t.Error("the files traded places")
+		}
+	}
+}
+
+func TestReparseSources(t *testing.T) {
+	p := importPost(t, "7z-aes-tail", "secret")
+	old := p.storeOldEncryptedMap(t)
+	document := p.document
+	p.document = nil
+	p.reparse(t, ReparseOptions{}, ReparseNoSource)
+
+	// Such names were also used for empty marker files.
+	source := filepath.Join(p.u.metadataDir, "Release.nzb")
+	if err := os.WriteFile(source, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	p.reparse(t, ReparseOptions{}, ReparseNoSource)
+
+	p.document = []byte("not an NZB")
+	p.reparse(t, ReparseOptions{}, ReparseParseError)
+	if !bytes.Equal(p.metaLocked(t), old) {
+		t.Fatal("metadata was written without a parse")
+	}
+
+	p.document = nil
+	if err := os.WriteFile(source, document, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if result := p.reparse(t, ReparseOptions{}, ReparseRepaired); result.Source != "Release.nzb" {
+		t.Errorf("source = %q", result.Source)
+	}
+}
+
+// The password can have come with the original import instead of in the NZB.
+func TestReparseUsesTheStoredPassword(t *testing.T) {
+	p := importPost(t, "7z-aes-tail", "secret")
+	p.storeOldEncryptedMap(t)
+	p.document = bytes.Replace(p.document, []byte(`<meta type="password">secret</meta>`), nil, 1)
+	p.reparse(t, ReparseOptions{}, ReparseRepaired)
+	if served := p.serve(t, "Release.mkv", 30014); !bytes.HasPrefix(served, ebmlMagic) {
+		t.Errorf("served %x..., want the magic of an MKV", served[:8])
+	}
+}
+
+func TestReparseLeavesUnfinishedImportsAlone(t *testing.T) {
+	p := importPost(t, "7z-aes-tail", "secret")
+	p.storeOldEncryptedMap(t)
+	for _, status := range []string{NZBStatusPending, NZBStatusParsing, NZBStatusDownloading} {
+		old := p.change(t, func(nzb *storage.NZB) { nzb.Status = status })
+		result := p.reparse(t, ReparseOptions{Force: true, AllowDifferentPost: true}, ReparseConflict)
+		if len(result.Reasons) != 1 || !strings.Contains(result.Reasons[0], "not finished") || !bytes.Equal(p.metaLocked(t), old) {
+			t.Errorf("status %s: reasons %q, or the metadata changed", status, result.Reasons)
+		}
+	}
+}
+
+// Providers that do not answer say nothing about the entry.
+func TestReparseReportsAnOutageAsRetryable(t *testing.T) {
+	p := importPost(t, "7z-aes-tail", "secret")
+	old := p.storeOldEncryptedMap(t)
+	p.server.Close()
+	// Its articles were not read before, so none of them is cached.
+	p.document = bytes.ReplaceAll(p.document, []byte("@serve"), []byte("@later"))
+	if result := p.reparse(t, ReparseOptions{}, ReparseParseError); !result.Retryable || result.Error == "" {
+		t.Errorf("retryable = %v, error %q", result.Retryable, result.Error)
+	}
+	if !bytes.Equal(p.metaLocked(t), old) {
+		t.Error("metadata was written without a parse")
+	}
+}
+
+// Without a journal record there is no way back, so nothing may be written.
+func TestReparseNeedsItsJournalRecord(t *testing.T) {
+	p := importPost(t, "7z-aes-tail", "secret")
+	old := p.storeOldEncryptedMap(t)
+	full := errors.New("disk full")
+	_, err := p.u.Reparse(t.Context(), p.id, p.document, ReparseOptions{Commit: func(ReparseCommit) error {
+		if !bytes.Equal(p.metaLocked(t), old) {
+			t.Error("the metadata was replaced before it was journaled")
+		}
+		return full
+	}})
+	if !errors.Is(err, full) || !bytes.Equal(p.metaLocked(t), old) {
+		t.Errorf("err = %v, or the metadata was written", err)
+	}
+}
+
+func TestReparseJournalNames(t *testing.T) {
+	config.Reset()
+	config.SetConfigPath(t.TempDir())
+	t.Cleanup(config.Reset)
+	if err := os.MkdirAll(reparseJournalDir(), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(t.TempDir(), "elsewhere")
+	if err := os.WriteFile(target, []byte("{}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, filepath.Join(reparseJournalDir(), "reparse-nzb-link.jsonl")); err != nil {
+		t.Fatal(err)
+	}
+	read := func(ReparseJournalRecord) error { t.Error("a record was read"); return nil }
+	for _, name := range []string{"", "other.jsonl", "../reparse-nzb-1.jsonl", "reparse-nzb-/../../x.jsonl", target, "reparse-nzb-link.jsonl"} {
+		if err := ReadReparseJournal(name, read); !errors.Is(err, ErrInvalidReparseJournal) {
+			t.Errorf("%q: %v, want ErrInvalidReparseJournal", name, err)
+		}
+	}
+	if err := ReadReparseJournal("reparse-nzb-gone.jsonl", read); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("missing journal: %v", err)
+	}
+}

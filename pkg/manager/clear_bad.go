@@ -182,20 +182,7 @@ func (m *Manager) clearBadOne(hash string, dryRun bool) ClearBadResult {
 		return result
 	}
 
-	unmark := func(entry *storage.Entry) (bool, error) {
-		if !entry.Bad {
-			return false, nil
-		}
-		entry.Bad = false
-		// A usenet read failure also stamps a finished download as errored. Left
-		// behind without Bad, that reads as a failed download to retry.
-		if entry.IsNZB() && entry.IsComplete && entry.State == storage.EntryStateError {
-			entry.State = storage.EntryStatePausedUP
-			entry.Status = debridTypes.TorrentStatusDownloaded
-			entry.LastError = ""
-		}
-		return true, nil
-	}
+	unmark := func(entry *storage.Entry) (bool, error) { return unmarkBad(entry), nil }
 	if main != nil && main.Bad {
 		if _, _, err := m.storage.MutateEntryIfPresent(hash, unmark); err != nil {
 			result.Action, result.Error = ClearBadError, fmt.Sprintf("clear main row: %v", err)
@@ -224,4 +211,21 @@ func (m *Manager) clearBadOne(hash string, dryRun bool) ClearBadResult {
 		Interface("usenet", result.Usenet).
 		Msg("Cleared Bad by operator request; the next sweep re-probes the entry")
 	return result
+}
+
+// unmarkBad withdraws the Bad flag of an entry and what came with it. It reports
+// whether the entry changed.
+func unmarkBad(entry *storage.Entry) bool {
+	if !entry.Bad {
+		return false
+	}
+	entry.Bad = false
+	// A usenet read failure also stamps a finished download as errored. Left
+	// behind without Bad, that reads as a failed download to retry.
+	if entry.IsNZB() && entry.IsComplete && entry.State == storage.EntryStateError {
+		entry.State = storage.EntryStatePausedUP
+		entry.Status = debridTypes.TorrentStatusDownloaded
+		entry.LastError = ""
+	}
+	return true
 }

@@ -61,6 +61,8 @@ func TestPlacementRoutesResolveToTheirOwnPatterns(t *testing.T) {
 		{"POST", "/api/torrents/abc123/switch", "/api/torrents/{hash}/switch"},
 		{"GET", "/api/migrations/job-1", "/api/migrations/{id}"},
 		{"POST", "/api/maintenance/clear-bad", "/api/maintenance/clear-bad"},
+		{"POST", "/api/maintenance/reparse-nzb", "/api/maintenance/reparse-nzb"},
+		{"POST", "/api/maintenance/reparse-nzb/restore", "/api/maintenance/reparse-nzb/restore"},
 		// The whole-entry delete is still where it was, and still distinct.
 		{"DELETE", "/api/torrents/radarr/abc123", "/api/torrents/{category}/{hash}"},
 	}

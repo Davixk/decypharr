@@ -138,6 +138,7 @@ type Manager struct {
 	jobQueue       *JobQueue
 	nzbSyncMu      sync.Mutex
 	nzbAdmissionMu sync.Mutex
+	reparseMu      sync.Mutex // One ReparseNZBs or RestoreReparsedNZBs at a time
 
 	// processSem bounds concurrent heavy NZB Process/availability passes so
 	// their combined connection demand never oversubscribes the provider pool.

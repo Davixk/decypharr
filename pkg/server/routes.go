@@ -114,6 +114,10 @@ func (s *Server) WebRoutes() http.Handler {
 			// Operator maintenance. Clears Bad on an EXPLICIT infohash list only
 			// (no "clear all"); dry_run defaults to true. See api_maintenance.go.
 			r.Post("/maintenance/clear-bad", s.handleClearBad)
+			// Repairs the file maps of EXPLICITLY listed usenet entries in place,
+			// from an uploaded NZB or one still on disk. dry_run defaults to true.
+			r.Post("/maintenance/reparse-nzb", s.handleReparseNZB)
+			r.Post("/maintenance/reparse-nzb/restore", s.handleRestoreReparsedNZB)
 
 			// Browse - WebDAV-style hierarchical file browser
 			r.Route("/browse", func(r chi.Router) {

@@ -252,8 +252,13 @@ func (s *NZBStorage) writeNZBLocked(nzb *storage.NZB) error {
 	if err != nil {
 		return fmt.Errorf("failed to encode NZB: %w", err)
 	}
+	return s.writeMetaLocked(nzb.ID, data)
+}
 
-	path := s.metaFilePath(nzb.ID)
+// writeMetaLocked atomically writes encoded metadata exactly as given.
+// Caller must hold s.mu.
+func (s *NZBStorage) writeMetaLocked(id string, data []byte) error {
+	path := s.metaFilePath(id)
 	var oldSize int64
 	alreadyExists := false
 	if info, statErr := os.Stat(path); statErr == nil {
