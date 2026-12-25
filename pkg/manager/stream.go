@@ -7,12 +7,14 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 
+	"github.com/puzpuzpuz/xsync/v4"
 	"github.com/sirrobot01/decypharr/internal/config"
 	"github.com/sirrobot01/decypharr/internal/customerror"
 	"github.com/sirrobot01/decypharr/internal/nntp"
@@ -46,39 +48,72 @@ type ActiveStream struct {
 	LastActive int64  `json:"last_active"` // Last activity timestamp (for observability)
 	Debrid     string `json:"debrid,omitempty"`
 	Client     string `json:"client,omitempty"` // Client identifier (User-Agent for WebDAV, "DFS" for DFS)
+
+	infohash string
+	readers  int
 }
 
 // === Active Streams Tracking ===
 
-// registerStream registers an active stream for observability.
-// Returns the stream ID so the caller can remove it when streaming completes.
-func (m *Manager) registerStream(entryName, fileName string, fileSize int64, source, debrid, client string) string {
-	// Use deterministic ID to ensure a single entry per file
-	streamID := entryName + ":" + fileName
+// registerStream registers one reader of a file for observability. Several can
+// read the same file at once; they share one entry. It returns the key that
+// unregisterStream takes.
+func (m *Manager) registerStream(infohash, entryName, fileName string, fileSize int64, source, debrid, client string) string {
+	key := infohash + ":" + fileName
 	now := utils.NowUnix()
-
-	stream := &ActiveStream{
-		ID:         streamID,
-		EntryName:  entryName,
-		FileName:   fileName,
-		FileSize:   fileSize,
-		Source:     source,
-		StartedAt:  now,
-		LastActive: now,
-		Debrid:     debrid,
-		Client:     client,
-	}
-
-	m.activeStreams.Store(streamID, stream)
-	return streamID
+	m.activeStreams.Compute(key, func(current *ActiveStream, loaded bool) (*ActiveStream, xsync.ComputeOp) {
+		stream := &ActiveStream{
+			// Use deterministic ID to ensure a single entry per file
+			ID:         entryName + ":" + fileName,
+			EntryName:  entryName,
+			FileName:   fileName,
+			FileSize:   fileSize,
+			Source:     source,
+			StartedAt:  now,
+			LastActive: now,
+			Debrid:     debrid,
+			Client:     client,
+			infohash:   infohash,
+			readers:    1,
+		}
+		if loaded {
+			stream.StartedAt = current.StartedAt
+			stream.readers += current.readers
+		}
+		return stream, xsync.UpdateOp
+	})
+	return key
 }
 
-// unregisterStream removes an active stream entry if it exists.
-func (m *Manager) unregisterStream(streamID string) {
-	if streamID == "" {
+// unregisterStream removes one reader, and the entry with the last one.
+func (m *Manager) unregisterStream(key string) {
+	if key == "" {
 		return
 	}
-	m.activeStreams.Delete(streamID)
+	m.activeStreams.Compute(key, func(current *ActiveStream, loaded bool) (*ActiveStream, xsync.ComputeOp) {
+		if !loaded || current.readers <= 1 {
+			return nil, xsync.DeleteOp
+		}
+		remaining := *current
+		remaining.readers--
+		return &remaining, xsync.UpdateOp
+	})
+}
+
+// activeStreamFiles returns the files of an entry that are being read.
+func (m *Manager) activeStreamFiles(infohash string) []string {
+	var files []string
+	if m.activeStreams == nil {
+		return nil
+	}
+	m.activeStreams.Range(func(_ string, stream *ActiveStream) bool {
+		if stream.infohash == infohash {
+			files = append(files, stream.FileName)
+		}
+		return true
+	})
+	slices.Sort(files)
+	return files
 }
 
 // GetActiveStreams returns all currently active streams.
@@ -477,7 +512,7 @@ func (m *Manager) TrackStream(entry *storage.Entry, filename, client string) str
 		debrid = entry.ActiveProvider
 	}
 
-	return m.registerStream(entry.Name, filename, file.Size, source, debrid, client)
+	return m.registerStream(entry.InfoHash, entry.Name, filename, file.Size, source, debrid, client)
 }
 
 // UntrackStream removes a previously-registered active stream if the ID is non-empty.

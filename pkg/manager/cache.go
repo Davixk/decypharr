@@ -1,7 +1,9 @@
 package manager
 
 import (
+	"strconv"
 	"strings"
+	"sync/atomic"
 
 	"github.com/puzpuzpuz/xsync/v4"
 	"golang.org/x/sync/singleflight"
@@ -24,6 +26,9 @@ type EntryCache struct {
 	manager    *Manager
 	entries    *xsync.Map[string, EntryCacheItem]
 	refreshing singleflight.Group
+	// generation counts the calls of Refresh. A listing that was computed from
+	// what was stored before one of them must neither be kept nor shared after it.
+	generation atomic.Uint64
 }
 
 func NewEntryCache(manager *Manager) *EntryCache {
@@ -36,14 +41,20 @@ func NewEntryCache(manager *Manager) *EntryCache {
 func (e *EntryCache) Get(name string) (*FileInfo, []FileInfo) {
 	item, ok := e.entries.Load(name)
 	if !ok {
-		item = e.refreshEntry(name)
+		item = e.refreshEntry(name, e._refreshEntry)
 	}
 	return item.current, item.children
 }
 
-func (e *EntryCache) refreshEntry(name string) EntryCacheItem {
-	result, _, _ := e.refreshing.Do(name, func() (any, error) {
-		return e._refreshEntry(name), nil
+// refreshEntry computes an entry's listing once for all concurrent callers.
+func (e *EntryCache) refreshEntry(name string, compute func(name string) EntryCacheItem) EntryCacheItem {
+	generation := e.generation.Load()
+	result, _, _ := e.refreshing.Do(strconv.FormatUint(generation, 10)+":"+name, func() (any, error) {
+		item := compute(name)
+		if e.generation.Load() != generation {
+			e.entries.Delete(name)
+		}
+		return item, nil
 	})
 	return result.(EntryCacheItem)
 }
@@ -110,6 +121,7 @@ func (e *EntryCache) store(name string, item EntryCacheItem) EntryCacheItem {
 // Refresh triggers a cache refresh with debouncing.
 // If called multiple times rapidly, only one refresh will occur.
 func (e *EntryCache) Refresh() {
+	e.generation.Add(1)
 	e.entries.Delete(EntryAllFolder)
 	e.entries.Delete(EntryBadFolder)
 	e.entries.Delete(EntryTorrentFolder)

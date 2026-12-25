@@ -836,6 +836,7 @@ func preserveDurableNZBFileState(authoritative, durable *storage.File) {
 	if !durable.AddedOn.IsZero() {
 		authoritative.AddedOn = durable.AddedOn
 	}
+	authoritative.ModifiedAt = durable.ModifiedAt
 	if durable.ByteRange == nil {
 		authoritative.ByteRange = nil
 	} else {
@@ -979,6 +980,7 @@ func mergeWorkflowSnapshot(current, incoming *storage.Entry) {
 				merged := *workflowFile
 				merged.Size = durable.Size
 				merged.Deleted = merged.Deleted || durable.Deleted
+				merged.ModifiedAt = durable.ModifiedAt
 				current.Files[name] = &merged
 			} else {
 				preserved := *durable

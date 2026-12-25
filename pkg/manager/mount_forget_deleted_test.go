@@ -47,6 +47,8 @@ func (f *forgetRecorder) Refresh(dirs []string) error {
 	return nil
 }
 
+func (f *forgetRecorder) RefreshContents([]string) (int, error) { return 0, nil }
+
 func (f *forgetRecorder) ForgetPath(path string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()

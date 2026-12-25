@@ -59,6 +59,13 @@ func (m *Manager) ForgetPath(path string) error {
 	return m.client.Forget(context.Background(), path, "")
 }
 
+// RefreshContents makes rclone re-read the folders. It then sees the new size and
+// modification time of a changed file, and drops what it cached of the file when
+// that is opened next. Forgetting the folder is not enough for that.
+func (m *Manager) RefreshContents(folders []string) (int, error) {
+	return 0, m.client.RefreshDirs(context.Background(), folders, "")
+}
+
 func (m *Manager) IsReady() bool {
 	return true
 }

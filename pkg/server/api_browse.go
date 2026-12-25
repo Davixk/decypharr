@@ -365,9 +365,13 @@ func (s *Server) handleDownloadFile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	etag := fmt.Sprintf("\"%x-%x\"", entry.AddedOn.Unix(), file.Size)
+	modTime := entry.AddedOn
+	if file.ModifiedAt.After(modTime) {
+		modTime = file.ModifiedAt
+	}
+	etag := fmt.Sprintf("\"%x-%x\"", modTime.Unix(), file.Size)
 	w.Header().Set("ETag", etag)
-	w.Header().Set("Last-Modified", entry.AddedOn.UTC().Format(http.TimeFormat))
+	w.Header().Set("Last-Modified", modTime.UTC().Format(http.TimeFormat))
 
 	w.Header().Set("Content-Type", utils.GetContentType(file.Name))
 	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=\"%s\"", file.Name))

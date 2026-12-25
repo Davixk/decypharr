@@ -35,6 +35,8 @@ func (c *countingMountManager) Refresh([]string) error {
 	return nil
 }
 
+func (c *countingMountManager) RefreshContents([]string) (int, error) { return 0, nil }
+
 func (c *countingMountManager) ForgetPath(path string) error {
 	c.forgotten.Add(1)
 	c.lastForgotten.Store(path)
