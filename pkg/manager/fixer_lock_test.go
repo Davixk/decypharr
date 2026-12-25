@@ -119,7 +119,7 @@ func TestInconclusiveReinsertionDoesNotCondemnTheEntry(t *testing.T) {
 	// order. Name the one provider this test cares about.
 	m.fixer.providerOrder = []string{"target"}
 
-	result, err := m.fixer.FixTorrent(context.Background(), snapshot, false)
+	result, err := m.fixer.FixTorrent(context.Background(), snapshot)
 	if err == nil || result == nil || result.Success {
 		t.Fatalf("FixTorrent = (%+v, %v), want a failed repair", result, err)
 	}

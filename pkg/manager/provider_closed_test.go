@@ -283,11 +283,11 @@ func TestReinsertionNeverTargetsAClosedProvider(t *testing.T) {
 
 	// The entry's CURRENT active provider is the closed one: re-inserting
 	// there first is exactly the traffic that kept growing it.
-	if order := m.fixer.buildAttemptOrder(snapshot, false); strings.Join(order, ",") != "rd" {
+	if order := m.fixer.buildAttemptOrder(snapshot, nil); strings.Join(order, ",") != "rd" {
 		t.Fatalf("attempt order = %v, want [rd]", order)
 	}
 
-	res, err := m.fixer.FixTorrent(context.Background(), snapshot, false)
+	res, err := m.fixer.FixTorrent(context.Background(), snapshot)
 	if err != nil || res == nil || !res.Success || res.NewDebrid != "rd" {
 		t.Fatalf("FixTorrent = (%+v, %v), want success on rd", res, err)
 	}
@@ -419,7 +419,7 @@ func TestRepairActivatesAnExistingCopyOnAClosedProvider(t *testing.T) {
 	m.clients.Store("ad", &lifecycleDebridClient{name: "ad", submit: adSubmit})
 	m.clients.Store("rd", &lifecycleDebridClient{name: "rd", submit: rdSubmit})
 
-	res, err := m.fixer.FixTorrent(context.Background(), snapshot, false)
+	res, err := m.fixer.FixTorrent(context.Background(), snapshot)
 	if err != nil || res == nil || !res.Success || res.NewDebrid != "ad" {
 		t.Fatalf("FixTorrent = (%+v, %v), want success by activating the existing ad copy", res, err)
 	}
@@ -443,13 +443,13 @@ func TestAttemptOrderAdmitsAClosedProviderOnlyForActivation(t *testing.T) {
 	// rd: open -> in.
 	entry := lifecycleEntry(strings.Repeat("5", 40), "ad", "ad-old")
 	withPlacement(entry, "target", "target-copy", debridTypes.TorrentStatusDownloading)
-	if order := m.fixer.buildAttemptOrder(entry, false); strings.Join(order, ",") != "rd" {
+	if order := m.fixer.buildAttemptOrder(entry, nil); strings.Join(order, ",") != "rd" {
 		t.Fatalf("attempt order = %v, want [rd]", order)
 	}
 
 	// target's copy completes -> now activatable, so it is in.
 	entry.Providers["target"].Status = debridTypes.TorrentStatusDownloaded
-	if order := m.fixer.buildAttemptOrder(entry, false); strings.Join(order, ",") != "target,rd" {
+	if order := m.fixer.buildAttemptOrder(entry, nil); strings.Join(order, ",") != "target,rd" {
 		t.Fatalf("attempt order = %v, want [target rd]", order)
 	}
 }
@@ -506,7 +506,7 @@ func TestClosedActiveProviderNeverCountsAsConfirmedGone(t *testing.T) {
 	m.clients.Store("ad", &lifecycleDebridClient{name: "ad", submit: adSubmit})
 	m.clients.Store("rd", &lifecycleDebridClient{name: "rd", submit: goneSubmit()})
 
-	res, err := m.fixer.FixTorrent(context.Background(), snapshot, false)
+	res, err := m.fixer.FixTorrent(context.Background(), snapshot)
 
 	assertNotCondemned(t, m, hash, res, err, "ad")
 	if n := adSubmits(); n != 0 {
@@ -538,7 +538,7 @@ func TestClosedProviderWithoutACopyNeverCountsAsConfirmedGone(t *testing.T) {
 			m.clients.Store("ad", &lifecycleDebridClient{name: "ad"})
 			m.clients.Store("rd", &lifecycleDebridClient{name: "rd", submit: answer})
 
-			res, err := m.fixer.FixTorrent(context.Background(), snapshot, false)
+			res, err := m.fixer.FixTorrent(context.Background(), snapshot)
 
 			assertNotCondemned(t, m, hash, res, err, "ad")
 		})
@@ -569,7 +569,7 @@ func TestEveryConfiguredProviderConfirmingStillCondemns(t *testing.T) {
 			m.clients.Store("ad", &lifecycleDebridClient{name: "ad", submit: goneSubmit()})
 			m.clients.Store("rd", &lifecycleDebridClient{name: "rd", submit: goneSubmit()})
 
-			if res, err := m.fixer.FixTorrent(context.Background(), snapshot, false); err == nil || res.Success {
+			if res, err := m.fixer.FixTorrent(context.Background(), snapshot); err == nil || res.Success {
 				t.Fatalf("FixTorrent = (%+v, %v), want a failed repair", res, err)
 			}
 			current, _ := m.storage.Get(hash)

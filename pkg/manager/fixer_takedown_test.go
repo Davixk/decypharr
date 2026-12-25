@@ -40,7 +40,7 @@ func TestAnsweredTransientAcrossEveryDebridLeavesNoDurableDamage(t *testing.T) {
 	m.fixer.providerOrder = []string{"alpha", "beta"}
 
 	for cycle := 1; cycle <= 5; cycle++ {
-		result, err := m.fixer.FixTorrent(context.Background(), snapshot, false)
+		result, err := m.fixer.FixTorrent(context.Background(), snapshot)
 		if err == nil || result == nil || result.Success {
 			t.Fatalf("cycle %d: FixTorrent = (%+v, %v), want a failed repair", cycle, result, err)
 		}
@@ -86,7 +86,7 @@ func TestConfirmedTakedownCondemnsTheEntry(t *testing.T) {
 	m.clients.Store("alpha", client)
 	m.fixer.providerOrder = []string{"alpha"}
 
-	result, err := m.fixer.FixTorrent(context.Background(), snapshot, false)
+	result, err := m.fixer.FixTorrent(context.Background(), snapshot)
 	if err == nil || result == nil || result.Success {
 		t.Fatalf("FixTorrent = (%+v, %v), want a failed repair", result, err)
 	}
@@ -156,7 +156,7 @@ func TestSuccessfulReinsertionClearsTheMarkers(t *testing.T) {
 	m.clients.Store("alpha", client)
 	m.fixer.providerOrder = []string{"alpha"}
 
-	result, err := m.fixer.FixTorrent(context.Background(), snapshot, false)
+	result, err := m.fixer.FixTorrent(context.Background(), snapshot)
 	if err != nil || result == nil || !result.Success {
 		t.Fatalf("FixTorrent = (%+v, %v), want a successful repair", result, err)
 	}

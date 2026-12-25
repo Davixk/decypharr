@@ -952,7 +952,7 @@ func (m *Manager) ReinsertEntry(ctx context.Context, entry *storage.Entry) error
 	if m.fixer == nil {
 		return fmt.Errorf("fixer not initialized")
 	}
-	res, err := m.fixer.FixTorrent(ctx, entry, false)
+	res, err := m.fixer.FixTorrent(ctx, entry)
 	if err != nil {
 		return err
 	}
@@ -965,7 +965,7 @@ func (m *Manager) ReinsertEntry(ctx context.Context, entry *storage.Entry) error
 // ReacquireEntryElsewhere re-inserts an entry on every configured debrid EXCEPT
 // the one it is currently active on.
 //
-// It is ReinsertEntry with skipCurrent set, and that distinction is the point.
+// It is ReinsertEntry with that one skipped, and that distinction is the point.
 // Its caller is the confirmed-takedown path: the active provider has stated the
 // release was legally removed, so submitting the same magnet back to it cannot
 // work and merely repeats the refusal on every read. A takedown IS
@@ -979,7 +979,7 @@ func (m *Manager) ReacquireEntryElsewhere(ctx context.Context, entry *storage.En
 	if m.fixer == nil {
 		return fmt.Errorf("fixer not initialized")
 	}
-	res, err := m.fixer.FixTorrent(ctx, entry, true)
+	res, err := m.fixer.FixTorrent(ctx, entry, entry.ActiveProvider)
 	if err != nil {
 		return err
 	}

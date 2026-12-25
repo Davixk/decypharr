@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -49,8 +50,11 @@ type FixerRequest struct {
 	AttemptedDebrids []string
 	StartedAt        time.Time
 	LastAttempt      time.Time
-	done             chan struct{}
-	result           *FixResult
+	// scope is the set of providers this repair does not ask. Its failure answers
+	// only for a repair that would skip the same ones.
+	scope  string
+	done   chan struct{}
+	result *FixResult
 	// cancelled: the owner's context ended with providers still unasked, so the
 	// result says nothing about the entry. Read it only after done closes.
 	cancelled bool
@@ -91,11 +95,11 @@ func NewFixer(manager *Manager) *Fixer {
 
 // FixTorrent attempts to fix a broken torrent by re-inserting across debrids
 // Strategy:
-// 1. Try to re-insert on current active debrid, except if skipCurrent is true
+// 1. Try to re-insert on current active debrid, unless it is in skip
 // 2. If fails, cascade through other debrids in config order
 // 3. Skip debrids where torrent already exists (unless they're also broken)
 // 4. Mark as completely failed if all debrids fail
-func (f *Fixer) FixTorrent(ctx context.Context, entry *storage.Entry, skipCurrent bool) (*FixResult, error) {
+func (f *Fixer) FixTorrent(ctx context.Context, entry *storage.Entry, skip ...string) (*FixResult, error) {
 	if entry == nil {
 		return nil, fmt.Errorf("entry is nil")
 	}
@@ -111,10 +115,13 @@ func (f *Fixer) FixTorrent(ctx context.Context, entry *storage.Entry, skipCurren
 		AttemptedDebrids: make([]string, 0),
 		StartedAt:        time.Now(),
 		LastAttempt:      time.Now(),
+		scope:            strings.Join(slices.Compact(slices.Sorted(slices.Values(skip))), "\x00"),
 		done:             make(chan struct{}),
 	}
 	// Join a repair that is already in flight. One its owner cancelled was never
 	// finished: the waiters race for its place, and the rest join the new owner.
+	// One that skipped other providers than this caller would is waited out, so
+	// repairs of an entry never overlap, and then this caller runs its own.
 	for {
 		inFlight, loaded := f.inFlightRepairs.LoadOrStore(entry.InfoHash, req)
 		if !loaded {
@@ -132,7 +139,16 @@ func (f *Fixer) FixTorrent(ctx context.Context, entry *storage.Entry, skipCurren
 				// The owner panicked out of the repair before it had a result.
 				return nil, fmt.Errorf("repair of %s ended without a result", entry.Name)
 			}
-			return inFlight.result, nil
+			// A success on a provider this caller would accept is not a verdict
+			// to inherit but the entry's new state: repairing again would only
+			// resubmit it.
+			result := inFlight.result
+			if inFlight.scope == req.scope || (result.Success && !slices.Contains(skip, result.NewDebrid)) {
+				return result, nil
+			}
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		case <-time.After(repairWaitLimit):
@@ -146,7 +162,7 @@ func (f *Fixer) FixTorrent(ctx context.Context, entry *storage.Entry, skipCurren
 	req.CurrentDebrid = entry.ActiveProvider
 
 	// Build debrid attempt order: current debrid first, then others in config order
-	attemptOrder := f.buildAttemptOrder(entry, skipCurrent)
+	attemptOrder := f.buildAttemptOrder(entry, skip)
 
 	var lastErr error
 	totalAttempts := 0
@@ -271,7 +287,7 @@ func (f *Fixer) FixTorrent(ctx context.Context, entry *storage.Entry, skipCurren
 
 	if totalAttempts == 0 {
 		// Nothing was even tried — every candidate was already marked, or the
-		// attempt order was empty (skipCurrent with no other provider
+		// attempt order was empty (everything skipped, no other provider
 		// configured). Zero attempts is not "every debrid says this is broken",
 		// and the block below must not read it as such.
 		result := &FixResult{
@@ -331,7 +347,7 @@ func (f *Fixer) FixTorrent(ctx context.Context, entry *storage.Entry, skipCurren
 	// "Every debrid that was TRIED said gone" is not "every debrid says gone".
 	// The attempt order skips providers that cannot be asked without creating a
 	// placement — one closed to new placements (accept_new_placements=false),
-	// the active one under skipCurrent — and none of them stated anything. Read
+	// the ones in skip — and none of them stated anything. Read
 	// as confirmations, closing AllDebrid would turn RealDebrid's word alone
 	// into a durable Bad: one provider's verdict condemning the entry, the exact
 	// class this fork refuses everywhere else.
@@ -695,12 +711,12 @@ func wrapProviderCleanupError(provider, id, action string, err error) error {
 // confirmed the content gone (see FixTorrent). MoveTorrent's own gate refuses
 // any submit regardless, so a copy that vanished since this snapshot cannot
 // turn into a placement. The closure is read live, per repair.
-func (f *Fixer) buildAttemptOrder(torrent *storage.Entry, skipCurrent bool) []string {
+func (f *Fixer) buildAttemptOrder(torrent *storage.Entry, skip []string) []string {
 	order := make([]string, 0, len(f.providerOrder))
 
 	// AddOrUpdate other debrids in config order
 	for _, debridName := range f.providerOrder {
-		if debridName == torrent.ActiveProvider && skipCurrent {
+		if slices.Contains(skip, debridName) {
 			continue
 		}
 		if !f.manager.acceptsNewPlacements(debridName) && !activatableCopy(torrent, debridName) {

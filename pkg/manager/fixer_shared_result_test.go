@@ -50,7 +50,7 @@ func TestConcurrentRepairsShareOneResult(t *testing.T) {
 				t.Fatal(err)
 			}
 			go func() {
-				result, err := m.fixer.FixTorrent(context.Background(), snapshot, false)
+				result, err := m.fixer.FixTorrent(context.Background(), snapshot)
 				outcomes <- outcome{result, err}
 			}()
 		}
@@ -89,13 +89,13 @@ func TestRepairThatPanicsReturnsAnErrorToItsWaiters(t *testing.T) {
 
 		go func() {
 			defer func() { _ = recover() }()
-			_, _ = m.fixer.FixTorrent(context.Background(), snapshot, false)
+			_, _ = m.fixer.FixTorrent(context.Background(), snapshot)
 		}()
 		synctest.Wait()
 
 		waiter := make(chan error, 1)
 		go func() {
-			result, err := m.fixer.FixTorrent(context.Background(), snapshot, false)
+			result, err := m.fixer.FixTorrent(context.Background(), snapshot)
 			if result != nil {
 				t.Errorf("result = %+v, want none", result)
 			}
@@ -135,7 +135,7 @@ func TestConcurrentRepairsHaveOneOwner(t *testing.T) {
 				entry := lifecycleEntry(hash, "target", "target-old")
 				go func() {
 					<-start
-					_, _ = m.fixer.FixTorrent(context.Background(), entry, false)
+					_, _ = m.fixer.FixTorrent(context.Background(), entry)
 				}()
 			}
 			synctest.Wait()
@@ -313,6 +313,75 @@ func TestPassThatStopsWaitingDeletesNothing(t *testing.T) {
 
 				close(f.release)
 				<-owner
+			})
+		})
+	}
+}
+
+// A repair that skipped a provider answers only for the providers it asked. A
+// caller that would ask others waits for it to end and then runs its own.
+func TestRepairWithAnotherScopeIsNotInherited(t *testing.T) {
+	for _, tc := range []struct {
+		name                  string
+		ownerSkips, waitSkips []string
+		ownerSucceeds         bool
+		want                  string // provider the waiter ends up on
+		wantAsked             string // every submission, in order
+	}{
+		{"broad caller, narrow repair failed", []string{"prov"}, nil, false, "prov", "prov2 prov"},
+		{"narrow caller, broad repair landed on the skipped provider", nil, []string{"prov"}, true, "prov2", "prov prov2"},
+		{"broad caller, narrow repair already fixed the entry", []string{"prov"}, nil, true, "prov2", "prov2"},
+		{"same scope", []string{"prov"}, []string{"prov"}, true, "prov2", "prov2"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			inBubble(t, func(t *testing.T) {
+				f := newCancelledRepairFixture(t)
+				var asked []string // MoveTorrent serializes submissions
+				for _, name := range []string{"prov", "prov2"} {
+					f.m.clients.Store(name, &lifecycleDebridClient{name: name, submit: func(*debridTypes.Torrent) (*debridTypes.Torrent, error) {
+						asked = append(asked, name)
+						if len(asked) == 1 {
+							<-f.release
+							if !tc.ownerSucceeds {
+								return nil, errors.New("503 from the provider")
+							}
+						}
+						return completedRemote(f.hash, name, name+"-new"), nil
+					}})
+				}
+				snapshot := func() *storage.Entry {
+					entry, err := f.m.storage.Get(f.hash)
+					if err != nil {
+						t.Fatal(err)
+					}
+					return entry
+				}
+				ownerEntry, waiterEntry := snapshot(), snapshot()
+				owner := make(chan struct{})
+				go func() {
+					defer close(owner)
+					_, _ = f.m.fixer.FixTorrent(context.Background(), ownerEntry, tc.ownerSkips...)
+				}()
+				synctest.Wait()
+				type outcome struct {
+					result *FixResult
+					err    error
+				}
+				waiter := make(chan outcome, 1)
+				go func() {
+					result, err := f.m.fixer.FixTorrent(context.Background(), waiterEntry, tc.waitSkips...)
+					waiter <- outcome{result, err}
+				}()
+				synctest.Wait()
+				close(f.release)
+				<-owner
+				got := <-waiter
+				if got.err != nil || got.result == nil || !got.result.Success || got.result.NewDebrid != tc.want {
+					t.Errorf("the waiter got (%+v, %v), want a repair on %s", got.result, got.err, tc.want)
+				}
+				if order := strings.Join(asked, " "); order != tc.wantAsked {
+					t.Errorf("providers asked: %q, want %q", order, tc.wantAsked)
+				}
 			})
 		})
 	}
