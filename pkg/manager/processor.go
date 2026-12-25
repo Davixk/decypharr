@@ -73,10 +73,22 @@ func (m *Manager) AddNewTorrent(ctx context.Context, importReq *ImportRequest) e
 
 	var answered atomic.Bool
 	done := make(chan error, 1)
+	// 🔴 THE RESOLVER MUST OUTLIVE THE REQUEST. ctx is the qBittorrent handler's
+	// r.Context(), and net/http cancels it the moment the handler returns, which
+	// it does as soon as addSyncWindow elapses and the grab is acknowledged. A
+	// resolver running on it was killed by its own acknowledgement: measured in
+	// production, the provider accepted the torrent, the status check succeeded,
+	// SendToDebrid then saw ctx canceled ("canceled after status check"), and
+	// the row was failed back to the arr as a content refusal: 5,578 in nine
+	// days, each one a blocklist/re-search for a release the provider HAD.
+	// Detached from the request; bounded instead by shutdown and its own
+	// deadline. See detachedAddContext.
+	resolveCtx, cancelResolve := m.detachedAddContext(ctx)
 	m.addResolvers.Add(1)
 	go func() {
 		defer m.addResolvers.Done()
-		done <- m.resolveAddWithProviders(ctx, importReq, torrent, &answered)
+		defer cancelResolve()
+		done <- m.resolveAddWithProviders(resolveCtx, importReq, torrent, &answered)
 	}()
 
 	select {
@@ -145,6 +157,20 @@ func (m *Manager) resolveAddWithProviders(
 		// The at-cap stored-item case is HELD too, by operator ruling — a full
 		// account is not a verdict about the release. See classifyQuotaRefusal
 		// for what that costs if the drain ever stops.
+		// A cancellation of the resolver's OWN context (shutdown, or its
+		// deadline) says nothing about the release. It must never become a
+		// content refusal: hold the row and retry it, as a capacity hold does.
+		// On shutdown the persisted row is restored at boot, and the restore
+		// adopts a provider copy the walk may already have created rather than
+		// adding a duplicate.
+		if resolveCancelled(ctx, err) {
+			m.logger.Info().
+				Str("infohash", torrent.InfoHash).
+				Str("name", torrent.Name).
+				Err(err).
+				Msg("Add resolution was cancelled before a verdict; holding the grab for retry instead of failing it")
+			return m.holdTorrentForCapacity(importReq, torrent, addRefusal{hold: true, detail: "resolution cancelled"}, err)
+		}
 		refusal := m.classifyAddRefusal(err)
 		// LOGGED BEFORE THE BRANCH, because a standing condition now co-exists
 		// with a HOLD. It used to be reachable only on the refuse path, so
@@ -1417,4 +1443,36 @@ func joinDebridErrors(errs []error) error {
 		joined = errors.New("no debrid clients available")
 	}
 	return fmt.Errorf("failed to process torrent: %w", singleLineError{joined})
+}
+
+// addResolveTimeout bounds one detached add resolution. The provider walk is
+// already bounded per call (token-wait ceilings, request timeouts); this is the
+// backstop that guarantees a wedged resolution cannot hold its reservation
+// forever. Generous on purpose: hitting it holds the grab for retry, it does not
+// refuse it.
+var addResolveTimeout = 10 * time.Minute
+
+// detachedAddContext gives an add resolution a context that keeps the request's
+// values but NOT its cancellation (the handler answering must not kill it), and
+// is cancelled instead by manager shutdown or addResolveTimeout. The returned
+// cancel releases both.
+func (m *Manager) detachedAddContext(parent context.Context) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(parent), addResolveTimeout)
+	if m.ctx == nil {
+		return ctx, cancel
+	}
+	stop := context.AfterFunc(m.ctx, cancel)
+	return ctx, func() {
+		stop()
+		cancel()
+	}
+}
+
+// resolveCancelled reports whether err is the resolver's own context ending,
+// as opposed to a provider-side timeout that merely wraps a context error.
+func resolveCancelled(ctx context.Context, err error) bool {
+	if ctx.Err() == nil {
+		return false
+	}
+	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
 }
