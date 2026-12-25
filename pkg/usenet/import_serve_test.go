@@ -104,6 +104,76 @@ func TestImportedArchivesServeTheirContent(t *testing.T) {
 	}
 }
 
+// The length of this file is 14 bytes more than a multiple of the AES block
+// size. Plain entries must end exactly with the file, although the archive goes
+// on after them. Encrypted ones must keep the two bytes that fill the last block.
+func TestImportedTailIsExact(t *testing.T) {
+	const size = 30014
+	archive, err := os.ReadFile(filepath.Join("archive", "testdata", "7z-tail", "movie.7z"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := archive[32 : 32+size] // the entry starts after the signature header
+
+	for _, tc := range []struct {
+		dir, password string
+		end           int64
+	}{
+		{"7z-tail", "", size - 1},
+		{"zip-tail", "", size - 1},
+		{"7z-aes-tail", "secret", size + 1},
+		{"rar5-aes-tail", "secret", size + 1},
+		{"rar4-aes-tail", "secret", size + 1},
+	} {
+		t.Run(tc.dir, func(t *testing.T) {
+			server, err := nntpd.New(nntpd.Config{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(server.Close)
+			document := postDirectory(t, server, filepath.Join("archive", "testdata", tc.dir), tc.password, 10000, false)
+
+			config.Reset()
+			config.SetConfigPath(t.TempDir())
+			t.Cleanup(config.Reset)
+			host, port := server.Addr()
+			cfg := config.Get()
+			cfg.Usenet.DiskBufferPath = filepath.Join(t.TempDir(), "streams")
+			cfg.Usenet.Providers = []config.UsenetProvider{{Host: host, Port: port, MaxConnections: 8}}
+			u, err := New()
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = u.Close() })
+
+			nzb, groups, err := u.Parse(t.Context(), "Release.nzb", document, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := u.Process(t.Context(), nzb, groups); err != nil {
+				t.Fatal(err)
+			}
+			stored, err := u.GetNZB(nzb.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			file := stored.Files[0]
+			if end := file.Segments[len(file.Segments)-1].EndOffset; file.Size != size || end != tc.end {
+				t.Errorf("file has %d bytes and its last segment ends at %d, want %d and %d", file.Size, end, size, tc.end)
+			}
+			for _, from := range []int64{0, size - 20, size - 1} {
+				var got bytes.Buffer
+				if err := u.Stream(t.Context(), nzb.ID, file.Name, from, size-1, &got); err != nil {
+					t.Fatal(err)
+				}
+				if !bytes.Equal(got.Bytes(), want[from:]) {
+					t.Errorf("the bytes from %d to the end are wrong", from)
+				}
+			}
+		})
+	}
+}
+
 // All imports must share one article cache: its budget is only a limit on the
 // memory of the process if nothing parses outside it.
 func TestImportsShareOneArticleBudget(t *testing.T) {

@@ -2,13 +2,51 @@ package parser
 
 import (
 	"cmp"
+	"errors"
 	"fmt"
 	"slices"
 	"sort"
 
+	"github.com/sirrobot01/decypharr/internal/crypto"
 	"github.com/sirrobot01/decypharr/pkg/storage"
 	"github.com/sirrobot01/decypharr/pkg/usenet/manifest"
 )
+
+// errSegmentMap means that the segments of a file do not add up to the file.
+var errSegmentMap = errors.New("inconsistent segment map")
+
+// checkSegmentMap checks that the segments of a file cover it from its first
+// byte to its last, in order, without a gap or an overlap.
+//
+// The segments of an encrypted file hold its ciphertext, which ends with a full
+// AES block. They end up to 15 bytes after the file, and those bytes are needed:
+// without them the last block decrypts to garbage.
+func checkSegmentMap(file *storage.NZBFile) error {
+	fail := func(format string, args ...any) error {
+		return fmt.Errorf("%w of %q: %s", errSegmentMap, file.Name, fmt.Sprintf(format, args...))
+	}
+	if file.Size <= 0 {
+		return fail("file size is %d", file.Size)
+	}
+	size := file.Size
+	if file.IsEncrypted {
+		size = (size + crypto.BlockSize - 1) / crypto.BlockSize * crypto.BlockSize
+	}
+	next := int64(0)
+	for i, s := range file.Segments {
+		if s.StartOffset != next {
+			return fail("segment %d of %d starts at %d, want %d", i+1, len(file.Segments), s.StartOffset, next)
+		}
+		if s.Bytes <= 0 || s.EndOffset-s.StartOffset+1 != s.Bytes {
+			return fail("segment %d of %d has %d bytes for %d to %d", i+1, len(file.Segments), s.Bytes, s.StartOffset, s.EndOffset)
+		}
+		next = s.EndOffset + 1
+	}
+	if next != size {
+		return fail("segments end after %d bytes, want %d (file size %d, encrypted %v)", next, size, file.Size, file.IsEncrypted)
+	}
+	return nil
+}
 
 // segmentLayout is an immutable prefix index over decoded article segments.
 // Archive listing reads through it and maps every entry range with a binary

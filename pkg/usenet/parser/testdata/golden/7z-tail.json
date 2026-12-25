@@ -1,0 +1,17 @@
+[
+  {
+    "name": "movie.mkv",
+    "internal_path": "movie.mkv",
+    "size": 30014,
+    "file_type": "7z",
+    "stored": true,
+    "encrypted": false,
+    "sha256": "746a0cfb0173e09a02a0d3a14d15e8881f6dbef4f8f5a9ba1bff4e524431caa9",
+    "segments": [
+      "a984aa310bd4dfee@golden 8160 0 8159 32",
+      "3f15065142b655a8@golden 8192 8160 16351 0",
+      "057a73220bf383d3@golden 8192 16352 24543 0",
+      "d686bc2110f23b85@golden 5470 24544 30013 0"
+    ]
+  }
+]

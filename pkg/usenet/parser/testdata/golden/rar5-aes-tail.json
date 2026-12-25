@@ -1,0 +1,19 @@
+[
+  {
+    "name": "movie.mkv",
+    "internal_path": "movie.mkv",
+    "size": 30014,
+    "file_type": "rar",
+    "stored": true,
+    "encrypted": true,
+    "iv": "fbee64853f47f5a034520f280a2ee97f",
+    "sha256": "746a0cfb0173e09a02a0d3a14d15e8881f6dbef4f8f5a9ba1bff4e524431caa9",
+    "segments": [
+      "6c8c51139efe9f00@golden 8073 0 8072 119",
+      "d1be04f982ba6ddf@golden 3956 8073 12028 0",
+      "be9c79e46b618056@golden 8072 12029 20100 120",
+      "24828888723bbc79@golden 3956 20101 24056 0",
+      "0ebe583449169265@golden 5959 24057 30015 120"
+    ]
+  }
+]

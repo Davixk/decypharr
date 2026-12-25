@@ -6,6 +6,7 @@ import (
 	"crypto/aes"
 	"crypto/cipher"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"hash/crc32"
 	"math/rand/v2"
@@ -537,4 +538,74 @@ func TestMissingLastVolumeIsRefused(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A segment map with any fault must refuse the import: it would serve wrong
+// bytes without an error.
+func TestBrokenSegmentMapIsRefused(t *testing.T) {
+	const size = 2990 // 14 bytes more than a multiple of the AES block size
+	for name, tc := range map[string]struct {
+		encrypted bool
+		change    func(*storage.NZBFile)
+		ok        bool
+	}{
+		"plain":                   {false, func(*storage.NZBFile) {}, true},
+		"encrypted with padding":  {true, func(f *storage.NZBFile) { f.Segments[2].Bytes += 2; f.Segments[2].EndOffset += 2 }, true},
+		"overshoot":               {false, func(f *storage.NZBFile) { f.Segments[2].Bytes += 2; f.Segments[2].EndOffset += 2 }, false},
+		"undershoot":              {false, func(f *storage.NZBFile) { f.Segments[2].Bytes--; f.Segments[2].EndOffset-- }, false},
+		"encrypted, padding cut":  {true, func(*storage.NZBFile) {}, false},
+		"encrypted, block excess": {true, func(f *storage.NZBFile) { f.Segments[2].Bytes += 18; f.Segments[2].EndOffset += 18 }, false},
+		"gap": {false, func(f *storage.NZBFile) {
+			f.Segments[1].StartOffset++
+			f.Segments[1].Bytes--
+		}, false},
+		"overlap": {false, func(f *storage.NZBFile) {
+			f.Segments[1].StartOffset--
+			f.Segments[1].Bytes++
+		}, false},
+		"wrong start":          {false, func(f *storage.NZBFile) { f.Segments = f.Segments[1:] }, false},
+		"wrong order":          {false, func(f *storage.NZBFile) { slices.Reverse(f.Segments) }, false},
+		"wrong segment length": {false, func(f *storage.NZBFile) { f.Segments[1].Bytes-- }, false},
+		"no segments":          {false, func(f *storage.NZBFile) { f.Segments = nil }, false},
+		"no size":              {false, func(f *storage.NZBFile) { f.Size, f.Segments = 0, nil }, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			build := func(name string) storage.NZBFile {
+				return storage.NZBFile{Name: name, Size: size, Segments: []storage.NZBSegment{
+					{MessageID: "1", Bytes: 1000, StartOffset: 0, EndOffset: 999},
+					{MessageID: "2", Bytes: 1000, StartOffset: 1000, EndOffset: 1999},
+					{MessageID: "3", Bytes: 990, StartOffset: 2000, EndOffset: 2989},
+				}}
+			}
+			good, file := build("good.mkv"), build("movie.mkv")
+			file.IsEncrypted = tc.encrypted
+			tc.change(&file)
+
+			nzb := &storage.NZB{Name: "Release"}
+			// The good file must not carry the broken one into the library.
+			_, err := newPost("", 1000).parser(t).addFiles(nzb, []storage.NZBFile{good, file})
+			if tc.ok {
+				if err != nil || len(nzb.Files) != 2 {
+					t.Fatalf("%d files, %v", len(nzb.Files), err)
+				}
+				return
+			}
+			if !errors.Is(err, errSegmentMap) || len(nzb.Files) != 0 || nzb.TotalSize != 0 {
+				t.Fatalf("imported %d files (%d bytes), error %v", len(nzb.Files), nzb.TotalSize, err)
+			}
+			wantVerdict(t, err, nil)
+		})
+	}
+}
+
+// The same through the whole parser: the archive packs two bytes more than the
+// plain file has.
+func TestArchiveOvershootIsRefused(t *testing.T) {
+	data := payload(9000)
+	set := volumes("movie.part%02d.rar", rar5Set("movie.mkv", len(data)-2, data, nil, 3000))
+	nzb, err := parsePost(t, newPost("", 1000, set...))
+	if !errors.Is(err, errSegmentMap) || nzb != nil {
+		t.Fatalf("Process = %v, %v; want %v", nzb, err, errSegmentMap)
+	}
+	wantVerdict(t, err, nil)
 }
