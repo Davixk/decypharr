@@ -157,6 +157,9 @@ func (p *NZBParser) groupFiles(ctx context.Context, files []manifest.File) (map[
 	for _, result := range unknownResults {
 		if result.err != nil {
 			countGroupFailure(&probeFailures, classifyProbeError(result.err))
+			if probeFailures.unread == nil && nntp.IsYencDecodeError(result.err) && !nntp.IsContentMissingError(result.err) {
+				probeFailures.unread = result.err
+			}
 		}
 		if result.fileType != storage.NZBFileTypeUnknown && result.fileType != storage.NZBFileTypeIgnore {
 			allFiles = append(allFiles, result)

@@ -101,10 +101,10 @@ func List(r io.ReaderAt, vols []archive.Volume, password string) ([]archive.Entr
 		end = fallback
 	}
 	if end < 0 {
-		// The last volume of a split archive has the end record, and the first
-		// one starts with a marker.
-		if b, err := read(0, 4); err == nil && le.Uint32(b) == sigSplit {
-			return nil, fmt.Errorf("zip: split archive without its last volume: %w", archive.ErrVolumes)
+		// The last volume has the end record. What starts like an archive but
+		// lacks one has lost its end.
+		if b, err := read(0, 4); err == nil && (le.Uint32(b) == sigSplit || le.Uint32(b) == sigLocal) {
+			return nil, fmt.Errorf("zip: archive without its last volume: %w", archive.ErrVolumes)
 		}
 		return nil, archive.ErrFormat
 	}
@@ -153,7 +153,7 @@ func List(r io.ReaderAt, vols []archive.Volume, password string) ([]archive.Entr
 	// self-extracting stub) is measured and applied to every offset.
 	shift := cdStart - starts[cdDisk] - int64(cdOffset)
 	if shift < 0 {
-		return nil, fmt.Errorf("zip: central directory offset past its position: %w", archive.ErrFormat)
+		return nil, fmt.Errorf("zip: %d bytes missing before the central directory: %w", -shift, archive.ErrVolumes)
 	}
 
 	fromTail := max(cdStart, tailStart)
@@ -246,7 +246,7 @@ func List(r io.ReaderAt, vols []archive.Volume, password string) ([]archive.Entr
 	}
 	// Writers without ZIP64 store the entry count modulo 65536.
 	if uint16(n) != uint16(count) {
-		return nil, fmt.Errorf("zip: %d central directory entries, end record says %d: %w", n, count, archive.ErrFormat)
+		return nil, fmt.Errorf("zip: %d central directory entries, end record says %d: %w", n, count, archive.ErrVolumes)
 	}
 
 	// Each local header can hold a different extra field than its central
@@ -265,7 +265,7 @@ func List(r io.ReaderAt, vols []archive.Volume, password string) ([]archive.Entr
 			}
 			data := l.header + lenLocal + int64(le.Uint16(h[26:])) + int64(le.Uint16(h[28:]))
 			if l.packed > size-data {
-				return fmt.Errorf("zip: data of %q past end: %w", e.Path, archive.ErrFormat)
+				return fmt.Errorf("zip: data of %q past end: %w", e.Path, archive.ErrVolumes)
 			}
 			e.Ranges = []archive.Range{{Offset: data, Length: l.packed}}
 			return nil

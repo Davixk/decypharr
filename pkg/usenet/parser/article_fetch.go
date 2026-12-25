@@ -41,7 +41,7 @@ func headerProbeOrder(count int) []int {
 }
 
 // fetchFileHeaderPrefix finds one usable article within a posted file. Definitive
-// missing responses do not consume article bodies and therefore do not count
+// missing responses carry no payload to speak of and therefore do not count
 // against the corruption-probe ceiling. A decoded-but-corrupt response does
 // consume bandwidth, so at most maxCorruptHeaderProbes are attempted.
 func fetchFileHeaderPrefix(ctx context.Context, source ArticleSource, file manifest.File, maxSnippet int) (*nntp.YencMetadata, error) {
@@ -69,7 +69,7 @@ func fetchFileHeaderPrefix(ctx context.Context, source ArticleSource, file manif
 			return metadata, nil
 		}
 
-		if nntp.IsArticleNotFoundError(err) {
+		if nntp.IsContentMissingError(err) {
 			// A provider did serve another article of this file, so "missing" is
 			// not the answer for the file.
 			if corruptProbes == 0 {

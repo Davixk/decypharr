@@ -30,7 +30,7 @@ func (p *NZBParser) processArchive(ctx context.Context, group *FileGroup, passwo
 	for i, file := range group.Files {
 		size, fileSegments := getNZBSegments(i, file, group)
 		if size == 0 {
-			return nil, fmt.Errorf("archive volume %q has incomplete or inconsistent segments", file.Filename)
+			return nil, fmt.Errorf("archive volume %q has incomplete or inconsistent segments: %w", file.Filename, archive.ErrVolumes)
 		}
 		segments = append(segments, fileSegments...)
 		vols = append(vols, archive.Volume{Name: file.Filename, Size: size})
