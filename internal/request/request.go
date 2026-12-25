@@ -3,12 +3,12 @@ package request
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/url"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -36,6 +36,7 @@ type Client struct {
 	client          *retryablehttp.Client
 	httpClient      *http.Client // underlying http client
 	rateLimiter     ratelimit.Limiter
+	throttle        *Throttle
 	rateWaitCeiling time.Duration
 	// rateWaitsAbandoned counts give-ups so the log can say how many, not just
 	// that one happened. Exposed via RateWaitsAbandoned for callers that want it.
@@ -81,6 +82,13 @@ const defaultRateWaitCeiling = 10 * time.Second
 func WithRateWaitCeiling(d time.Duration) ClientOption {
 	return func(c *Client) {
 		c.rateWaitCeiling = d
+	}
+}
+
+// WithThrottle shares a cooldown with the other clients of one API key.
+func WithThrottle(throttle *Throttle) ClientOption {
+	return func(c *Client) {
+		c.throttle = throttle
 	}
 }
 
@@ -134,18 +142,44 @@ func WithProxy(proxyURL string) ClientOption {
 	}
 }
 
-// Do performs an HTTP request with retries for certain status codes
-func (c *Client) Do(req *http.Request) (*http.Response, error) {
-	// Apply headers
-	c.headersMu.RLock()
-	if c.headers != nil {
-		for key, value := range c.headers {
-			req.Header.Set(key, value)
+// awaitTurn blocks until this client may send one request to the provider. Every
+// attempt passes it, first tries and retries alike: an unmetered retry spends
+// the provider budget the limiter exists to protect.
+func (c *Client) awaitTurn(ctx context.Context, host string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	var ceiling <-chan time.Time
+	if c.rateWaitCeiling > 0 {
+		timer := time.NewTimer(c.rateWaitCeiling)
+		defer timer.Stop()
+		ceiling = timer.C
+	}
+
+	// The provider asked this API key to pause. A pause that ends within the
+	// ceiling is waited out, like any other wait in here. A longer one is
+	// reported at once: waiting cannot help, and sending spends the lockout.
+	for wait := c.throttle.Remaining(host); wait > 0; wait = c.throttle.Remaining(host) {
+		if c.rateWaitCeiling > 0 && wait > c.rateWaitCeiling {
+			return &ThrottledError{RetryAfter: wait}
+		}
+		pause := time.NewTimer(wait)
+		select {
+		case <-pause.C:
+		case <-ctx.Done():
+			pause.Stop()
+			return ctx.Err()
+		case <-ceiling:
+			pause.Stop()
+			return &ThrottledError{RetryAfter: c.throttle.Remaining(host)}
 		}
 	}
-	c.headersMu.RUnlock()
 
-	// Apply rate limiting.
+	if c.rateLimiter == nil {
+		return nil
+	}
+	// Then wait for a rate-limit token.
 	//
 	// 🔴 Take() HAS NO CONTEXT AND CANNOT BE CANCELLED, which is why this is not
 	// simply a call. The old form checked the context once and then blocked
@@ -177,58 +211,61 @@ func (c *Client) Do(req *http.Request) (*http.Response, error) {
 	// already treats it as transient and HOLDS the entry, so nothing is refused
 	// on the strength of our own congestion — the item waits in decypharr's
 	// queue, where waiting is free, instead of in a token queue holding a worker.
-	if c.rateLimiter != nil {
-		ctx := req.Context()
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		ready := make(chan struct{})
-		go func() {
-			c.rateLimiter.Take()
-			close(ready)
-		}()
+	ready := make(chan struct{})
+	go func() {
+		c.rateLimiter.Take()
+		close(ready)
+	}()
 
-		var ceiling <-chan time.Time
-		if c.rateWaitCeiling > 0 {
-			timer := time.NewTimer(c.rateWaitCeiling)
-			defer timer.Stop()
-			ceiling = timer.C
+	select {
+	case <-ready:
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-ceiling:
+		// 🔊 NEVER SILENT. A bounded wait that gives up quietly just moves
+		// the invisibility: the fork.77 and fork.78 hangs were undetectable
+		// from inside this process until an *arr complained, and the only
+		// reason they were understood at all is that someone took a
+		// goroutine dump.
+		//
+		// This line is the signal that the ceiling is doing work — which
+		// also means it is the signal that something upstream is wrong,
+		// because at ordinary pacing it can never fire. Rate-limited per
+		// host so a congested provider reports once a minute rather than
+		// once per abandoned call, and counted so the log says how many
+		// gave up rather than merely that one did.
+		abandoned := c.rateWaitsAbandoned.Add(1)
+		// Guarded because a Client built outside New() has no logger, and a
+		// nil collaborator that panics on the failure path is worse than the
+		// failure it was added to report.
+		if c.rateWaitLogger != nil {
+			c.rateWaitLogger.Warn("rate-wait-ceiling:"+host).
+				Str("host", host).
+				Dur("ceiling", c.rateWaitCeiling).
+				Int64("abandoned_total", abandoned).
+				Msg("Gave up queueing for a rate-limit token; the entry is being held rather than refused. " +
+					"At healthy pacing this never fires — if it repeats, this provider is over-subscribed")
 		}
 
-		select {
-		case <-ready:
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		case <-ceiling:
-			// 🔊 NEVER SILENT. A bounded wait that gives up quietly just moves
-			// the invisibility: the fork.77 and fork.78 hangs were undetectable
-			// from inside this process until an *arr complained, and the only
-			// reason they were understood at all is that someone took a
-			// goroutine dump.
-			//
-			// This line is the signal that the ceiling is doing work — which
-			// also means it is the signal that something upstream is wrong,
-			// because at ordinary pacing it can never fire. Rate-limited per
-			// host so a congested provider reports once a minute rather than
-			// once per abandoned call, and counted so the log says how many
-			// gave up rather than merely that one did.
-			abandoned := c.rateWaitsAbandoned.Add(1)
-			host := req.URL.Host
-			// Guarded because a Client built outside New() has no logger, and a
-			// nil collaborator that panics on the failure path is worse than the
-			// failure it was added to report.
-			if c.rateWaitLogger != nil {
-				c.rateWaitLogger.Warn("rate-wait-ceiling:"+host).
-					Str("host", host).
-					Dur("ceiling", c.rateWaitCeiling).
-					Int64("abandoned_total", abandoned).
-					Msg("Gave up queueing for a rate-limit token; the entry is being held rather than refused. " +
-						"At healthy pacing this never fires — if it repeats, this provider is over-subscribed")
-			}
+		return fmt.Errorf("%w: waited %s for a rate-limit token without reaching the front of the queue",
+			customerror.RateLimitedError, c.rateWaitCeiling)
+	}
+	return nil
+}
 
-			return nil, fmt.Errorf("%w: waited %s for a rate-limit token without reaching the front of the queue",
-				customerror.RateLimitedError, c.rateWaitCeiling)
+// Do performs an HTTP request with retries for certain status codes
+func (c *Client) Do(req *http.Request) (*http.Response, error) {
+	// Apply headers
+	c.headersMu.RLock()
+	if c.headers != nil {
+		for key, value := range c.headers {
+			req.Header.Set(key, value)
 		}
+	}
+	c.headersMu.RUnlock()
+
+	if err := c.awaitTurn(req.Context(), req.URL.Host); err != nil {
+		return nil, err
 	}
 
 	// Convert to retryablehttp request
@@ -287,22 +324,11 @@ func (z zerologAdapter) Printf(format string, args ...interface{}) {
 // long as the server requests instead of using jittered exponential backoff.
 func retryAfterBackoff(min, max time.Duration, attemptNum int, resp *http.Response) time.Duration {
 	if resp != nil && resp.StatusCode == http.StatusTooManyRequests {
-		if ra := resp.Header.Get("Retry-After"); ra != "" {
-			if secs, err := strconv.Atoi(ra); err == nil && secs > 0 {
-				wait := time.Duration(secs) * time.Second
-				if wait > max {
-					return max
-				}
-				return wait
+		if wait := retryAfter(resp); wait > 0 {
+			if wait > max {
+				return max
 			}
-			if t, err := http.ParseTime(ra); err == nil {
-				if wait := time.Until(t); wait > 0 {
-					if wait > max {
-						return max
-					}
-					return wait
-				}
-			}
+			return wait
 		}
 	}
 	return retryablehttp.DefaultBackoff(min, max, attemptNum, resp)
@@ -388,6 +414,10 @@ func New(options ...ClientOption) *Client {
 	retryClient.Logger = zerologAdapter{log: client.logger}
 	retryClient.Backoff = retryAfterBackoff
 
+	retryClient.PrepareRetry = func(req *http.Request) error {
+		return client.awaitTurn(req.Context(), req.URL.Host)
+	}
+
 	// Custom retry policy based on retryable status codes
 	retryClient.CheckRetry = func(ctx context.Context, resp *http.Response, err error) (bool, error) {
 		// Don't retry on context errors
@@ -423,7 +453,25 @@ func New(options ...ClientOption) *Client {
 			return shouldRetry, nil
 		}
 
+		// Heard on every client, also on one that does not retry a 429: the other
+		// clients of this key share the limit and must stop too.
+		pause := time.Duration(0)
+		if resp.StatusCode == http.StatusTooManyRequests {
+			pause = retryAfter(resp)
+			if client.throttle.Trip(resp.Request.URL.Host, pause) {
+				client.logger.Warn().
+					Str("host", resp.Request.URL.Host).
+					Dur("retry_after", pause).
+					Msg("Provider asked for a pause; holding every request this API key makes to it")
+			}
+		}
+
 		if _, ok := client.retryableStatus[resp.StatusCode]; ok {
+			// The pause cannot end within one retry wait, so another attempt
+			// would only be refused again.
+			if pause > retryClient.RetryWaitMax {
+				return false, &ThrottledError{RetryAfter: pause}
+			}
 			return true, nil
 		}
 		return false, nil
@@ -453,6 +501,11 @@ func New(options ...ClientOption) *Client {
 		}
 		giveUp := fmt.Errorf("%s %s gave up after %d attempt(s): status %d: %s",
 			resp.Request.Method, resp.Request.URL, attempts, resp.StatusCode, detail)
+		rateLimited := resp.StatusCode == http.StatusTooManyRequests
+		if err != nil && !(rateLimited && errors.Is(err, customerror.RateLimitedError)) {
+			// Why the retries stopped early: the caller left, or no token came.
+			giveUp = fmt.Errorf("%w: %w", err, giveUp)
+		}
 
 		// AND TYPE THE ONE STATUS A CALLER MUST BE ABLE TO ACT ON.
 		//
@@ -472,8 +525,8 @@ func New(options ...ClientOption) *Client {
 		// Typed HERE rather than per provider because this is the only place
 		// that still knows the status. Doing it in five provider packages would
 		// mean five switches that are all unreachable for this case.
-		if resp.StatusCode == http.StatusTooManyRequests {
-			return nil, fmt.Errorf("%w: %w", customerror.RateLimitedError, giveUp)
+		if rateLimited {
+			return nil, fmt.Errorf("%w: %w", &ThrottledError{RetryAfter: retryAfter(resp)}, giveUp)
 		}
 		return nil, giveUp
 	}
