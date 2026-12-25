@@ -3,6 +3,7 @@ package manager
 import (
 	"bytes"
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -15,6 +16,7 @@ import (
 	"github.com/puzpuzpuz/xsync/v4"
 	"github.com/rs/zerolog"
 	"github.com/sirrobot01/decypharr/internal/config"
+	"github.com/sirrobot01/decypharr/internal/customerror"
 	"github.com/sirrobot01/decypharr/pkg/arr"
 	debrid "github.com/sirrobot01/decypharr/pkg/debrid/common"
 	debridTypes "github.com/sirrobot01/decypharr/pkg/debrid/types"
@@ -90,7 +92,7 @@ func newRepairCapFixture(t *testing.T, maxDeletions int) (*Manager, *Repair, *fa
 	// deadProviderPlacement, so the probe genuinely asks this provider and gets a
 	// definitive "no download link" answer.
 	m.clients = xsync.NewMap[string, debrid.Client]()
-	m.clients.Store("prov", &fakeDebridClient{cfg: config.Debrid{Name: "prov"}})
+	m.clients.Store("prov", &fakeDebridClient{cfg: config.Debrid{Name: "prov"}, linkErr: errProviderSaysGone})
 
 	arrSrv := newFakeArrServer(t)
 	m.arr.AddOrUpdate(arr.NewWithOptions("radarr", arrSrv.server.URL, "test-token", arr.Options{}))
@@ -107,11 +109,14 @@ func newRepairCapFixture(t *testing.T, maxDeletions int) (*Manager, *Repair, *fa
 	return m, r, arrSrv, buf
 }
 
+// errProviderSaysGone is a provider's definitive answer that a link cannot be
+// resolved any more (RealDebrid's 404/410 from unrestrict).
+var errProviderSaysGone = customerror.NewContentGoneError(errors.New("unrestrict returned HTTP 404"))
+
 // deadProviderPlacement is the active placement the sweep fixtures give their
 // "dead" entries: one linked file, so the probe really asks the provider. The
-// fixture provider (fakeDebridClient) then mints an EMPTY download link, which
-// is a definitive provider verdict — EmptyDownloadLinkError ->
-// provider_payload_missing on the cheap path, empty_download_link on the
+// fixture provider (fakeDebridClient) then answers errProviderSaysGone:
+// provider_payload_missing on the cheap path, provider_content_gone on the
 // escalated one; broken either way.
 //
 // These fixtures used to carry NO placement and lean on `missing_provider_link`

@@ -55,6 +55,7 @@ type fakeDebridClient struct {
 	deleteFn        func(string) error
 	slotsFn         func() (int, error)
 	allTorrentsFn   func() ([]*debridTypes.Torrent, error)
+	linkErr         error
 	slotCalls       int
 	mu              sync.Mutex
 	submitCalls     int
@@ -119,7 +120,7 @@ func (f *fakeDebridClient) Config() config.Debrid  { return f.cfg }
 func (f *fakeDebridClient) Logger() zerolog.Logger { return zerolog.Nop() }
 func (f *fakeDebridClient) SupportsCheck() bool    { return true }
 func (f *fakeDebridClient) GetDownloadLink(string, *debridTypes.File) (debridTypes.DownloadLink, error) {
-	return debridTypes.DownloadLink{}, nil
+	return debridTypes.DownloadLink{}, f.linkErr
 }
 func (f *fakeDebridClient) UpdateTorrent(*debridTypes.Torrent) error        { return nil }
 func (f *fakeDebridClient) GetTorrent(string) (*debridTypes.Torrent, error) { return nil, nil }

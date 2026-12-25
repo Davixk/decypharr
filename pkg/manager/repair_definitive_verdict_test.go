@@ -100,3 +100,40 @@ func TestOutageAndRateLimitStayIndeterminate(t *testing.T) {
 		})
 	}
 }
+
+// The payload read is the path that disagreed with every other one: it still
+// counted a hoster outage, and an empty link out of our own record or cache, as
+// the provider saying the file is gone.
+func TestPayloadReadDoesNotCondemnOnAnOutageOrOurOwnEmptyLink(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{"hoster outage", customerror.HosterUnavailableError},
+		{"empty link error", debridTypes.EmptyDownloadLinkError},
+		{"empty link without an error", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := &emptyLinkClient{err: tc.err}
+			_, r := newProbeFixture(t, client)
+			entry := probeTorrentEntry("nolink", "No.Link")
+			for path, opts := range map[string]RepairRunOptions{"cheap": {}, "unrestrict": {UnrestrictLink: true}} {
+				res := r.probeTorrentFile(context.Background(), entry, entry.Files["file.mkv"], "file.mkv",
+					fileResult{name: "file.mkv"}, opts, true, storage.HealthHealthy)
+				if res.broken || res.healthy {
+					t.Errorf("%s path probed %+v, want no verdict", path, res)
+				}
+			}
+		})
+	}
+}
+
+// emptyLinkClient answers every mint with an empty link and err.
+type emptyLinkClient struct {
+	probeClient
+	err error
+}
+
+func (c *emptyLinkClient) GetDownloadLink(string, *debridTypes.File) (debridTypes.DownloadLink, error) {
+	return debridTypes.DownloadLink{}, c.err
+}

@@ -48,9 +48,9 @@ func TestUnrestrictProbeSplitsTakedownFromOutage(t *testing.T) {
 			wantReason: "provider_probe_indeterminate",
 		},
 		{
-			name:       "empty link stays broken",
+			name:       "empty link is our record, not the provider's answer",
 			err:        debridTypes.EmptyDownloadLinkError,
-			wantBroken: true,
+			wantBroken: false,
 			wantReason: "empty_download_link",
 		},
 	} {

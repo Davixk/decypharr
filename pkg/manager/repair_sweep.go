@@ -1202,9 +1202,17 @@ func isDeadContentVerdict(err error) bool {
 	if nntp.IsContentMissingError(err) {
 		return true
 	}
-	if errors.Is(err, customerror.HosterUnavailableError) || errors.Is(err, debridTypes.EmptyDownloadLinkError) {
-		return true
-	}
+	// Two errors are absent on purpose, because neither is an answer about the
+	// content:
+	//
+	//   - HosterUnavailableError is the transient class everywhere else in this
+	//     codebase (reinsertReason, Fixer, IsContentPermanentlyGone).
+	//   - EmptyDownloadLinkError never comes from a provider. Those that can answer
+	//     with an empty link (RealDebrid, AllDebrid) return an untyped error for
+	//     it. The typed one is our own record handed back: DebridLink copies the
+	//     placement's link without a request, and Account.GetDownloadLink replays
+	//     its cache.
+	//
 	// One predicate, shared with the SERVE path. handlePropfind drops a child
 	// from a collection listing on exactly this condition; the probe condemns a
 	// file on exactly this condition. They were separate expressions once, and
@@ -1759,7 +1767,10 @@ func (r *Repair) probeTorrentFileByUnrestrict(ctx context.Context, entry *storag
 		return res
 	}
 	if err == nil || errors.Is(err, debridTypes.EmptyDownloadLinkError) {
-		return r.condemn(res, "provider", "empty_download_link", debridTypes.EmptyDownloadLinkError)
+		// Our placement record or link cache had no URL; no provider said the file
+		// is gone. See isDeadContentVerdict.
+		res.reason = "empty_download_link"
+		return res
 	}
 	res.reason = "unrestrict_link_error"
 	return res

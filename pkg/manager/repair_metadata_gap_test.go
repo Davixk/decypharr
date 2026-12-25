@@ -573,7 +573,7 @@ func TestSweepWithPruneAndArrDeleteDeletesNothingForMetadataGaps(t *testing.T) {
 	run := func(t *testing.T, seed func(*Manager, string, string)) (*Manager, *fakeArrServer, *countingDeleteClient, []string, map[string]*storage.EntryHealth) {
 		t.Helper()
 		m, r, arrSrv, _ := newRepairCapFixture(t, 0)
-		client := &countingDeleteClient{fakeDebridClient: fakeDebridClient{cfg: config.Debrid{Name: "prov"}}}
+		client := &countingDeleteClient{fakeDebridClient: fakeDebridClient{cfg: config.Debrid{Name: "prov"}, linkErr: errProviderSaysGone}}
 		m.clients.Store("prov", client)
 
 		cands := make(map[string]*candidate)

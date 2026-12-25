@@ -584,8 +584,11 @@ func TestUsenetIndeterminateProbeIsUnknown(t *testing.T) {
 	if !isDeadContentVerdict(customerror.NewContentGoneError(errors.New("410"))) {
 		t.Fatal("a permanent 410 must be a dead-content verdict")
 	}
-	if !isDeadContentVerdict(debridTypes.EmptyDownloadLinkError) {
-		t.Fatal("an empty download link must be a dead-content verdict")
+	if isDeadContentVerdict(fmt.Errorf("mint: %w", debridTypes.EmptyDownloadLinkError)) {
+		t.Fatal("an empty download link comes from our own record or cache; it must not be a dead-content verdict")
+	}
+	if isDeadContentVerdict(fmt.Errorf("mint: %w", customerror.HosterUnavailableError)) {
+		t.Fatal("a hoster outage must not be a dead-content verdict")
 	}
 	if isDeadContentVerdict(debridTypes.ErrAvailabilityIndeterminate) {
 		t.Fatal("an indeterminate provider answer must not be a dead-content verdict")

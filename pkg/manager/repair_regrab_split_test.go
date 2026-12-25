@@ -114,7 +114,7 @@ func newRegrabSplitFixture(t *testing.T) (*Manager, *Repair, *grabHistoryArrServ
 	t.Helper()
 	m := newActionLifecycleFixture(t, 2)
 	m.clients = xsync.NewMap[string, debrid.Client]()
-	m.clients.Store("prov", &fakeDebridClient{cfg: config.Debrid{Name: "prov"}})
+	m.clients.Store("prov", &fakeDebridClient{cfg: config.Debrid{Name: "prov"}, linkErr: errProviderSaysGone})
 
 	arrSrv := newGrabHistoryArrServer(t, 4242)
 	m.arr.AddOrUpdate(arr.NewWithOptions("radarr", arrSrv.server.URL, "test-token", arr.Options{}))

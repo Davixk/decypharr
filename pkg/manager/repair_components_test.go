@@ -23,8 +23,7 @@ import (
 // repair_deletion_cap_test.go which pins the shared deletion budget.
 
 // seedManagedEntry persists a single-file main-store entry whose provider
-// answers it dead (deadProviderPlacement: a linked file the provider mints an
-// empty download link for) and NO pre-seeded health. This is the pure
+// answers it dead (deadProviderPlacement) and NO pre-seeded health. This is the pure
 // CHECK/managed scenario: the sweep discovers the entry on its own with no arr
 // involvement.
 func seedManagedEntry(t *testing.T, m *Manager, hash, name string) {
@@ -217,7 +216,8 @@ func healingFixture(t *testing.T) (*Manager, *Repair, *fakeArrServer) {
 	cfg.Debrids = []config.Debrid{{Name: "prov"}, {Name: "prov2"}}
 
 	healing := &fakeDebridClient{
-		cfg: config.Debrid{Name: "prov"},
+		cfg:     config.Debrid{Name: "prov"},
+		linkErr: errProviderSaysGone,
 		checkFn: func(tr *debridTypes.Torrent) (*debridTypes.Torrent, error) {
 			tr.Status = debridTypes.TorrentStatusDownloaded
 			tr.Files = map[string]debridTypes.File{

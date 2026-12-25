@@ -311,7 +311,8 @@ func (s *Storage) ClearRepairRuns() error {
 //	                  without one is inconclusive; version 2 called it a missing
 //	                  article, and PRUNE / ARR-DELETE acted on it. A file
 //	                  already flagged IsDeleted is asked about again instead of
-//	                  being condemned from the flag.
+//	                  being condemned from the flag. Debrid: a hoster outage and an
+//	                  empty link from our own record or cache are inconclusive.
 const RepairProbeVersion = 3
 
 // HealthStatus is the rolled-up state of an entry as seen by the repair system.
