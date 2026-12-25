@@ -1672,7 +1672,7 @@ func (r *Repair) suspectConfirmsTakedown(ctx context.Context, entry *storage.Ent
 	if placementFile == nil || (placementFile.Link == "" && placementFile.Id == "") {
 		return false
 	}
-	_, err := client.GetDownloadLink(placement.ID, torrentProbeFile(placementFile, file))
+	_, err := client.GetDownloadLink(ctx, placement.ID, torrentProbeFile(placementFile, file))
 	if err == nil {
 		return false
 	}
@@ -1702,7 +1702,7 @@ func (r *Repair) probeTorrentFileByUnrestrict(ctx context.Context, entry *storag
 	placement := entry.GetActiveProvider()
 	placementFile := placement.Files[name]
 
-	downloadLink, err := client.GetDownloadLink(placement.ID, torrentProbeFile(placementFile, file))
+	downloadLink, err := client.GetDownloadLink(ctx, placement.ID, torrentProbeFile(placementFile, file))
 	if err == nil && !downloadLink.Empty() {
 		if !payloadProbe {
 			res.healthy = true
@@ -1833,7 +1833,7 @@ func (r *Repair) readTorrentPayload(ctx context.Context, entry *storage.Entry, f
 		return 0, fmt.Errorf("placement file %q not found", name)
 	}
 	probeFile := torrentProbeFile(placementFile, file)
-	downloadLink, err := client.GetDownloadLink(placement.ID, probeFile)
+	downloadLink, err := client.GetDownloadLink(ctx, placement.ID, probeFile)
 	if err != nil {
 		return 0, err
 	}
@@ -1860,7 +1860,7 @@ func (r *Repair) readTorrentPayload(ctx context.Context, entry *storage.Entry, f
 	// probe healthy or let the fresh URL's own bytes decide. It cannot turn a
 	// refused cached URL into a broken verdict.
 	_ = client.DeleteLink(downloadLink)
-	fresh, mintErr := client.GetDownloadLink(placement.ID, probeFile)
+	fresh, mintErr := client.GetDownloadLink(ctx, placement.ID, probeFile)
 	if mintErr != nil || fresh.Empty() {
 		r.logger.Debug().Err(mintErr).
 			Str("component", "CHECK").

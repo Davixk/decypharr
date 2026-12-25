@@ -88,7 +88,7 @@ func (c *lifecycleDebridClient) GetTorrents() ([]*debridTypes.Torrent, error) {
 	return nil, nil
 }
 
-func (c *lifecycleDebridClient) GetDownloadLink(id string, file *debridTypes.File) (debridTypes.DownloadLink, error) {
+func (c *lifecycleDebridClient) GetDownloadLink(_ context.Context, id string, file *debridTypes.File) (debridTypes.DownloadLink, error) {
 	if c.getLink != nil {
 		return c.getLink(id, file)
 	}

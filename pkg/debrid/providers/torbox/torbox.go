@@ -128,6 +128,10 @@ func (tb *Torbox) Logger() zerolog.Logger {
 
 // doGet performs a GET request and unmarshals the response
 func (tb *Torbox) doGet(endpoint string, queryParams map[string]string, result any) (*http.Response, error) {
+	return tb.doGetContext(context.Background(), endpoint, queryParams, result)
+}
+
+func (tb *Torbox) doGetContext(ctx context.Context, endpoint string, queryParams map[string]string, result any) (*http.Response, error) {
 	u, err := url.Parse(tb.Host + endpoint)
 	if err != nil {
 		return nil, err
@@ -141,7 +145,7 @@ func (tb *Torbox) doGet(endpoint string, queryParams map[string]string, result a
 		u.RawQuery = q.Encode()
 	}
 
-	req, err := http.NewRequest(http.MethodGet, u.String(), nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
 	if err != nil {
 		return nil, err
 	}
@@ -377,12 +381,12 @@ func (tb *Torbox) GetTorrent(torrentId string) (*types.Torrent, error) {
 // as a new snapshot. On failure the previous snapshot is left in place — a
 // refresh that could not complete must not destroy what we already knew.
 // Callers must hold downloadPresentMu.
-func (tb *Torbox) loadDownloadPresent() error {
+func (tb *Torbox) loadDownloadPresent(ctx context.Context) error {
 	offset := 0
 	present := make(map[string]bool)
 	for {
 		var res TorrentsListResponse
-		resp, err := tb.doGet("/api/torrents/mylist", map[string]string{"offset": fmt.Sprintf("%d", offset)}, &res)
+		resp, err := tb.doGetContext(ctx, "/api/torrents/mylist", map[string]string{"offset": fmt.Sprintf("%d", offset)}, &res)
 		if err != nil {
 			return err
 		}
@@ -406,25 +410,25 @@ func (tb *Torbox) loadDownloadPresent() error {
 // deliberately does NOT refresh a stale snapshot: staleness only matters on a
 // miss, and forcing a reload on every hit would walk the whole torrent list far
 // too often.
-func (tb *Torbox) snapshot() (*downloadPresentSnapshot, error) {
+func (tb *Torbox) snapshot(ctx context.Context) (*downloadPresentSnapshot, error) {
 	if snap := tb.downloadPresent.Load(); snap != nil {
 		return snap, nil
 	}
-	return tb.refreshSnapshot()
+	return tb.refreshSnapshot(ctx)
 }
 
 // refreshSnapshot reloads the snapshot unless a concurrent probe already
 // produced a fresh one. Serialized on downloadPresentMu with a re-check inside,
 // so a sweep in which many files miss pays for ONE list walk per TTL rather
 // than one per file.
-func (tb *Torbox) refreshSnapshot() (*downloadPresentSnapshot, error) {
+func (tb *Torbox) refreshSnapshot(ctx context.Context) (*downloadPresentSnapshot, error) {
 	tb.downloadPresentMu.Lock()
 	defer tb.downloadPresentMu.Unlock()
 
 	if current := tb.downloadPresent.Load(); current.fresh() {
 		return current, nil
 	}
-	if err := tb.loadDownloadPresent(); err != nil {
+	if err := tb.loadDownloadPresent(ctx); err != nil {
 		return nil, err
 	}
 	return tb.downloadPresent.Load(), nil
@@ -540,11 +544,11 @@ func (tb *Torbox) DeleteTorrent(torrentId string) error {
 	return nil
 }
 
-func (tb *Torbox) GetDownloadLink(id string, file *types.File) (types.DownloadLink, error) {
-	return tb.accountsManager.GetDownloadLink(id, file, tb.fetchDownloadLink)
+func (tb *Torbox) GetDownloadLink(ctx context.Context, id string, file *types.File) (types.DownloadLink, error) {
+	return tb.accountsManager.GetDownloadLink(ctx, id, file, tb.fetchDownloadLink)
 }
 
-func (tb *Torbox) fetchDownloadLink(account *account.Account, id string, file *types.File) (types.DownloadLink, error) {
+func (tb *Torbox) fetchDownloadLink(_ context.Context, account *account.Account, id string, file *types.File) (types.DownloadLink, error) {
 	query := url.Values{}
 	query.Set("token", account.Token)
 	query.Set("torrent_id", id)
@@ -690,7 +694,7 @@ func (tb *Torbox) RefreshDownloadLinks() error {
 // before any dead verdict, and if that refresh cannot be completed the answer
 // is indeterminate. An absence we cannot currently verify is never death.
 func (tb *Torbox) CheckFile(ctx context.Context, infohash, link string) error {
-	snap, err := tb.snapshot()
+	snap, err := tb.snapshot(ctx)
 	if err != nil {
 		return fmt.Errorf("%w: torbox check: loading download_present snapshot: %w", types.ErrAvailabilityIndeterminate, err)
 	}
@@ -712,7 +716,7 @@ func (tb *Torbox) CheckFile(ctx context.Context, infohash, link string) error {
 
 	// Missing from a snapshot that may predate the torrent. Re-confirm.
 	if !snap.fresh() {
-		refreshed, err := tb.refreshSnapshot()
+		refreshed, err := tb.refreshSnapshot(ctx)
 		if err != nil {
 			return fmt.Errorf("%w: torbox check: torrent %s absent from a stale snapshot that could not be refreshed: %w",
 				types.ErrAvailabilityIndeterminate, torrentID, err)

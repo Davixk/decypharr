@@ -218,7 +218,7 @@ func decodeAllDebridResponse(resp *http.Response, result any) error {
 	return nil
 }
 
-func (ad *AllDebrid) doAccountRequest(account *account.Account, endpoint string, queryParams map[string]string, result any) (*http.Response, error) {
+func (ad *AllDebrid) doAccountRequest(ctx context.Context, account *account.Account, endpoint string, queryParams map[string]string, result any) (*http.Response, error) {
 	u, err := url.Parse(ad.Host + endpoint)
 	if err != nil {
 		return nil, err
@@ -232,7 +232,7 @@ func (ad *AllDebrid) doAccountRequest(account *account.Account, endpoint string,
 		u.RawQuery = q.Encode()
 	}
 
-	req, err := http.NewRequest(http.MethodGet, u.String(), nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
 	if err != nil {
 		return nil, err
 	}
@@ -668,10 +668,10 @@ func (ad *AllDebrid) DeleteTorrent(torrentId string) error {
 	return nil
 }
 
-func (ad *AllDebrid) fetchDownloadLink(account *account.Account, id string, file *types.File) (types.DownloadLink, error) {
+func (ad *AllDebrid) fetchDownloadLink(ctx context.Context, account *account.Account, id string, file *types.File) (types.DownloadLink, error) {
 	var data DownloadLink
 
-	_, err := ad.doAccountRequest(account, allDebridLinkUnlockEndpoint, map[string]string{"link": file.Link}, &data)
+	_, err := ad.doAccountRequest(ctx, account, allDebridLinkUnlockEndpoint, map[string]string{"link": file.Link}, &data)
 	if err != nil {
 		return types.DownloadLink{}, err
 	}
@@ -694,8 +694,8 @@ func (ad *AllDebrid) fetchDownloadLink(account *account.Account, id string, file
 	return dl, nil
 }
 
-func (ad *AllDebrid) GetDownloadLink(id string, file *types.File) (types.DownloadLink, error) {
-	return ad.accountsManager.GetDownloadLink(id, file, ad.fetchDownloadLink)
+func (ad *AllDebrid) GetDownloadLink(ctx context.Context, id string, file *types.File) (types.DownloadLink, error) {
+	return ad.accountsManager.GetDownloadLink(ctx, id, file, ad.fetchDownloadLink)
 }
 
 // GetTorrents lists only magnets AllDebrid considers ready. Callers that need
@@ -864,7 +864,7 @@ func (ad *AllDebrid) SyncAccounts() {
 }
 
 func (ad *AllDebrid) deleteLink(account *account.Account, downloadLink types.DownloadLink) error {
-	_, err := ad.doAccountRequest(account, allDebridUserLinksDeleteEndpoint, map[string]string{"links": downloadLink.Link}, nil)
+	_, err := ad.doAccountRequest(context.Background(), account, allDebridUserLinksDeleteEndpoint, map[string]string{"links": downloadLink.Link}, nil)
 	if err != nil {
 		return err
 	}

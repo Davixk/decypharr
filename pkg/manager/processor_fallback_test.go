@@ -121,7 +121,7 @@ func (f *fakeDebridClient) IsAvailable(infohashes []string) map[string]bool {
 func (f *fakeDebridClient) Config() config.Debrid  { return f.cfg }
 func (f *fakeDebridClient) Logger() zerolog.Logger { return zerolog.Nop() }
 func (f *fakeDebridClient) SupportsCheck() bool    { return true }
-func (f *fakeDebridClient) GetDownloadLink(string, *debridTypes.File) (debridTypes.DownloadLink, error) {
+func (f *fakeDebridClient) GetDownloadLink(context.Context, string, *debridTypes.File) (debridTypes.DownloadLink, error) {
 	return debridTypes.DownloadLink{}, f.linkErr
 }
 func (f *fakeDebridClient) UpdateTorrent(*debridTypes.Torrent) error        { return nil }

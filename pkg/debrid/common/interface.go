@@ -12,7 +12,7 @@ import (
 type Client interface {
 	SubmitMagnet(tr *types.Torrent) (*types.Torrent, error)
 	CheckStatus(tr *types.Torrent) (*types.Torrent, error)
-	GetDownloadLink(torrentID string, file *types.File) (types.DownloadLink, error)
+	GetDownloadLink(ctx context.Context, torrentID string, file *types.File) (types.DownloadLink, error)
 	DeleteTorrent(torrentId string) error
 	// IsAvailable reports which infohashes a provider already holds cached.
 	//

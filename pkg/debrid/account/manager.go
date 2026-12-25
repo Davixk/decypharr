@@ -1,6 +1,7 @@
 package account
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"slices"
@@ -17,7 +18,7 @@ import (
 	"go.uber.org/ratelimit"
 )
 
-type LinkFetcher func(account *Account, id string, file *types.File) (types.DownloadLink, error)
+type LinkFetcher func(ctx context.Context, account *Account, id string, file *types.File) (types.DownloadLink, error)
 type LinkDeleter func(account *Account, dl types.DownloadLink) error
 type LinksFetcher func(account *Account) ([]types.DownloadLink, error)
 type SyncFunc func(account *Account) error
@@ -218,12 +219,15 @@ func (m *Manager) GetAccount(token string) (*Account, error) {
 // unconditionally, which collapsed every distinct failure mode — hoster gone,
 // rate limited, auth failure, traffic exhausted — into the single
 // indistinguishable symptom "empty download link".
-func (m *Manager) GetDownloadLink(id string, file *types.File, fetcher LinkFetcher) (types.DownloadLink, error) {
+//
+// Once ctx is done no further account mints (Account.GetDownloadLink refuses):
+// nobody is waiting for the link, and each attempt spends that account's budget.
+func (m *Manager) GetDownloadLink(ctx context.Context, id string, file *types.File, fetcher LinkFetcher) (types.DownloadLink, error) {
 	current := m.Current()
 	if current == nil {
 		return types.DownloadLink{}, fmt.Errorf("no active account for debrid %s", m.debrid)
 	}
-	dl, err := current.GetDownloadLink(id, file, fetcher)
+	dl, err := current.GetDownloadLink(ctx, id, file, fetcher)
 	if err == nil {
 		return dl, nil
 	}
@@ -233,7 +237,7 @@ func (m *Manager) GetDownloadLink(id string, file *types.File, fetcher LinkFetch
 		if acc.Token == current.Token {
 			continue
 		}
-		fallbackLink, fallbackErr := acc.GetDownloadLink(id, file, fetcher)
+		fallbackLink, fallbackErr := acc.GetDownloadLink(ctx, id, file, fetcher)
 		if fallbackErr == nil {
 			// Successfully got link from another account. Just return it, no need to switch current account
 			return fallbackLink, nil

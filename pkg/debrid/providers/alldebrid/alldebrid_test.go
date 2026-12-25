@@ -598,7 +598,7 @@ func TestNonStatusOperationsUseV41Routes(t *testing.T) {
 		Size: 100,
 		Link: "https://alldebrid.com/f/movie",
 	}
-	if _, err := ad.fetchDownloadLink(currentAccount, "", file); err != nil {
+	if _, err := ad.fetchDownloadLink(context.Background(), currentAccount, "", file); err != nil {
 		t.Fatalf("fetchDownloadLink() error = %v", err)
 	}
 	if err := ad.deleteLink(currentAccount, types.DownloadLink{Link: file.Link}); err != nil {

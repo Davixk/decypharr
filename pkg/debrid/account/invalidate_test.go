@@ -1,6 +1,7 @@
 package account
 
 import (
+	"context"
 	"testing"
 
 	"github.com/sirrobot01/decypharr/pkg/debrid/types"
@@ -10,7 +11,7 @@ import (
 // answer from a fresh mint.
 func sequenceFetcher(urls ...string) (LinkFetcher, *int) {
 	calls := 0
-	return func(acc *Account, _ string, file *types.File) (types.DownloadLink, error) {
+	return func(_ context.Context, acc *Account, _ string, file *types.File) (types.DownloadLink, error) {
 		url := urls[min(calls, len(urls)-1)]
 		calls++
 		return types.DownloadLink{
@@ -29,7 +30,7 @@ func TestDeleteDownloadLinkForgetsTheCachedURLEvenWhenTheTokenNamesNoAccount(t *
 	m := newTestManager("download-key")
 	fetch, calls := sequenceFetcher("https://cdn.example/dead", "https://cdn.example/fresh")
 
-	dead, err := m.GetDownloadLink("t1", testFile(), fetch)
+	dead, err := m.GetDownloadLink(context.Background(), "t1", testFile(), fetch)
 	if err != nil {
 		t.Fatalf("first mint: %v", err)
 	}
@@ -37,7 +38,7 @@ func TestDeleteDownloadLinkForgetsTheCachedURLEvenWhenTheTokenNamesNoAccount(t *
 
 	_ = m.DeleteDownloadLink(dead, nil)
 
-	fresh, err := m.GetDownloadLink("t1", testFile(), fetch)
+	fresh, err := m.GetDownloadLink(context.Background(), "t1", testFile(), fetch)
 	if err != nil {
 		t.Fatalf("second mint: %v", err)
 	}
@@ -54,9 +55,9 @@ func TestDeleteDownloadLinkKeepsANewerURLForTheSameFile(t *testing.T) {
 	m := newTestManager("key")
 	fetch, calls := sequenceFetcher("https://cdn.example/old", "https://cdn.example/new")
 
-	old, _ := m.GetDownloadLink("t1", testFile(), fetch)
+	old, _ := m.GetDownloadLink(context.Background(), "t1", testFile(), fetch)
 	_ = m.DeleteDownloadLink(old, nil)
-	newer, _ := m.GetDownloadLink("t1", testFile(), fetch)
+	newer, _ := m.GetDownloadLink(context.Background(), "t1", testFile(), fetch)
 	if newer.DownloadLink != "https://cdn.example/new" {
 		t.Fatalf("setup: re-mint returned %q", newer.DownloadLink)
 	}
@@ -64,7 +65,7 @@ func TestDeleteDownloadLinkKeepsANewerURLForTheSameFile(t *testing.T) {
 	// A late invalidation of the OLD url, from a reader that was still using it.
 	_ = m.DeleteDownloadLink(old, nil)
 
-	got, _ := m.GetDownloadLink("t1", testFile(), fetch)
+	got, _ := m.GetDownloadLink(context.Background(), "t1", testFile(), fetch)
 	if got.DownloadLink != "https://cdn.example/new" || *calls != 2 {
 		t.Fatalf("a late invalidation of the old URL evicted the newer one: got %q after %d mints", got.DownloadLink, *calls)
 	}
