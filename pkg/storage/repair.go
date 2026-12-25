@@ -337,7 +337,10 @@ type BrokenFile struct {
 	InfoHash  string          `json:"info_hash,omitempty"`
 	Protocol  config.Protocol `json:"protocol,omitempty"`
 	Reason    string          `json:"reason,omitempty"`
-	Size      int64           `json:"size,omitempty"`
+	// Detail is the error text behind Reason, truncated: what the provider or
+	// reader actually answered.
+	Detail string `json:"detail,omitempty"`
+	Size   int64  `json:"size,omitempty"`
 
 	// Arr re-acquire payload. Empty when source=managed or when no Arr owns
 	// the file.

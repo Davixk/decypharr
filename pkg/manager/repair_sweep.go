@@ -190,18 +190,69 @@ func buildCaseIndex(s *storage.Storage) map[string][]string {
 
 // fileResult is the outcome of probing one file in an entry.
 type fileResult struct {
-	name     string
-	infoHash string
-	protocol config.Protocol
-	healthy  bool
-	broken   bool
-	reason   string // populated only when broken or unknown
+	name      string
+	entryName string // entry folder the file belongs to, for the log
+	infoHash  string
+	protocol  config.Protocol
+	healthy   bool
+	broken    bool
+	reason    string // populated only when broken or unknown
+	detail    string // error text behind a broken verdict, see condemn
 	// caseVariant is set when the file's InfoHash had no exact main-store row
 	// and the probe resolved it to a row stored under another casing; infoHash
 	// then holds that row's key. tagCaseVariant folds it into reason once the
 	// probe (and any re-probe) is final, so the retry and gap logic still see
 	// the plain verdict reason.
 	caseVariant bool
+}
+
+// maxVerdictDetail bounds the error text persisted per broken file, in bytes.
+const maxVerdictDetail = 300
+
+// condemn records a broken verdict on res together with the evidence for it:
+// one Warn line now, and the error text on the health record (BrokenFile.Detail)
+// for as long as that record lives. A broken verdict is what PRUNE and
+// ARR-DELETE act on, and once the error was discarded nothing could say which
+// provider answered what.
+func (r *Repair) condemn(res fileResult, kind, reason string, err error) fileResult {
+	res.broken = true
+	res.reason = reason
+	if err == nil {
+		err = errors.New("the read reported success but returned no bytes")
+	}
+	replies := nntp.FormatProviderReplies(nntp.ProviderReplies(err))
+	res.detail = err.Error()
+	if replies != "" {
+		// First, so truncation cuts the prose and not the answers.
+		res.detail = "[" + replies + "] " + res.detail
+	}
+	if len(res.detail) > maxVerdictDetail {
+		res.detail = strings.ToValidUTF8(res.detail[:maxVerdictDetail], "")
+	}
+
+	event := r.logger.Warn().
+		Err(err).
+		Str("component", "CHECK").
+		Str("entry", res.entryName).
+		Str("file", res.name).
+		Str("infohash", res.infoHash).
+		Str("kind", kind).
+		Str("reason", reason)
+	if replies != "" {
+		event = event.Str("provider_replies", replies)
+	}
+	var probe *usenet.ReadProbeError
+	if errors.As(err, &probe) {
+		event = event.Int64("offset", probe.Offset).
+			Int64("window", probe.Window).
+			Int64("read", probe.Read).
+			Int64("reader_size", probe.ReaderSize)
+		if probe.SegmentBytes > 0 {
+			event = event.Int64("segment_bytes", probe.SegmentBytes)
+		}
+	}
+	event.Msg("CHECK: file is broken")
+	return res
 }
 
 // reasonCaseVariant tags a file whose InfoHash only matched its entry row
@@ -1190,7 +1241,7 @@ func (r *Repair) lookupProbeEntry(hash string, memo *healCache) (entry *storage.
 
 func (r *Repair) probeFile(ctx context.Context, item *storage.EntryItem, name string, opts RepairRunOptions, payloadProbe bool, prior storage.HealthStatus, memo *healCache) fileResult {
 	file := item.Files[name]
-	res := fileResult{name: name}
+	res := fileResult{name: name, entryName: item.Name}
 
 	if file == nil || file.InfoHash == "" {
 		// A listed file with no infohash cannot be resolved to any placement or
@@ -1278,9 +1329,7 @@ func (r *Repair) probeNZBFile(ctx context.Context, entry *storage.Entry, name st
 		res.reason = "usenet_probe_indeterminate"
 		return res
 	case errors.Is(err, customerror.UsenetSegmentMissingError):
-		res.broken = true
-		res.reason = "usenet_segment_missing"
-		return res
+		return r.condemn(res, "usenet", "usenet_segment_missing", err)
 	case isDeadContentVerdict(err):
 		// A DEFINITIVE statement that the content is gone — today, the durable
 		// IsDeleted flag, which only a 430/423 or a zero-payload article can set.
@@ -1289,9 +1338,7 @@ func (r *Repair) probeNZBFile(ctx context.Context, entry *storage.Entry, name st
 		// condition `usenet_probe_error` and left the entry non-actionable, so an
 		// entry that served an EMPTY directory to every client was recorded as
 		// "could not reach a verdict" rather than dead.
-		res.broken = true
-		res.reason = deadContentReason(err, "usenet_content_missing")
-		return res
+		return r.condemn(res, "usenet", deadContentReason(err, "usenet_content_missing"), err)
 	default:
 		// Everything unclassified — including a file with a genuinely empty
 		// segment list — stays here: never healthy, never broken.
@@ -1547,9 +1594,7 @@ func (r *Repair) probeTorrentFileByUnrestrict(ctx context.Context, entry *storag
 	// from a hoster flap; splitting it out is what lets a sweep find dead content
 	// the read path may never have touched.
 	if customerror.IsContentTakedown(err) {
-		res.broken = true
-		res.reason = "debrid_takedown"
-		return res
+		return r.condemn(res, "provider", "debrid_takedown", err)
 	}
 	// 🔴 ANY DEFINITIVE "CANNOT BE SERVED" IS BROKEN, not just a legal takedown.
 	//
@@ -1565,9 +1610,7 @@ func (r *Repair) probeTorrentFileByUnrestrict(ctx context.Context, entry *storag
 	// — and testing the definitive one first keeps that separation legible
 	// instead of relying on the reader to know it.
 	if customerror.IsContentPermanentlyGone(err) {
-		res.broken = true
-		res.reason = "provider_content_gone"
-		return res
+		return r.condemn(res, "provider", "provider_content_gone", err)
 	}
 	if errors.Is(err, debridTypes.ErrAvailabilityIndeterminate) {
 		res.reason = "provider_probe_indeterminate"
@@ -1591,9 +1634,7 @@ func (r *Repair) probeTorrentFileByUnrestrict(ctx context.Context, entry *storag
 		return res
 	}
 	if err == nil || errors.Is(err, debridTypes.EmptyDownloadLinkError) {
-		res.broken = true
-		res.reason = "empty_download_link"
-		return res
+		return r.condemn(res, "provider", "empty_download_link", debridTypes.EmptyDownloadLinkError)
 	}
 	res.reason = "unrestrict_link_error"
 	return res
@@ -1629,11 +1670,9 @@ func (r *Repair) verifyPayload(ctx context.Context, res fileResult, kind string,
 	case err == nil && n > 0:
 		res.healthy = true
 	case isDeadContentVerdict(err):
-		res.broken = true
-		res.reason = kind + "_payload_missing"
+		return r.condemn(res, kind, kind+"_payload_missing", err)
 	case err == nil:
-		res.broken = true
-		res.reason = kind + "_payload_empty"
+		return r.condemn(res, kind, kind+"_payload_empty", nil)
 	default:
 		res.reason = kind + "_payload_indeterminate"
 	}
@@ -1744,11 +1783,13 @@ func (r *Repair) readPayloadFromURL(ctx context.Context, entry *storage.Entry, f
 			// (curl reports CURLE_PARTIAL_FILE), not a transport hiccup: a
 			// dropped connection normally fails before the status or after some
 			// bytes. Treat it as definitively gone rather than healthy.
-			return total, customerror.NewContentGoneError(
-				fmt.Errorf("file %q returned a success status with zero bytes at offset %d", name, off))
+			return total, &usenet.ReadProbeError{Offset: off, Window: window, ReaderSize: target.Size,
+				Err: customerror.NewContentGoneError(
+					fmt.Errorf("file %q returned a success status with zero bytes at offset %d", name, off))}
 		}
 		if err != nil {
-			return total + counter.n, err
+			return total + counter.n, &usenet.ReadProbeError{
+				Offset: off, Window: window, Read: counter.n, ReaderSize: target.Size, Err: err}
 		}
 		total += counter.n
 	}
@@ -1868,6 +1909,7 @@ func (r *Repair) brokenFiles(c *candidate, results []fileResult) []storage.Broke
 			InfoHash:  res.infoHash,
 			Protocol:  res.protocol,
 			Reason:    res.reason,
+			Detail:    res.detail,
 		}
 		if file, ok := c.item.Files[res.name]; ok && file != nil {
 			bf.Size = file.Size

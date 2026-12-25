@@ -901,8 +901,9 @@ func (u *Usenet) CheckFileAvailability(ctx context.Context, file *storage.NZBFil
 // does not disturb (or inherit) the shared streaming reader cache. The whole
 // reader, including its disk buffer, is torn down before returning.
 //
-// Errors are returned unwrapped so the caller can classify them: a definitive
-// content-missing verdict means dead, anything else means indeterminate.
+// A failed read is returned as a *ReadProbeError that wraps the reader's error,
+// so the caller can classify it: a definitive content-missing verdict means
+// dead, anything else means indeterminate.
 func (u *Usenet) CheckFileReadable(ctx context.Context, nzoID, filename string, window int64, points int) (int64, error) {
 	if window <= 0 {
 		window = readableProbeBytes
@@ -936,6 +937,43 @@ func (u *Usenet) CheckFileReadable(ctx context.Context, nzoID, filename string, 
 		window = size
 	}
 
+	return u.probeReadable(ctx, readerAt, filename, size, segmentPayloadBytes(file), window, points)
+}
+
+// segmentPayloadBytes is the file size the NZB's segment map adds up to.
+func segmentPayloadBytes(file *storage.NZBFile) int64 {
+	var total int64
+	for i := range file.Segments {
+		total += file.Segments[i].Bytes
+	}
+	return total
+}
+
+// ReadProbeError says WHERE a readability probe failed, next to why. A verdict
+// built on it can delete content, so the evidence has to survive the read.
+type ReadProbeError struct {
+	Offset       int64 // offset of the failing window
+	Window       int64 // bytes asked for
+	Read         int64 // bytes delivered before the failure
+	ReaderSize   int64 // file size the reader reported
+	SegmentBytes int64 // file size the NZB segment map adds up to, 0 if unknown
+	Err          error
+}
+
+func (e *ReadProbeError) Error() string {
+	return fmt.Sprintf("read %d of %d bytes at offset %d (reader size %d, segment bytes %d): %v",
+		e.Read, e.Window, e.Offset, e.ReaderSize, e.SegmentBytes, e.Err)
+}
+
+func (e *ReadProbeError) Unwrap() error { return e.Err }
+
+// probeReader is the part of the streaming reader the readability probe uses.
+type probeReader interface {
+	ReadAtContext(ctx context.Context, p []byte, off int64) (int, error)
+}
+
+// probeReadable is CheckFileReadable's read ladder over an already open reader.
+func (u *Usenet) probeReadable(ctx context.Context, readerAt probeReader, filename string, size, segmentBytes, window int64, points int) (int64, error) {
 	buf := make([]byte, window)
 	var total int64
 	for _, off := range SampleOffsets(size, window, points) {
@@ -943,14 +981,18 @@ func (u *Usenet) CheckFileReadable(ctx context.Context, nzoID, filename string, 
 			return total, err
 		}
 		n, readErr := readerAt.ReadAtContext(ctx, buf, off)
+		failure := &ReadProbeError{
+			Offset: off, Window: window, Read: int64(n), ReaderSize: size, SegmentBytes: segmentBytes, Err: readErr,
+		}
 		if readErr != nil && !errors.Is(readErr, io.EOF) {
-			return total, readErr
+			return total, failure
 		}
 		if n <= 0 {
 			// A read that "succeeds" with no bytes is the exact shape of a dead
 			// region: the segment map promises data the article cannot deliver.
-			return total, customerror.NewArticleNotFoundError(
+			failure.Err = customerror.NewArticleNotFoundError(
 				fmt.Errorf("file %q decoded to zero bytes at offset %d", filename, off))
+			return total, failure
 		}
 		total += int64(n)
 	}
@@ -1061,15 +1103,23 @@ func (u *Usenet) classifyAvailability(fileName string, sampled int, result *nntp
 			return fmt.Errorf("%w for %q: %d of %d sampled segments failed with connection errors",
 				ErrAvailabilityIndeterminate, fileName, result.ErrorCount, result.TotalCount)
 		}
-		// At least some segments are definitively missing.
+		// At least some segments are definitively missing. Carry what every
+		// provider answered for the first of them, so the verdict can be audited.
+		verdict := error(customerror.UsenetSegmentMissingError)
+		if missing := result.FirstMissing(); missing != nil {
+			verdict = nntp.WithProviderReplies(
+				fmt.Errorf("%w: segment %s", customerror.UsenetSegmentMissingError, missing.MessageID),
+				nntp.ProviderReplies(missing.Error))
+		}
 		u.logger.Warn().
 			Str("file", fileName).
+			Str("provider_replies", nntp.FormatProviderReplies(nntp.ProviderReplies(verdict))).
 			Int("sampled_segments", sampled).
 			Int("available_segments", result.FoundCount).
 			Int("missing_segments", notFoundCount).
 			Int("error_count", result.ErrorCount).
 			Msg("File is unavailable - one or more segments are missing")
-		return customerror.UsenetSegmentMissingError
+		return verdict
 	}
 
 	return nil
@@ -1589,6 +1639,12 @@ func (u *Usenet) recordPermanentArticleFailureForGeneration(nzoID, generation, f
 	}
 
 	cause := permanentArticleCause(filename, articleErr)
+	u.logger.Warn().
+		Err(articleErr).
+		Str("nzb_id", nzoID).
+		Str("file", filename).
+		Str("provider_replies", nntp.FormatProviderReplies(nntp.ProviderReplies(articleErr))).
+		Msg("Usenet file marked permanently failed: a read found its articles missing")
 
 	// NOTIFIED AFTER THE LIFECYCLE LOCK IS RELEASED, AND THAT IS NOT A DETAIL.
 	// The handler prunes the entry, which re-enters this package to tear down

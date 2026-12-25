@@ -1,10 +1,14 @@
 package usenet
 
 import (
+	"bytes"
 	"errors"
+	"strings"
 	"sync"
 	"testing"
 
+	"github.com/rs/zerolog"
+	"github.com/sirrobot01/decypharr/internal/nntp"
 	"github.com/sirrobot01/decypharr/pkg/storage"
 )
 
@@ -216,4 +220,35 @@ func TestDeadContentHandlerRunsWithoutTheLifecycleLock(t *testing.T) {
 
 	waitLifecycleSignal(t, reentered, "handler to re-enter the NZB lifecycle lock")
 	waitLifecycleSignal(t, done, "recordPermanentArticleFailure to return")
+}
+
+// A live read's death verdict is what marks a file permanently failed, so what
+// every provider answered has to be on one log line.
+func TestLiveDeathVerdictLogsProviderReplies(t *testing.T) {
+	store := newTestNZBStorage(t)
+	const id = "live-evidence"
+	if err := store.AddNZB(multiFileNZB(id, "movie.mkv")); err != nil {
+		t.Fatalf("AddNZB: %v", err)
+	}
+	var logs bytes.Buffer
+	u := newTestUsenet(store)
+	u.logger = zerolog.New(&logs)
+
+	verdict := nntp.WithProviderReplies(
+		&nntp.Error{Type: nntp.ErrorTypeArticleNotFound, Code: 430, Message: "no such article"},
+		[]nntp.ProviderReply{
+			{Host: "news-a", Code: 430, Class: "article_not_found"},
+			{Host: "news-b", Class: "no_payload"},
+		})
+	if err := u.recordPermanentArticleFailure(id, "movie.mkv", verdict); err == nil {
+		t.Fatal("recordPermanentArticleFailure returned nil")
+	}
+	for _, want := range []string{
+		`"level":"warn"`, `"nzb_id":"live-evidence"`, `"file":"movie.mkv"`,
+		`"provider_replies":"news-a: 430 article_not_found, news-b: no_payload"`,
+	} {
+		if !strings.Contains(logs.String(), want) {
+			t.Errorf("log %q is missing %s", logs.String(), want)
+		}
+	}
 }
