@@ -346,7 +346,8 @@ silently returns an empty list rather than erroring.
 | `candidates` · `skipped_fresh` · `probed` | Entries selected / skipped as too recently checked / actually probed. |
 | `healthy` · `broken` · `unknown` | CHECK verdicts. |
 | `reacquired` | REPAIR: dead entries successfully re-acquired. |
-| `repair_failed` | REPAIR: re-acquire attempts that **errored**. Arr-side failures are **not** counted here — they have their own `arr_delete_failed`. |
+| `repair_failed` | REPAIR: re-acquire attempts that **every usable debrid definitively refused**. Arr-side failures are **not** counted here — they have their own `arr_delete_failed`. |
+| `repair_inconclusive` | REPAIR **reached no answer**: a usable debrid was unreachable, throttled or undecided. PRUNE and ARR-DELETE leave the entry alone and the next sweep retries. A debrid closed to new placements counts only if it already holds a downloaded copy. |
 | `repair_skipped_unsupported` | REPAIR **declined**: the entry's protocol cannot be re-acquired (nzb — see below). |
 | `pruned` | PRUNE: entries deleted decypharr-side. |
 | `prune_skipped_not_eligible` | PRUNE **declined**: only *some* files in the entry are broken, so deleting the whole entry would be wrong. |
@@ -366,7 +367,7 @@ The three `*_skipped_*` counters exist to separate a component that **declined o
 from one that **silently broke**: `reacquired: 0` alone reads as "REPAIR is broken", when the
 truth may be `repair_skipped_unsupported: 40` — REPAIR correctly refusing every nzb entry.
 The matching per-entry reason lands on the health record as `EntryHealth.action_skips`
-(`{"repair"|"prune"|"regrab": "<reason>"}`), and a failed REPAIR attempt records
+(`{"repair"|"prune"|"regrab": "<reason>"}`), and a failed or inconclusive REPAIR attempt records
 `EntryHealth.last_repair_error`.
 
 :::caution[nzb entries cannot be REPAIRed]

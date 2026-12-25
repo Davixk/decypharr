@@ -264,6 +264,7 @@ class RepairManager {
                 <div class="${stats.broken ? 'text-error' : ''}">Broken: <strong>${stats.broken ?? 0}</strong></div>
                 <div class="${stats.reacquired ? 'text-success' : ''}">Repaired: <strong>${stats.reacquired ?? 0}</strong></div>
                 <div class="${stats.repair_failed ? 'text-error' : ''}" title="${RepairManager.STAT_TITLES.repair_failed}">Repair fail: <strong>${stats.repair_failed ?? 0}</strong></div>
+                <div class="${stats.repair_inconclusive ? 'text-warning' : ''}" title="${RepairManager.STAT_TITLES.repair_inconclusive}">Repair undecided: <strong>${stats.repair_inconclusive ?? 0}</strong></div>
                 <div class="${stats.repair_skipped_unsupported ? 'text-warning' : ''}" title="${RepairManager.STAT_TITLES.repair_skipped_unsupported}">Repair n/a: <strong>${stats.repair_skipped_unsupported ?? 0}</strong></div>
                 <div class="${stats.pruned ? 'text-warning' : ''}">Pruned: <strong>${stats.pruned ?? 0}</strong></div>
                 <div class="${stats.prune_skipped_not_eligible ? 'text-warning' : ''}" title="${RepairManager.STAT_TITLES.prune_skipped_not_eligible}">Prune skipped: <strong>${stats.prune_skipped_not_eligible ?? 0}</strong></div>
@@ -712,6 +713,7 @@ class RepairManager {
             ['broken', 'Broken'],
             ['reacquired', 'Repaired'],
             ['repair_failed', 'Repair fail'],
+            ['repair_inconclusive', 'Repair undecided'],
             ['repair_skipped_unsupported', 'Repair n/a'],
             ['pruned', 'Pruned'],
             ['prune_skipped_not_eligible', 'Prune skipped'],
@@ -871,16 +873,18 @@ class RepairManager {
     }
 
     // renderEntryDiagnostics explains, per entry, why the last run's components
-    // did not fix it: last_repair_error is a REPAIR attempt that FAILED, while
+    // did not fix it: last_repair_error is a REPAIR attempt that did not succeed
+    // (undecided when action_skips.repair says repair_inconclusive), while
     // action_skips holds the per-component reason a component DECLINED to act
     // (a decline is not a failure). Both are omitted entirely when absent, so
     // the expanded row keeps its current shape for healthy-path entries.
     renderEntryDiagnostics(h) {
         const rows = [];
-        if (h.last_repair_error) {
-            rows.push(`<div><span class="font-semibold text-error">REPAIR failed:</span> ${this.escape(h.last_repair_error)}</div>`);
-        }
         const skips = h.action_skips || {};
+        if (h.last_repair_error) {
+            const undecided = skips.repair === 'repair_inconclusive';
+            rows.push(`<div><span class="font-semibold ${undecided ? 'text-warning' : 'text-error'}">REPAIR ${undecided ? 'undecided' : 'failed'}:</span> ${this.escape(h.last_repair_error)}</div>`);
+        }
         const labels = {repair: 'REPAIR', prune: 'PRUNE', arr_delete: 'ARR-DELETE'};
         for (const key of ['repair', 'prune', 'arr_delete']) {
             if (!skips[key]) continue;
@@ -1050,6 +1054,7 @@ class RepairManager {
             };
             const repairedCell = `${s.reacquired ?? 0}`
                 + annotate('repair_failed', 'text-error', 'fail')
+                + annotate('repair_inconclusive', 'text-warning', 'undecided')
                 + annotate('repair_skipped_unsupported', 'text-warning', 'n/a');
             const prunedCell = `${s.pruned ?? 0}`
                 + annotate('prune_skipped_not_eligible', 'text-warning', 'skipped');
@@ -1125,7 +1130,8 @@ class RepairManager {
 // These strings are static literals — they are interpolated into HTML
 // attributes and must stay free of quotes and markup.
 RepairManager.STAT_TITLES = {
-    repair_failed: 'REPAIR: re-acquire attempts that errored',
+    repair_failed: 'REPAIR: re-acquire attempts every usable debrid refused',
+    repair_inconclusive: 'REPAIR: a usable debrid gave no definitive answer, so PRUNE and ARR-DELETE left the entry alone; the next sweep retries',
     repair_skipped_unsupported: 'REPAIR declined: the entry protocol cannot be re-acquired (an nzb entry can only be ARR-DELETEd or PRUNEd)',
     prune_skipped_not_eligible: 'PRUNE declined: only some files in the entry are broken, so deleting the whole entry would be wrong',
     arr_delete_failed: 'ARR-DELETE: arr-side failures (arr file-record delete)',

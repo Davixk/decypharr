@@ -308,11 +308,11 @@ func TestPassThatStopsWaitingDeletesNothing(t *testing.T) {
 				if waited := time.Since(start); waited != repairWaitLimit {
 					t.Errorf("the pass waited %s, want %s", waited, repairWaitLimit)
 				}
-				f.requireNotFailed(t, run)
-				f.requireNotAttempted(t, reasonRepairInProgress)
-
 				close(f.release)
 				<-owner
+
+				f.requireNotFailed(t, run)
+				f.requireNotAttempted(t, reasonRepairInProgress)
 			})
 		})
 	}
@@ -468,6 +468,9 @@ func (f *cancelledRepairFixture) requireNotAttempted(t *testing.T, reason string
 	}
 	if !h.LastRepairAt.IsZero() || h.ActionSkips[componentRepair] != reason {
 		t.Errorf("last repair = %v, skip = %q; want no attempt and %q", h.LastRepairAt, h.ActionSkips[componentRepair], reason)
+	}
+	if got := h.ActionSkips[componentPrune]; got != reason {
+		t.Errorf("prune skip = %q, want %q", got, reason)
 	}
 }
 

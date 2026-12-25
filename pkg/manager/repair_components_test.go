@@ -1,7 +1,11 @@
 package manager
 
 import (
+	"cmp"
 	"context"
+	"errors"
+	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -10,6 +14,7 @@ import (
 	"github.com/puzpuzpuz/xsync/v4"
 	"github.com/rs/zerolog"
 	"github.com/sirrobot01/decypharr/internal/config"
+	"github.com/sirrobot01/decypharr/internal/customerror"
 	"github.com/sirrobot01/decypharr/pkg/arr"
 	debrid "github.com/sirrobot01/decypharr/pkg/debrid/common"
 	debridTypes "github.com/sirrobot01/decypharr/pkg/debrid/types"
@@ -339,5 +344,188 @@ func TestPruneOnlyEnforcesDeletionCap(t *testing.T) {
 	}
 	if !strings.Contains(buf.String(), "deletion cap reached") {
 		t.Fatalf("expected deletion-cap WARN, got: %s", buf.String())
+	}
+}
+
+// 🛑 UNKNOWN IS NOT A VERDICT. PRUNE and ARR-DELETE act on a dead entry only after
+// every debrid REPAIR could use has definitively refused it.
+func TestDeletionWaitsUntilEveryUsableDebridRefused(t *testing.T) {
+	var (
+		outage   = errors.New("503 from the provider")
+		takedown = customerror.NewContentTakedownError(nil)
+		// RealDebrid answers a resubmission of taken-down content with an untyped
+		// 451, which it also gives for hashes that are fine.
+		add451 = errors.New("realdebrid API error: Status: 451")
+	)
+	for _, tc := range []struct {
+		name          string
+		check         error // what CHECK hears from prov, the active debrid
+		prov, prov2   error // answers to the resubmission; nil accepts it
+		closed        []string
+		copyOnMissing bool // prov2 holds a downloaded copy, but its client never started
+		firstSighting bool
+		held          bool
+	}{
+		{name: "503 elsewhere", prov: errNotCached, prov2: outage, held: true},
+		{name: "503 on the active debrid", prov: outage, prov2: errNotCached, held: true},
+		{name: "timeout elsewhere", prov: errNotCached, prov2: customerror.NewBackendTimeoutError(nil), held: true},
+		{name: "throttled elsewhere", prov: errProviderSaysGone, prov2: customerror.RateLimitedError, held: true},
+		{name: "every usable debrid refused", prov: errNotCached, prov2: errNotCached},
+		{name: "gone and refused", prov: errProviderSaysGone, prov2: errNotCached},
+		{name: "refused, but seen dead only once", prov: errNotCached, prov2: errNotCached, firstSighting: true},
+		{name: "refused and closed", prov: errNotCached, closed: []string{"prov2"}},
+		{name: "active debrid closed, other refused", prov2: errNotCached, closed: []string{"prov"}},
+		{name: "every debrid closed", closed: []string{"prov", "prov2"}},
+		{name: "503 and closed", prov: outage, closed: []string{"prov2"}, held: true},
+		{name: "closed debrid holds an untried copy", prov: errNotCached, closed: []string{"prov2"}, copyOnMissing: true, held: true},
+		{name: "taken down here, refused elsewhere", check: takedown, prov: add451, prov2: errNotCached},
+		{name: "taken down here, 503 elsewhere", check: takedown, prov: add451, prov2: outage, held: true},
+		{name: "not taken down, untrusted 451 on the add", prov: add451, prov2: errNotCached, held: true},
+	} {
+		for _, path := range []string{"sweep", "batch"} {
+			t.Run(tc.name+"/"+path, func(t *testing.T) {
+				m, r, arrSrv, _ := newRepairCapFixture(t, 0)
+				cfg := config.Get()
+				cfg.Debrids = []config.Debrid{{Name: "prov"}, {Name: "prov2"}}
+				for i := range cfg.Debrids {
+					cfg.Debrids[i].AcceptNewPlacements = boolPointer(!slices.Contains(tc.closed, cfg.Debrids[i].Name))
+				}
+				m.fixer = NewFixer(m)
+
+				answers := map[string]error{"prov": tc.prov, "prov2": tc.prov2}
+				check := cmp.Or[error](tc.check, errProviderSaysGone)
+				for name := range answers {
+					m.clients.Store(name, &fakeDebridClient{cfg: config.Debrid{Name: name}, linkErr: check,
+						submitFn: func(torrent *debridTypes.Torrent) (*debridTypes.Torrent, error) {
+							if slices.Contains(tc.closed, name) {
+								t.Errorf("closed debrid %s received a magnet", name)
+							}
+							return torrent, answers[name]
+						}})
+				}
+				const hash, name = "usable-debrids", "UsableDebrids"
+				seedBrokenEntry(t, m, hash, name)
+				if tc.copyOnMissing {
+					m.clients.Delete("prov2")
+					entry, err := m.storage.Get(hash)
+					if err != nil {
+						t.Fatal(err)
+					}
+					held := *entry.Providers["prov"]
+					held.Provider, held.ID = "prov2", "prov2-held"
+					entry.Providers["prov2"] = &held
+					if err := m.storage.AddOrUpdate(entry); err != nil {
+						t.Fatal(err)
+					}
+				}
+				h, err := m.storage.GetEntryHealth(name)
+				if err != nil {
+					t.Fatal(err)
+				}
+				h.LastCheckedAt = time.Now().Add(time.Minute) // after the entry was stored
+				if tc.check != nil {
+					h.BrokenFiles[0].Reason = "debrid_takedown"
+				}
+				if tc.firstSighting {
+					h.DeadObservations = nil
+				}
+				if err := m.storage.SaveEntryHealth(h); err != nil {
+					t.Fatal(err)
+				}
+
+				pass := func() *storage.RepairRun {
+					run := newRun(t, m)
+					actions := repairActions{repair: true, prune: true, arrDelete: true}
+					if path == "batch" {
+						healths, _ := r.collectBrokenHealths([]string{name}, false)
+						r.repairBroken(context.Background(), run, healths, actions, r.newDeletionBudget(run.ID))
+						return run
+					}
+					cands := map[string]*candidate{name: arrLinkedCandidate(t, m, name)}
+					if err := r.probeAndHealCandidates(context.Background(), run, cands, []string{name}, newHealCache(), RepairRunOptions{UnrestrictLink: true}, actions, r.newDeletionBudget(run.ID)); err != nil {
+						t.Fatal(err)
+					}
+					return run
+				}
+				run := pass()
+
+				if tc.held {
+					if !entryExists(t, m, hash) || arrSrv.totalCalls() != 0 {
+						t.Fatalf("an unanswered repair let deletion proceed: pruned = %d, arr calls = %d", run.Stats.Pruned, arrSrv.totalCalls())
+					}
+					if s := run.Stats; s.RepairInconclusive != 1 || s.RepairFailed+s.PruneSkippedNotEligible+s.ArrSkippedNoLink != 0 {
+						t.Errorf("stats = %+v, want exactly one inconclusive repair", s)
+					}
+					h, err := m.storage.GetEntryHealth(name)
+					if err != nil {
+						t.Fatal(err)
+					}
+					for _, component := range []string{componentRepair, componentPrune, componentArrDelete} {
+						if got := h.ActionSkips[component]; got != "repair_inconclusive" {
+							t.Errorf("%s skip = %q, want repair_inconclusive", component, got)
+						}
+					}
+					if h.LastRepairAt.IsZero() || h.LastRepairError == "" || !h.IsDue(time.Now(), time.Hour) {
+						t.Errorf("health = %+v, want the attempt recorded and the entry due", h)
+					}
+					if tc.copyOnMissing {
+						return
+					}
+					// Every debrid answers now, so the next run decides.
+					answers["prov"], answers["prov2"] = errNotCached, errNotCached
+					run = pass()
+				}
+				if got := run.Stats.RepairFailed; got != 1 {
+					t.Errorf("repair_failed = %d, want 1", got)
+				}
+				if gone := !entryExists(t, m, hash); gone == tc.firstSighting || (arrSrv.deleteCalls() == 1) != gone {
+					t.Errorf("deleted = %t, arr deletes = %d; want deleted = %t", gone, arrSrv.deleteCalls(), !tc.firstSighting)
+				}
+				if got := run.Stats.AwaitingReconfirmation; (got == 1) != tc.firstSighting {
+					t.Errorf("awaiting_reconfirmation = %d", got)
+				}
+			})
+		}
+	}
+}
+
+// A stored takedown is the word of the debrid that was active when it was
+// recorded. Once the entry has moved, it says nothing about the new one.
+func TestStoredTakedownDoesNotSpeakForAnotherDebrid(t *testing.T) {
+	for _, moved := range []bool{false, true} {
+		t.Run(fmt.Sprintf("moved=%t", moved), func(t *testing.T) {
+			m, r, _, _ := newRepairCapFixture(t, 0)
+			m.clients.Store("prov", &fakeDebridClient{cfg: config.Debrid{Name: "prov"}, linkErr: errProviderSaysGone,
+				submitFn: func(*debridTypes.Torrent) (*debridTypes.Torrent, error) { return nil, errors.New("503") }})
+			const hash, name = "stored-takedown", "StoredTakedown"
+			seedBrokenEntry(t, m, hash, name)
+			h, err := m.storage.GetEntryHealth(name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			h.LastCheckedAt = time.Now() // the second the entry was stored in, or the next
+			if !moved {
+				h.LastCheckedAt = h.LastCheckedAt.Add(time.Minute)
+			}
+			h.BrokenFiles[0].Reason = reasonCaseVariant + ":debrid_takedown"
+			if err := m.storage.SaveEntryHealth(h); err != nil {
+				t.Fatal(err)
+			}
+			if moved {
+				entry, err := m.storage.Get(hash)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := m.storage.AddOrUpdate(entry); err != nil {
+					t.Fatal(err)
+				}
+			}
+			run := newRun(t, m)
+			healths, _ := r.collectBrokenHealths([]string{name}, false)
+			r.repairBroken(context.Background(), run, healths, repairActions{repair: true, prune: true}, r.newDeletionBudget(run.ID))
+			if got := entryExists(t, m, hash); got != moved {
+				t.Errorf("entry exists = %t, want %t (stats %+v)", got, moved, run.Stats)
+			}
+		})
 	}
 }

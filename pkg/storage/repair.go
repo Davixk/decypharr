@@ -56,7 +56,9 @@ const (
 //
 //	CHECK   → Probed / Healthy / Broken / Unknown (detection only).
 //	REPAIR  → Reacquired: dead items re-acquired across providers.
-//	          RepairFailed: re-acquire attempts that were MADE and errored.
+//	          RepairFailed: re-acquire attempts every usable debrid refused.
+//	          RepairInconclusive: attempts some usable debrid never answered;
+//	          PRUNE and ARR-DELETE left those entries alone.
 //	          RepairSkippedUnsupported: dead items REPAIR structurally cannot
 //	          re-acquire (usenet has no re-insert analogue) or whose entry row
 //	          has vanished — attempts that were never made.
@@ -98,6 +100,7 @@ type RepairRunStats struct {
 
 	Reacquired               int `json:"reacquired"`
 	RepairFailed             int `json:"repair_failed"`
+	RepairInconclusive       int `json:"repair_inconclusive"`
 	RepairSkippedUnsupported int `json:"repair_skipped_unsupported"`
 
 	Pruned                  int `json:"pruned"`

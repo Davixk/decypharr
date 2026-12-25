@@ -75,7 +75,7 @@ You can force a recheck on any one entry from the Browse UI or the API. This wor
 | `recheck_interval`        | How long a healthy entry's check stays fresh before it becomes a candidate again.        | `168h`      |
 | `arrs`                    | Optional filter when `source=arr`. Empty list means all eligible Arrs.                   | `[]`        |
 | `auto_repair`             | **DEPRECATED and ignored.** Kept only so older configs still load. See the caution below. | — |
-| `repair`                  | REPAIR component: re-acquire a dead item from the providers. Non-destructive.            | `true` (when unset) |
+| `repair`                  | REPAIR component: re-acquire a dead item from the providers. Non-destructive. While a usable debrid has given no definitive answer, `prune` and `arr_delete` leave the entry alone with skip reason `repair_inconclusive`, and the next sweep retries. | `true` (when unset) |
 | `arr_delete`              | ARR-DELETE component: delete the Arr's file record, and nothing else by itself. Destructive. Formerly `regrab`, still accepted as an alias. | `false` |
 | `arr_search`              | Sub-action of `arr_delete`: ask the Arr for a replacement after the delete. Does nothing on its own. | `false` |
 | `arr_blocklist`           | Sub-action of `arr_delete`: ban the release globally and permanently. Does nothing on its own. | `false` |

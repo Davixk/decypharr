@@ -7,6 +7,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -432,6 +433,10 @@ const (
 	// reasonRepairInProgress: someone else's repair of this entry was still
 	// running when the sweep stopped waiting. Its outcome decides, next run.
 	reasonRepairInProgress = "repair_in_progress"
+	// reasonRepairInconclusive: a debrid the re-acquire could use did not answer
+	// it definitively (an outage, a timeout, a throttle). Only a refusal by every
+	// usable debrid is a failed repair.
+	reasonRepairInconclusive = "repair_inconclusive"
 
 	// reasonPruneNoBrokenFiles / reasonPrunePartialEntry / reasonPruneNoInfohash
 	// are the three ways pruneEligible declines. reasonPrunePartialEntry is the
@@ -473,13 +478,20 @@ const (
 // never attempted: previously both produced reacquired=0, repair_failed=0 and
 // last_repair_at=never, simultaneously, which is an unreadable run record.
 type repairAttempt struct {
-	reacquired  int    // infohashes successfully re-acquired
-	failed      int    // re-acquire attempts that were made and errored
-	unsupported int    // dead placements REPAIR structurally cannot re-acquire
-	attempted   bool   // at least one re-acquire was actually invoked
-	err         string // reason the last failed attempt failed
-	skip        string // reason REPAIR declined, when it never attempted anything
-	undecided   bool   // a repair was cut short or is still running: delete nothing this run
+	reacquired   int    // infohashes successfully re-acquired
+	failed       int    // re-acquire attempts that every usable debrid refused
+	inconclusive int    // re-acquire attempts some usable debrid never answered
+	unsupported  int    // dead placements REPAIR structurally cannot re-acquire
+	attempted    bool   // at least one re-acquire was actually invoked
+	err          string // why the last attempt that did not succeed did not
+	skip         string // reason REPAIR declined or reached no outcome
+	hold         string // reason PRUNE and ARR-DELETE must wait: REPAIR has no outcome yet
+}
+
+// undecided records that REPAIR has no outcome, so nothing may be deleted this run.
+func (a *repairAttempt) undecided(reason string) {
+	a.skip = reason
+	a.hold = reason
 }
 
 // executeSweep is the body of a sweep: enumerate, filter due, probe, repair.
@@ -606,6 +618,7 @@ func (r *Repair) executeSweep(ctx context.Context, run *storage.RepairRun, opts 
 		Int("healthy", run.Stats.Healthy).
 		Int("reacquired", run.Stats.Reacquired).
 		Int("repair_failed", run.Stats.RepairFailed).
+		Int("repair_inconclusive", run.Stats.RepairInconclusive).
 		Int("repair_skipped_unsupported", run.Stats.RepairSkippedUnsupported).
 		Int("pruned", run.Stats.Pruned).
 		Int("prune_skipped_not_eligible", run.Stats.PruneSkippedNotEligible).
@@ -726,14 +739,19 @@ func (r *Repair) probeAndHealCandidates(ctx context.Context, run *storage.Repair
 			// Still dead after REPAIR (re-acquire): run the destructive
 			// components (PRUNE and/or ARR-DELETE) for just this item, bounded by
 			// the per-run deletion budget. Independent and knob-gated.
-			if h.Status == storage.HealthBroken && !attempt.undecided {
-				r.actOnDeadEntry(gctx, run, &runMu, name, h, actions, budget)
+			if h.Status == storage.HealthBroken {
+				if attempt.hold != "" {
+					r.holdDeadEntry(run, &runMu, name, h, actions, attempt.hold)
+				} else {
+					r.actOnDeadEntry(gctx, run, &runMu, name, h, actions, budget)
+				}
 			}
 
 			runMu.Lock()
 			run.Stats.Probed++
 			run.Stats.Reacquired += attempt.reacquired
 			run.Stats.RepairFailed += attempt.failed
+			run.Stats.RepairInconclusive += attempt.inconclusive
 			run.Stats.RepairSkippedUnsupported += attempt.unsupported
 			switch h.Status {
 			case storage.HealthHealthy:
@@ -1984,7 +2002,8 @@ func (r *Repair) autoHealResults(ctx context.Context, results []fileResult, heal
 
 	var attempt repairAttempt
 	for infoHash, indices := range byHash {
-		if !r.tryReacquireInfoHash(ctx, infoHash, "", heal, &attempt) {
+		takenDown := !slices.ContainsFunc(indices, func(i int) bool { return !isTakedownReason(results[i].reason) })
+		if !r.tryReacquireInfoHash(ctx, infoHash, "", takenDown, heal, &attempt) {
 			continue
 		}
 		for _, i := range indices {
@@ -2002,9 +2021,13 @@ func (r *Repair) autoHealResults(ctx context.Context, results []fileResult, heal
 // no-reprobe path (reacquireDeadEntry) so the two cannot drift — they had
 // already drifted into two different, and differently wrong, protocol filters.
 //
+// takenDown says the active provider answered a legal takedown for every broken
+// file of infoHash. That is its definitive refusal, whatever it answers to the
+// resubmission: RealDebrid's own takedown answer there is not a trusted one.
+//
 // heal may be nil (the batch path has no per-run memo); healCache.do handles it.
 // Every negative outcome is counted and named on attempt rather than dropped.
-func (r *Repair) tryReacquireInfoHash(ctx context.Context, infoHash, entryName string, heal *healCache, attempt *repairAttempt) bool {
+func (r *Repair) tryReacquireInfoHash(ctx context.Context, infoHash, entryName string, takenDown bool, heal *healCache, attempt *repairAttempt) bool {
 	log := r.logger.With().Str("component", "REPAIR").Str("infohash", infoHash).Logger()
 	if entryName != "" {
 		log = log.With().Str("entry", entryName).Logger()
@@ -2025,20 +2048,31 @@ func (r *Repair) tryReacquireInfoHash(ctx context.Context, infoHash, entryName s
 		return false
 	}
 
+	takenDownBy := ""
+	if takenDown {
+		takenDownBy = entry.ActiveProvider
+	}
 	err = heal.do(infoHash, func() error { return r.manager.ReinsertEntry(ctx, entry) })
 	if ctxErr := ctx.Err(); ctxErr != nil && errors.Is(err, ctxErr) {
-		attempt.skip = reasonRepairCancelled
-		attempt.undecided = true
+		attempt.undecided(reasonRepairCancelled)
 		log.Debug().Err(err).Msg("REPAIR: cancelled before any answer; not counted as an attempt")
 		return false
 	}
 	if errors.Is(err, errRepairInProgress) {
-		attempt.skip = reasonRepairInProgress
-		attempt.undecided = true
+		attempt.undecided(reasonRepairInProgress)
 		log.Info().Err(err).Msg("REPAIR: another repair of this entry is still running; leaving it alone this run")
 		return false
 	}
 	attempt.attempted = true
+	if repairUnanswered(err, takenDownBy) {
+		// 🛑 UNKNOWN IS NOT A VERDICT. Some debrid that could serve this never said
+		// it cannot. The entry stays broken, so the next sweep asks again.
+		attempt.undecided(reasonRepairInconclusive)
+		attempt.inconclusive++
+		attempt.err = err.Error()
+		log.Info().Err(err).Msg("REPAIR: not every usable debrid answered; leaving the entry alone this run")
+		return false
+	}
 	if err != nil {
 		// A FAILED repair must be counted and named. As a bare `continue` it
 		// produced reacquired=0 AND repair_failed=0 AND last_repair_at=never,
@@ -2144,8 +2178,14 @@ func (r *Repair) repairBroken(ctx context.Context, run *storage.RepairRun, healt
 		if ctx != nil && ctx.Err() != nil {
 			return false
 		}
-		if actions.repair && r.reacquireDeadEntry(ctx, run, &statsMu, name, h) {
-			return true
+		if actions.repair {
+			healed, hold := r.reacquireDeadEntry(ctx, run, &statsMu, name, h)
+			if hold != "" {
+				r.holdDeadEntry(run, &statsMu, name, h, actions, hold)
+			}
+			if healed || hold != "" {
+				return true
+			}
 		}
 		r.actOnDeadEntry(ctx, run, &statsMu, name, h, actions, budget)
 		return true
@@ -2156,10 +2196,10 @@ func (r *Repair) repairBroken(ctx context.Context, run *storage.RepairRun, healt
 // by FixBroken and the stop-schedule post-stop pass: it re-inserts the dead
 // item's broken infohashes across providers. On success (every broken infohash
 // re-acquired) it clears the entry's broken health so the next CHECK confirms
-// it, records the Reacquired outcome, and returns true so the caller skips the
-// destructive components for this item. It returns true without healing anything
-// when a repair was left undecided. Non-destructive: it never consumes a deletion
-// slot and makes ZERO arr calls.
+// it, records the Reacquired outcome, and returns healed so the caller skips the
+// destructive components for this item. hold is why they must wait instead, when a
+// repair reached no outcome. Non-destructive: it never consumes a deletion slot
+// and makes ZERO arr calls.
 //
 // THIS IS WHERE `/api/repair/fix` WENT INERT. The old selector was
 //
@@ -2177,14 +2217,15 @@ func (r *Repair) repairBroken(ctx context.Context, run *storage.RepairRun, healt
 // Now: the protocol capability is asked of the authoritative Entry
 // (CanBeFixed), every exclusion is counted and named, and a failed attempt
 // stamps LastRepairAt so it is distinguishable from no attempt at all.
-func (r *Repair) reacquireDeadEntry(ctx context.Context, run *storage.RepairRun, statsMu *sync.Mutex, name string, h *storage.EntryHealth) bool {
+func (r *Repair) reacquireDeadEntry(ctx context.Context, run *storage.RepairRun, statsMu *sync.Mutex, name string, h *storage.EntryHealth) (healed bool, hold string) {
 	if h == nil || h.Status != storage.HealthBroken {
-		return false
+		return false, ""
 	}
-	hashes := make(map[string]struct{})
+	hashes := make(map[string]bool) // infohash -> every broken file of it was taken down
 	for _, bf := range h.BrokenFiles {
 		if bf.InfoHash != "" {
-			hashes[bf.InfoHash] = struct{}{}
+			takenDown, seen := hashes[bf.InfoHash]
+			hashes[bf.InfoHash] = (takenDown || !seen) && isTakedownReason(bf.Reason)
 		}
 	}
 
@@ -2194,20 +2235,28 @@ func (r *Repair) reacquireDeadEntry(ctx context.Context, run *storage.RepairRun,
 	}
 	// The entry is only healed when EVERY broken infohash re-acquires; a
 	// partial success leaves it dead for the destructive components.
-	healed := len(hashes) > 0
-	for hash := range hashes {
+	healed = len(hashes) > 0
+	for hash, takenDown := range hashes {
 		if ctx != nil && ctx.Err() != nil {
 			healed = false
 			break
 		}
-		if !r.tryReacquireInfoHash(ctx, hash, name, nil, &attempt) {
+		// The takedown was the word of the provider that was active at that probe,
+		// so an entry changed since then does not count. The store keeps UpdatedAt
+		// in whole seconds.
+		if takenDown {
+			entry, err := r.manager.GetEntry(hash)
+			takenDown = err == nil && entry != nil && entry.UpdatedAt.Before(h.LastCheckedAt.Truncate(time.Second))
+		}
+		if !r.tryReacquireInfoHash(ctx, hash, name, takenDown, nil, &attempt) {
 			healed = false
 		}
 	}
 
-	if statsMu != nil && run != nil && (attempt.failed > 0 || attempt.unsupported > 0 || (healed && attempt.reacquired > 0)) {
+	if statsMu != nil && run != nil && (attempt.failed > 0 || attempt.inconclusive > 0 || attempt.unsupported > 0 || (healed && attempt.reacquired > 0)) {
 		statsMu.Lock()
 		run.Stats.RepairFailed += attempt.failed
+		run.Stats.RepairInconclusive += attempt.inconclusive
 		run.Stats.RepairSkippedUnsupported += attempt.unsupported
 		if healed && attempt.reacquired > 0 {
 			run.Stats.Reacquired++
@@ -2223,13 +2272,42 @@ func (r *Repair) reacquireDeadEntry(ctx context.Context, run *storage.RepairRun,
 		// only thing that writes the reason.
 		r.applyRepairAttempt(h, attempt)
 		r.saveHealth(h)
-		return attempt.undecided
+		return false, attempt.hold
 	}
 
 	r.logger.Info().Str("component", "REPAIR").Str("entry", name).Msg("REPAIR: re-acquired dead item across providers")
 	r.applyRepairAttempt(h, attempt)
 	r.markBrokenHealthCleared(h, time.Now())
-	return true
+	return true, ""
+}
+
+// isTakedownReason reports whether a broken file's reason is a legal takedown
+// stated by the entry's active provider.
+func isTakedownReason(reason string) bool {
+	return strings.TrimPrefix(reason, reasonCaseVariant+":") == "debrid_takedown"
+}
+
+// holdDeadEntry leaves a dead entry alone because REPAIR has no outcome for it,
+// and names that on the destructive components that would have run.
+func (r *Repair) holdDeadEntry(run *storage.RepairRun, statsMu *sync.Mutex, name string, h *storage.EntryHealth, actions repairActions, reason string) {
+	pruneSkip, arrSkip := "", ""
+	if actions.prune {
+		pruneSkip = reason
+	}
+	if actions.arrDelete {
+		arrSkip = reason
+	}
+	if actions.destructive() {
+		r.logger.Info().Str("component", "PRUNE").Str("entry", name).
+			Str("reason", reason).
+			Msg("PRUNE/ARR-DELETE: deferred until REPAIR has an outcome")
+	}
+	r.recordActionSkips(run, statsMu, h, pruneSkip, arrSkip)
+}
+
+// isRepairHoldReason reports whether reason is one holdDeadEntry records.
+func isRepairHoldReason(reason string) bool {
+	return reason == reasonRepairInconclusive || reason == reasonRepairInProgress || reason == reasonRepairCancelled
 }
 
 // entryHealthHasArrLink reports whether a dead entry carries the arr
@@ -2457,6 +2535,9 @@ func (r *Repair) actOnDeadEntry(ctx context.Context, run *storage.RepairRun, sta
 // stale skip, so the health record always describes the most recent run that
 // considered the entry rather than accumulating history.
 //
+// A repair hold is not counted either: it is no eligibility decline, and an
+// inconclusive repair has its own counter.
+//
 // A deletion-cap skip is deliberately NOT counted here: it already has its own
 // run counter (DeletionCapSkipped, from the budget) and counting it as an
 // eligibility decline would misreport a capped run as a policy refusal. The
@@ -2469,11 +2550,12 @@ func (r *Repair) recordActionSkips(run *storage.RepairRun, statsMu *sync.Mutex, 
 	h.SetActionSkip(componentArrDelete, arrSkip)
 
 	awaiting := pruneSkip == reasonAwaitingReconfirmation || arrSkip == reasonAwaitingReconfirmation
-	countPrune := pruneSkip != "" && pruneSkip != reasonDeletionCapReached && pruneSkip != reasonAwaitingReconfirmation
+	countPrune := pruneSkip != "" && pruneSkip != reasonDeletionCapReached && pruneSkip != reasonAwaitingReconfirmation &&
+		!isRepairHoldReason(pruneSkip)
 	// ArrSkippedNoLink counts exactly that; a metadata-gap refusal is not a
 	// missing arr link and would misreport one.
 	countRegrab := arrSkip != "" && arrSkip != reasonDeletionCapReached && arrSkip != reasonMetadataGapVerdict &&
-		arrSkip != reasonAwaitingReconfirmation
+		arrSkip != reasonAwaitingReconfirmation && !isRepairHoldReason(arrSkip)
 	if (countPrune || countRegrab || awaiting) && run != nil && statsMu != nil {
 		statsMu.Lock()
 		if countPrune {
@@ -3318,6 +3400,7 @@ func (r *Repair) FixBroken(ctx context.Context, names []string, sel *ManualActio
 			Int("candidates", run.Stats.Candidates).
 			Int("reacquired", run.Stats.Reacquired).
 			Int("repair_failed", run.Stats.RepairFailed).
+			Int("repair_inconclusive", run.Stats.RepairInconclusive).
 			Int("repair_skipped_unsupported", run.Stats.RepairSkippedUnsupported).
 			Int("pruned", run.Stats.Pruned).
 			Int("prune_skipped_not_eligible", run.Stats.PruneSkippedNotEligible).
@@ -3372,11 +3455,15 @@ func (r *Repair) RecheckEntry(ctx context.Context, entryName string, sel *Manual
 		// retried inside the check rather than reported as `unknown` on the first
 		// inconclusive answer. See probeFileWithRetry.
 		final, attempt := r.probeEntry(ctx, runID, c, heal, RepairRunOptions{Targeted: true}, actions.repair)
-		if final == nil || final.Status != storage.HealthBroken || attempt.undecided || !actions.destructive() {
+		if final == nil || final.Status != storage.HealthBroken || !actions.destructive() {
 			return
 		}
 		pseudo := &storage.RepairRun{ID: runID, Stats: storage.RepairRunStats{}}
 		var statsMu sync.Mutex
+		if attempt.hold != "" {
+			r.holdDeadEntry(pseudo, &statsMu, entryName, final, actions, attempt.hold)
+			return
+		}
 		// Carry a real budget even though a single entry is inherently bounded.
 		// max_deletions_per_run is the ONLY guard against a mass-delete, so no
 		// path that can reach a destructive action may run uncapped: nil here

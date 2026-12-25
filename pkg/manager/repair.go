@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"runtime/debug"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -947,20 +948,53 @@ func (r *Repair) updateHealth(entryName string, fn func(stored *storage.EntryHea
 	}
 }
 
+// unansweredRepairError is a failed repair that some usable debrids gave no
+// definitive answer to.
+type unansweredRepairError struct {
+	error
+	debrids []string
+}
+
+func (e *unansweredRepairError) Unwrap() error { return e.error }
+
+// repairOutcome is the error a repair's callers judge: nil when it succeeded,
+// link.ErrRefusedEverywhere when every debrid it could use definitively refused,
+// and any other error when the question is still open.
+func repairOutcome(res *FixResult, err error) error {
+	if res == nil {
+		return err
+	}
+	if res.Success {
+		return nil
+	}
+	if res.AllRefused {
+		return fmt.Errorf("%w: %w", link.ErrRefusedEverywhere, res.Error)
+	}
+	return &unansweredRepairError{error: res.Error, debrids: res.Undecided}
+}
+
+// repairUnanswered reports whether err leaves the content's fate open. takenDownBy
+// names a debrid whose legal takedown of it is already established, or "": what
+// that one answers to a resubmission no longer matters.
+func repairUnanswered(err error, takenDownBy string) bool {
+	if err == nil || errors.Is(err, link.ErrRefusedEverywhere) {
+		return false
+	}
+	var unanswered *unansweredRepairError
+	if !errors.As(err, &unanswered) {
+		return true
+	}
+	return slices.ContainsFunc(unanswered.debrids, func(name string) bool { return name != takenDownBy })
+}
+
 // ReinsertEntry attempts to fix a torrent by re-inserting it across debrids.
-// Used by the link service and by the repair auto-heal pass.
+// Used by the link service and by the repair auto-heal pass. See repairOutcome
+// for what its error says.
 func (m *Manager) ReinsertEntry(ctx context.Context, entry *storage.Entry) error {
 	if m.fixer == nil {
 		return fmt.Errorf("fixer not initialized")
 	}
-	res, err := m.fixer.FixTorrent(ctx, entry)
-	if err != nil {
-		return err
-	}
-	if !res.Success {
-		return fmt.Errorf("failed to re-insert torrent")
-	}
-	return nil
+	return repairOutcome(m.fixer.FixTorrent(ctx, entry))
 }
 
 // ReacquireEntryElsewhere re-inserts an entry on every configured debrid EXCEPT
@@ -981,17 +1015,7 @@ func (m *Manager) ReacquireEntryElsewhere(ctx context.Context, entry *storage.En
 	if m.fixer == nil {
 		return fmt.Errorf("fixer not initialized")
 	}
-	res, err := m.fixer.FixTorrent(ctx, entry, refusedBy...)
-	if res != nil && res.AllRefused {
-		return fmt.Errorf("%w: %w", link.ErrRefusedEverywhere, res.Error)
-	}
-	if err != nil {
-		return err
-	}
-	if !res.Success {
-		return fmt.Errorf("failed to re-acquire torrent on another debrid")
-	}
-	return nil
+	return repairOutcome(m.fixer.FixTorrent(ctx, entry, refusedBy...))
 }
 
 // pruneTakenDownEntry deletes a confirmed-dead entry decypharr-side.

@@ -240,12 +240,9 @@ func TestRegrabDeclineIsCountedAndExplained(t *testing.T) {
 
 // TestFailedRepairIsCountedAndStamped pins the exact production confusion:
 // reacquired=0 AND repair_failed=0 AND last_repair_at=never, all at once. The
-// fixture has no Fixer wired, so ReinsertEntry deterministically errors.
+// fixture's only provider refuses every re-insertion.
 func TestFailedRepairIsCountedAndStamped(t *testing.T) {
 	m, r, arrSrv, _ := newRepairCapFixture(t, 0)
-	if m.fixer != nil {
-		t.Fatal("fixture unexpectedly has a Fixer; this test needs re-insert to fail")
-	}
 	seedBrokenEntry(t, m, "failrep-a", "FailRepA")
 
 	run, err := r.FixBroken(context.Background(), nil, &ManualActions{Repair: true})

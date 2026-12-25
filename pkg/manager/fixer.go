@@ -71,6 +71,8 @@ type FixResult struct {
 	// throttled or undecided makes it false. A provider closed to new placements
 	// can only be used through a completed copy it already holds.
 	AllRefused bool
+	// Undecided names the usable providers that keep AllRefused false.
+	Undecided []string
 }
 
 // errRepairInProgress is a waiter giving up on a repair that is still running.
@@ -172,9 +174,12 @@ func (f *Fixer) FixTorrent(ctx context.Context, entry *storage.Entry, skip ...st
 	refused := make(map[string]bool)
 	defer func() {
 		if req.result != nil && !req.result.Success {
-			req.result.AllRefused = !slices.ContainsFunc(attemptOrder, func(name string) bool {
-				return !refused[name] && !f.IsFailedToReinsert(entry.InfoHash, name)
-			})
+			for _, name := range attemptOrder {
+				if !refused[name] && !f.IsFailedToReinsert(entry.InfoHash, name) {
+					req.result.Undecided = append(req.result.Undecided, name)
+				}
+			}
+			req.result.AllRefused = len(req.result.Undecided) == 0
 		}
 	}()
 

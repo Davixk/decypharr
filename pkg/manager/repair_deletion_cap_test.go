@@ -83,7 +83,8 @@ func (f *fakeArrServer) totalCalls() int { return int(f.total.Load()) }
 // newRepairCapFixture builds a Manager + Repair wired for repair-cap tests: real
 // on-disk storage, a registered fake Radarr, a fake provider client, and a
 // buffered logger so the cap WARN can be asserted. maxDeletions writes the
-// config cap (0 => leave unset so the default applies).
+// config cap (0 => leave unset so the default applies). The only provider refuses
+// every re-insertion, so REPAIR fails and the destructive components may act.
 func newRepairCapFixture(t *testing.T, maxDeletions int) (*Manager, *Repair, *fakeArrServer, *syncBuffer) {
 	t.Helper()
 	m := newActionLifecycleFixture(t, 2)
@@ -92,13 +93,15 @@ func newRepairCapFixture(t *testing.T, maxDeletions int) (*Manager, *Repair, *fa
 	// deadProviderPlacement, so the probe genuinely asks this provider and gets a
 	// definitive "no download link" answer.
 	m.clients = xsync.NewMap[string, debrid.Client]()
-	m.clients.Store("prov", &fakeDebridClient{cfg: config.Debrid{Name: "prov"}, linkErr: errProviderSaysGone})
+	m.clients.Store("prov", &fakeDebridClient{cfg: config.Debrid{Name: "prov"}, linkErr: errProviderSaysGone, submitFn: refuseSubmit})
 
 	arrSrv := newFakeArrServer(t)
 	m.arr.AddOrUpdate(arr.NewWithOptions("radarr", arrSrv.server.URL, "test-token", arr.Options{}))
 
 	cfg := config.Get()
 	cfg.Repair.MaxDeletionsPerRun = maxDeletions
+	cfg.Debrids = []config.Debrid{{Name: "prov"}}
+	m.fixer = NewFixer(m)
 
 	buf := &syncBuffer{}
 	r := &Repair{
@@ -112,6 +115,11 @@ func newRepairCapFixture(t *testing.T, maxDeletions int) (*Manager, *Repair, *fa
 // errProviderSaysGone is a provider's definitive answer that a link cannot be
 // resolved any more (RealDebrid's 404/410 from unrestrict).
 var errProviderSaysGone = customerror.NewContentGoneError(errors.New("unrestrict returned HTTP 404"))
+
+// errNotCached is a provider's definitive refusal of a re-insertion.
+var errNotCached = customerror.NewProviderRefusal(errors.New("torrent is not cached"))
+
+func refuseSubmit(*debridTypes.Torrent) (*debridTypes.Torrent, error) { return nil, errNotCached }
 
 // deadProviderPlacement is the active placement the sweep fixtures give their
 // "dead" entries: one linked file, so the probe really asks the provider. The
