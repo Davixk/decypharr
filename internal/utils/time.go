@@ -97,7 +97,9 @@ func NowUnix() int64 {
 	return globalCachedTime.Unix()
 }
 
-// Now returns the cached time.Time from the global instance.
+// Now returns the cached time.Time from the global instance. It lags by up to
+// one tick, and stays at the start of the process unless StartGlobalCachedTime
+// ran, so never derive a socket deadline from it.
 func Now() time.Time {
 	return globalCachedTime.Now()
 }

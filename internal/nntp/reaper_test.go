@@ -8,7 +8,6 @@ import (
 
 	"github.com/rs/zerolog"
 	"github.com/sirrobot01/decypharr/internal/config"
-	"github.com/sirrobot01/decypharr/internal/utils"
 )
 
 // newPipeConnection builds a Connection backed by net.Pipe and starts a fake
@@ -64,7 +63,7 @@ func newTestPool(max int) *ProviderPool {
 }
 
 func poolEntry(pp *ProviderPool, conn *Connection, idleFor time.Duration) *connectionEntry {
-	entry := acquireConnectionEntry(conn, pp.config, utils.Now().Add(-idleFor))
+	entry := acquireConnectionEntry(conn, pp.config, time.Now().Add(-idleFor))
 	pp.conns = append(pp.conns, entry)
 	return entry
 }
