@@ -573,7 +573,13 @@ func (s *Service) handleTakedown(ctx context.Context, err error, entry *storage.
 	// transient re-insertion loop, so a takedown on every configured provider
 	// cannot turn into an unbounded cascade.
 	if s.reacquirer.fn != nil && attempt < MaxReinsertionAttempt {
-		if reacquireErr := s.reacquirer.fn(ctx, entry); reacquireErr != nil {
+		reacquireErr := s.reacquirer.fn(ctx, entry)
+		if reacquireErr != nil && ctx.Err() != nil {
+			// The ask was cut short, so nobody has said the content is gone
+			// elsewhere. The refusal stays on the ledger and the next read asks.
+			return emptyDownloadLink, err
+		}
+		if reacquireErr != nil {
 			s.logger.Debug().Err(reacquireErr).
 				Str("infohash", entry.InfoHash).
 				Msg("No other debrid could re-acquire content taken down on the active provider")
