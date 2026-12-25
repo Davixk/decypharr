@@ -3,6 +3,7 @@ package manager
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path"
 	"path/filepath"
@@ -1100,7 +1101,7 @@ func (m *Manager) getCustomFolderChildren(folder string) []FileInfo {
 	var infos []FileInfo
 	seen := make(map[string]struct{})
 	err := m.storage.ForEachMeta(func(meta *storage.EntryMetaInfo) error {
-		if m.customFolderLists(folder, meta) {
+		if m.customFolderLists(folder, meta, m.entryItemFiles) {
 			if _, ok := seen[meta.Name]; ok {
 				return nil
 			}
@@ -1123,19 +1124,25 @@ func (m *Manager) getCustomFolderChildren(folder string) []FileInfo {
 	return infos
 }
 
-// customFolderLists reports whether a custom folder shows an entry.
-func (m *Manager) customFolderLists(folder string, meta *storage.EntryMetaInfo) bool {
+// entryItemFiles returns the names of the files in a folder.
+func (m *Manager) entryItemFiles(folder string) []string {
+	item, err := m.storage.GetEntryItem(folder)
+	if err != nil || item == nil {
+		return nil
+	}
+	return slices.Collect(maps.Keys(item.Files))
+}
+
+// customFolderLists reports whether a custom folder shows an entry. files returns
+// the names of the files in the folder of the entry.
+func (m *Manager) customFolderLists(folder string, meta *storage.EntryMetaInfo, files func(folder string) []string) bool {
 	if meta.Bad {
 		return false
 	}
 	getFileNames := func() []string {
-		item, err := m.storage.GetEntryItem(meta.Name)
-		if err != nil || item == nil {
-			return nil
-		}
-		names := make([]string, 0, len(item.Files))
-		for fn := range item.Files {
-			names = append(names, strings.ToLower(fn))
+		names := files(meta.Name)
+		for i, name := range names {
+			names[i] = strings.ToLower(name)
 		}
 		return names
 	}
@@ -1149,7 +1156,14 @@ func (m *Manager) customFolderLists(folder string, meta *storage.EntryMetaInfo) 
 // root: one per group that lists it. It must agree with getEntryChildren.
 func (m *Manager) entryFolders(entry *storage.Entry) []string {
 	meta, ok := m.storage.EntryMeta(entry.InfoHash)
-	if !ok || meta.Name == "" {
+	if !ok {
+		return nil
+	}
+	return m.foldersThatList(entry, meta, m.entryItemFiles)
+}
+
+func (m *Manager) foldersThatList(entry *storage.Entry, meta *storage.EntryMetaInfo, files func(folder string) []string) []string {
+	if meta.Name == "" {
 		return nil
 	}
 	folders := []string{EntryAllFolder + "/" + meta.Name}
@@ -1173,7 +1187,7 @@ func (m *Manager) entryFolders(entry *storage.Entry) []string {
 	}
 	if m.customFolders != nil {
 		for _, folder := range m.customFolders.folders {
-			if m.customFolderLists(folder, meta) {
+			if m.customFolderLists(folder, meta, files) {
 				folders = append(folders, folder+"/"+meta.Name)
 			}
 		}

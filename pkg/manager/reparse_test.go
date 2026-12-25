@@ -135,6 +135,18 @@ func newReparseFixture(t *testing.T) (*Manager, *storage.Entry, []byte, *content
 	return m, stored, []byte(document.String()), mount
 }
 
+// projected checks that a dry run reported what the real one then did.
+func projected(t *testing.T, dry, real *ReparseReport) {
+	t.Helper()
+	if !dry.DryRun || real.DryRun || len(dry.Results) != 1 || len(real.Results) != 1 || len(real.Results[0].WebDAVPaths) == 0 {
+		t.Fatalf("not a dry and a real run of one entry: %+v, %+v", dry, real)
+	}
+	want, _ := json.MarshalIndent([]any{real.ReparseCacheReport, real.Results[0].ReparseExposure}, "", " ")
+	if got, _ := json.MarshalIndent([]any{dry.ReparseCacheReport, dry.Results[0].ReparseExposure}, "", " "); !bytes.Equal(got, want) {
+		t.Errorf("the dry run reported\n%s\nthe real one\n%s", got, want)
+	}
+}
+
 func uploadOf(document []byte) func() ([]byte, error) {
 	return func() ([]byte, error) { return document, nil }
 }
@@ -168,12 +180,13 @@ func TestReparseNZBsRepairsInPlace(t *testing.T) {
 	if report.Requested != 1 || report.Counts[usenet.ReparseWouldRepair] != 1 || report.Journal != "" || report.Results[0].Folder != folder {
 		t.Fatalf("dry run: %+v", report)
 	}
+	dry := report
 	unchanged, err := m.storage.Get(id)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if health, _ := m.storage.GetEntryHealth(folder); health == nil || !reflect.DeepEqual(unchanged, entry) || !bytes.Equal(metaBytes(t, id), oldMeta) ||
-		len(mount.refreshedFolders) != 0 || len(report.Results[0].WebDAVPaths) != 0 {
+		len(mount.refreshedFolders) != 0 || report.Results[0].NZB != nil {
 		t.Fatal("the dry run changed something")
 	}
 
@@ -209,9 +222,10 @@ func TestReparseNZBsRepairsInPlace(t *testing.T) {
 		t.Fatal(err)
 	}
 	m.reparseTestHook, mount.onRefresh = nil, nil
-	if report.Counts[usenet.ReparseRepaired] != 1 || report.Results[0].Error != "" || report.Journal == "" {
+	if report.Counts[usenet.ReparseRepaired] != 1 || report.Results[0].Error != "" || report.Journal == "" || report.Results[0].NZB != nil {
 		t.Fatalf("repair: %+v", report)
 	}
+	projected(t, dry, report)
 	for source, get := range map[string]func(string) (*storage.Entry, error){"main": m.storage.Get, "queue": m.storage.GetQueued} {
 		got, err := get(id)
 		if err != nil {
@@ -326,13 +340,32 @@ func TestReparseNZBsAppliesForcedNames(t *testing.T) {
 		t.Fatalf("without force: %+v, %v", report, err)
 	}
 	req.Overrides[id] = ReparseOverride{Force: true}
+	// Folders that the entry leaves and joins with the new name.
+	for folder, filter := range map[string]directoryFilter{
+		"left":    {filterType: filterByFilesRegex, regex: regexp.MustCompile("^old")},
+		"joined":  {filterType: filterByFilesRegex, regex: regexp.MustCompile("^release")},
+		"without": {filterType: filterByNotFilesRegex, regex: regexp.MustCompile("^old")},
+	} {
+		m.customFolders.folders = append(m.customFolders.folders, folder)
+		m.customFolders.filters[folder] = []directoryFilter{filter}
+	}
+	if _, _, err := m.storage.MutateEntryIfPresent(id, func(e *storage.Entry) (bool, error) { e.Bad = false; return true, nil }); err != nil {
+		t.Fatal(err)
+	}
+	req.DryRun = true
+	dry, err := m.ReparseNZBs(t.Context(), req)
+	if err != nil || dry.Counts[usenet.ReparseWouldRepair] != 1 || !slices.Equal(files(), []string{"Old.mkv"}) {
+		t.Fatalf("dry run with force: %+v, %v", dry, err)
+	}
+	req.DryRun = false
 	report, err = m.ReparseNZBs(t.Context(), req)
 	if err != nil || report.Counts[usenet.ReparseRepaired] != 1 || !slices.Equal(files(), []string{"Release.mkv"}) {
 		t.Fatalf("with force: %+v, %v, files %q", report, err, files())
 	}
-	for _, name := range []string{"Old.mkv", "Release.mkv"} {
-		if !slices.Contains(report.Results[0].WebDAVPaths, "__all__/Release/"+name) {
-			t.Errorf("reported paths %q lack %s", report.Results[0].WebDAVPaths, name)
+	projected(t, dry, report)
+	for _, path := range []string{"__all__/Release/Old.mkv", "__all__/Release/Release.mkv", "left/Release/Old.mkv", "joined/Release/Release.mkv", "without/Release/Release.mkv"} {
+		if !slices.Contains(report.Results[0].WebDAVPaths, path) {
+			t.Errorf("reported paths %q lack %s", report.Results[0].WebDAVPaths, path)
 		}
 	}
 	undone, err := m.RestoreReparsedNZBs(RestoreReparsedRequest{Journal: report.Journal})
@@ -500,10 +533,7 @@ func TestReparseNZBsReportsWhatAFileCacheKeeps(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			// An empty list would say that nothing needs a purge.
-			if data, err := json.Marshal(report); err != nil || bytes.Contains(data, []byte(`"purge_paths"`)) || bytes.Contains(data, []byte(`"old_size"`)) {
-				t.Errorf("dry run: %s, %v", data, err)
-			}
+			check(report, tc.repair, tc.listed, reparsedSize, exposed)
 			// A listing in the middle stores the size that it shows, the new one.
 			m.reparseTestHook = func(string) error {
 				_, children := m.GetTorrentChildren(entry.GetFolder())
@@ -519,11 +549,13 @@ func TestReparseNZBsReportsWhatAFileCacheKeeps(t *testing.T) {
 			}
 			m.reparseTestHook = nil
 			check(report, tc.repair, tc.listed, reparsedSize, exposed)
-			undone, err := m.RestoreReparsedNZBs(RestoreReparsedRequest{Journal: report.Journal})
-			if err != nil {
-				t.Fatal(err)
+			for _, dryRun := range []bool{true, false} {
+				undone, err := m.RestoreReparsedNZBs(RestoreReparsedRequest{Journal: report.Journal, DryRun: dryRun})
+				if err != nil {
+					t.Fatal(err)
+				}
+				check(undone, tc.undo, reparsedSize, tc.listed, restored)
 			}
-			check(undone, tc.undo, reparsedSize, tc.listed, restored)
 		})
 	}
 }
@@ -802,10 +834,17 @@ func TestReparseNZBsKeepsTheListedName(t *testing.T) {
 	if got := listed(); !slices.Equal(got, both) {
 		t.Fatalf("listed as %q, want %q", got, both)
 	}
-	report, err := m.ReparseNZBs(t.Context(), ReparseRequest{IDs: []string{id}, Uploads: map[string]func() ([]byte, error){id: uploadOf(document)}})
+	req := ReparseRequest{IDs: []string{id}, Uploads: map[string]func() ([]byte, error){id: uploadOf(document)}, DryRun: true}
+	dry, err := m.ReparseNZBs(t.Context(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.DryRun = false
+	report, err := m.ReparseNZBs(t.Context(), req)
 	if err != nil || report.Counts[usenet.ReparseRepaired] != 1 {
 		t.Fatalf("repair: %+v, %v", report, err)
 	}
+	projected(t, dry, report)
 	if got := listed(); !slices.Equal(got, both) {
 		t.Errorf("listed as %q after the repair, want %q", got, both)
 	}

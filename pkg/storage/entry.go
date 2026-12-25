@@ -152,15 +152,25 @@ func (s *Storage) MutateEntryIfPresent(infohash string, mutate func(*Entry) (boo
 // works, see EntryItemAliases, and that library links use. Any other write
 // replaces that name in the listing. This one keeps it.
 func (s *Storage) MutateEntryInPlace(infohash string, mutate func(*Entry) (bool, error)) (*Entry, bool, error) {
-	return s.mutateEntryIfPresent(infohash, mutate, func(entry *Entry) string {
-		folder := entry.GetFolder()
-		if meta, ok := s.EntryMeta(infohash); ok && meta.Name != folder {
-			if alias, ok := s.LegacyEntryItemName(meta.Name); ok && alias == folder {
-				return meta.Name
-			}
+	return s.mutateEntryIfPresent(infohash, mutate, s.nameInPlace)
+}
+
+func (s *Storage) nameInPlace(entry *Entry) string {
+	folder := entry.GetFolder()
+	if meta, ok := s.EntryMeta(entry.InfoHash); ok && meta.Name != folder {
+		if alias, ok := s.LegacyEntryItemName(meta.Name); ok && alias == folder {
+			return meta.Name
 		}
-		return folder
-	})
+	}
+	return folder
+}
+
+// EntryMetaInPlace returns what EntryMeta would after MutateEntryInPlace had stored
+// entry.
+func (s *Storage) EntryMetaInPlace(entry *Entry) *EntryMetaInfo {
+	meta := entryMetaInfo(entry.InfoHash, &appendstore.Metadata{Attributes: entryPutOptions(entry).Attributes})
+	meta.Name = s.nameInPlace(entry)
+	return meta
 }
 
 func (s *Storage) mutateEntryIfPresent(infohash string, mutate func(*Entry) (bool, error), listedName func(*Entry) string) (*Entry, bool, error) {

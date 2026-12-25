@@ -22,7 +22,8 @@ import (
 // calls an arr or changes a provider placement.
 //
 // DRY RUN BY DEFAULT, at the API layer. A dry run parses, which reads articles,
-// and writes nothing.
+// and writes nothing. It reports the paths and the cache work of a real run. An
+// entry that is being streamed counts as well, though a real run may defer it.
 //
 // EVERY REPAIR IS JOURNALED before it is written. RestoreReparsedNZBs undoes a run
 // from its journal.
@@ -108,7 +109,7 @@ type ReparseResult struct {
 	ReparseExposure
 }
 
-// ReparseExposure tells how the mounts learn of replaced contents.
+// ReparseExposure tells how the mounts learn of replaced contents, or would.
 type ReparseExposure struct {
 	// WebDAVPaths are all paths that show a file of the entry, relative to the
 	// WebDAV root. A mount caches each of them on its own.
@@ -118,8 +119,8 @@ type ReparseExposure struct {
 	*ReparseCacheChange
 }
 
-// ReparseCacheChange compares what the entry listed before and after. It is absent
-// when nothing was written.
+// ReparseCacheChange compares what the entry lists before and after. It is absent
+// when nothing changes.
 type ReparseCacheChange struct {
 	// CacheAction is the CacheSize class of the entry. Its files can differ. Then
 	// it is the one that needs the most: unchanged before shrank before grew. It is
@@ -133,8 +134,7 @@ type ReparseCacheChange struct {
 	purge, verifyClosed []string // WebDAV paths
 }
 
-// ReparseCacheReport is the work that is left for an rclone file cache. A dry run
-// has none.
+// ReparseCacheReport is the work that is left for an rclone file cache.
 type ReparseCacheReport struct {
 	// CacheActions counts the entries per class.
 	CacheActions map[string]int `json:"cache_actions"`
@@ -152,8 +152,8 @@ type ReparseVerifyClosed struct {
 	WebDAVPaths []string `json:"webdav_paths"`
 }
 
-func newReparseCacheReport() *ReparseCacheReport {
-	return &ReparseCacheReport{
+func newReparseCacheReport() ReparseCacheReport {
+	return ReparseCacheReport{
 		CacheActions: map[string]int{CacheSizeGrew: 0, CacheSizeShrank: 0, CacheSizeUnchanged: 0},
 		PurgePaths:   []string{},
 		VerifyClosed: []ReparseVerifyClosed{},
@@ -219,7 +219,7 @@ type ReparseReport struct {
 	Counts    map[string]int `json:"counts"`
 	// Journal is what RestoreReparsedNZBs takes. Empty when nothing was written.
 	Journal string `json:"journal,omitempty"`
-	*ReparseCacheReport
+	ReparseCacheReport
 	Results []ReparseResult `json:"results"`
 }
 
@@ -271,15 +271,10 @@ func (m *Manager) ReparseNZBs(ctx context.Context, req ReparseRequest) (*Reparse
 		return result
 	})
 
-	report := &ReparseReport{DryRun: req.DryRun, Requested: len(ids), Counts: map[string]int{}, Results: results}
-	if !req.DryRun {
-		report.ReparseCacheReport = newReparseCacheReport()
-	}
+	report := &ReparseReport{DryRun: req.DryRun, Requested: len(ids), Counts: map[string]int{}, ReparseCacheReport: newReparseCacheReport(), Results: results}
 	for _, result := range results {
 		report.Counts[result.Action]++
-		if !req.DryRun {
-			report.add(result.NZOID, result.ReparseCacheChange)
-		}
+		report.add(result.NZOID, result.ReparseCacheChange)
 	}
 	name, _, err := journal.Close()
 	report.Journal = name
@@ -368,12 +363,22 @@ func (m *Manager) reparseOne(ctx context.Context, id string, req ReparseRequest,
 		return fail(err)
 	}
 	result.ReparseResult = *reparsed
-	if reparsed.Action != usenet.ReparseRepaired {
-		return result
-	}
+	// The report outlives a whole batch. It must not hold every segment map.
+	result.NZB, result.Changed = nil, nil
 
 	at := time.Now()
-	result.ReparseExposure, err = m.publishReparsedEntry(id, before.Main, func(entry *storage.Entry, _ bool) { applyReparsedNZB(entry, reparsed, at) })
+	apply := func(entry *storage.Entry, _ bool) { applyReparsedNZB(entry, reparsed, at) }
+	switch reparsed.Action {
+	case usenet.ReparseRepaired:
+	case usenet.ReparseWouldRepair:
+		if result.ReparseExposure, err = m.projectReparsedEntry(id, apply); err != nil {
+			return fail(err)
+		}
+		return result
+	default:
+		return result
+	}
+	result.ReparseExposure, err = m.publishReparsedEntry(id, before.Main, apply)
 	if err != nil {
 		// Without the new times a mount goes on with the old bytes, and a second run
 		// would find nothing left to repair.
@@ -485,6 +490,50 @@ func totalSize(files map[string]*storage.File) (total int64) {
 	return total
 }
 
+// reparseViews collects the folders and the file names of an entry before and after
+// a repair.
+type reparseViews struct{ folders, names []string }
+
+func (v *reparseViews) note(folders []string, files map[string]*storage.File) {
+	v.folders = append(v.folders, folders...)
+	v.names = slices.AppendSeq(v.names, maps.Keys(files))
+	slices.Sort(v.folders)
+	slices.Sort(v.names)
+	v.folders, v.names = slices.Compact(v.folders), slices.Compact(v.names)
+}
+
+func (v *reparseViews) exposure(before *reparseRowState, after map[string]*storage.File) (exposure ReparseExposure) {
+	if before != nil {
+		exposure.ReparseCacheChange = compareCached(before.Files, after, v.folders)
+	}
+	for _, folder := range v.folders {
+		for _, name := range v.names {
+			exposure.WebDAVPaths = append(exposure.WebDAVPaths, folder+"/"+name)
+		}
+	}
+	return exposure
+}
+
+// projectReparsedEntry returns what publishReparsedEntry would, and stores nothing.
+func (m *Manager) projectReparsedEntry(id string, apply func(entry *storage.Entry, queued bool)) (ReparseExposure, error) {
+	_, before, err := m.reparseEntry(id)
+	if err != nil || before.Main == nil {
+		return ReparseExposure{}, err
+	}
+	entry, err := m.storage.Get(id)
+	if err != nil {
+		return ReparseExposure{}, fmt.Errorf("read main row: %w", err)
+	}
+	var views reparseViews
+	views.note(m.entryFolders(entry), entry.Files)
+	apply(entry, false)
+	views.note(m.foldersThatList(entry, m.storage.EntryMetaInPlace(entry), func(folder string) []string {
+		names := slices.DeleteFunc(m.entryItemFiles(folder), func(name string) bool { return before.Main.Files[name] != nil })
+		return slices.AppendSeq(names, maps.Keys(entry.Files))
+	}), entry.Files)
+	return views.exposure(before.Main, entry.Files), nil
+}
+
 // publishReparsedEntry stores the state that goes with replaced metadata, and
 // then makes every view and the mount read the entry anew. It stores nothing for a
 // row that is gone. The metadata must be in place.
@@ -498,18 +547,12 @@ func (m *Manager) publishReparsedEntry(id string, before *reparseRowState, apply
 			return ReparseExposure{}, err
 		}
 	}
-	var folders, names []string
-	note := func(entry *storage.Entry) {
-		folders = append(folders, m.entryFolders(entry)...)
-		for name := range entry.Files {
-			names = append(names, name)
-		}
-	}
+	var views reparseViews
 	mutate := func(queued bool) func(*storage.Entry) (bool, error) {
 		return func(entry *storage.Entry) (bool, error) {
 			if !queued {
 				// It may leave a group, but what that showed is still cached.
-				note(entry)
+				views.note(m.entryFolders(entry), entry.Files)
 			}
 			apply(entry, queued)
 			return true, nil
@@ -538,20 +581,9 @@ func (m *Manager) publishReparsedEntry(id string, before *reparseRowState, apply
 		}
 	}
 	m.refreshEntryCache()
-	note(main)
-	slices.Sort(folders)
-	slices.Sort(names)
-	folders, names = slices.Compact(folders), slices.Compact(names)
-	var exposure ReparseExposure
-	if before != nil {
-		exposure.ReparseCacheChange = compareCached(before.Files, main.Files, folders)
-	}
-	for _, folder := range folders {
-		for _, name := range names {
-			exposure.WebDAVPaths = append(exposure.WebDAVPaths, folder+"/"+name)
-		}
-	}
-	if err := m.refreshChangedEntry(folders); err != nil {
+	views.note(m.entryFolders(main), main.Files)
+	exposure := views.exposure(before, main.Files)
+	if err := m.refreshChangedEntry(views.folders); err != nil {
 		exposure.MountError = err.Error()
 	}
 	return exposure, nil
@@ -581,7 +613,7 @@ type RestoreReparsedReport struct {
 	Journal string         `json:"journal"`
 	DryRun  bool           `json:"dry_run"`
 	Counts  map[string]int `json:"counts"`
-	*ReparseCacheReport
+	ReparseCacheReport
 	Results []RestoreReparsedResult `json:"results"`
 }
 
@@ -600,10 +632,7 @@ func (m *Manager) RestoreReparsedNZBs(req RestoreReparsedRequest) (*RestoreRepar
 	for _, id := range req.IDs {
 		wanted[id] = true
 	}
-	report := &RestoreReparsedReport{Journal: req.Journal, DryRun: req.DryRun, Counts: map[string]int{}}
-	if !req.DryRun {
-		report.ReparseCacheReport = newReparseCacheReport()
-	}
+	report := &RestoreReparsedReport{Journal: req.Journal, DryRun: req.DryRun, Counts: map[string]int{}, ReparseCacheReport: newReparseCacheReport()}
 	add := func(id, action string, err error) *RestoreReparsedResult {
 		result := RestoreReparsedResult{NZOID: id, Action: action}
 		if err != nil {
@@ -648,18 +677,24 @@ func (m *Manager) RestoreReparsedNZBs(req RestoreReparsedRequest) (*RestoreRepar
 			add(record.NZOID, ReparseError, err)
 		case !restored:
 			add(record.NZOID, RestoreUnchanged, nil)
-		case req.DryRun:
-			add(record.NZOID, RestoreWouldRestore, nil)
 		default:
 			at := time.Now()
-			exposure, err := m.publishReparsedEntry(record.NZOID, before.Main, func(entry *storage.Entry, queued bool) {
+			apply := func(entry *storage.Entry, queued bool) {
 				if queued {
 					restoreReparsedRow(entry, state.Queued, at)
 				} else {
 					restoreReparsedRow(entry, state.Main, at)
 				}
-			})
-			add(record.NZOID, RestoreRestored, err).ReparseExposure = exposure
+			}
+			var exposure ReparseExposure
+			action := RestoreRestored
+			if req.DryRun {
+				action = RestoreWouldRestore
+				exposure, err = m.projectReparsedEntry(record.NZOID, apply)
+			} else {
+				exposure, err = m.publishReparsedEntry(record.NZOID, before.Main, apply)
+			}
+			add(record.NZOID, action, err).ReparseExposure = exposure
 			report.add(record.NZOID, exposure.ReparseCacheChange)
 		}
 		// A list of IDs that is used up must not turn into "all".

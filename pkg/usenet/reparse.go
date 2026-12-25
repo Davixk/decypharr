@@ -86,7 +86,7 @@ type ReparseResult struct {
 	// FailedMarks are the files whose permanent-failure mark a repair clears.
 	FailedMarks []string `json:"failed_marks,omitempty"`
 
-	NZB     *storage.NZB `json:"-"` // what was written
+	NZB     *storage.NZB `json:"-"` // what was written, or would be
 	Renamed bool         `json:"-"` // the set of file names changed
 	// Changed holds the index in NZB.Files of every file whose bytes changed.
 	Changed map[int]bool `json:"-"`
@@ -221,11 +221,6 @@ func (u *Usenet) replaceFilesWithLifecycleHeld(id string, parsed *storage.NZB, c
 			result.FailedMarks = append(result.FailedMarks, stored.FileIDs()[i])
 		}
 	}
-	if opts.DryRun {
-		result.Action = ReparseWouldRepair
-		return nil
-	}
-
 	stored.Files = parsed.Files
 	stored.TotalSize = 0
 	for _, file := range parsed.Files {
@@ -233,6 +228,10 @@ func (u *Usenet) replaceFilesWithLifecycleHeld(id string, parsed *storage.NZB, c
 	}
 	stored.Password = parsed.Password
 	stored.Status, stored.IsBad, stored.FailMessage = NZBStatusCompleted, false, ""
+	if opts.DryRun {
+		result.Action, result.NZB = ReparseWouldRepair, stored
+		return nil
+	}
 	newMeta, err := encodeNZBV2(stored)
 	if err != nil {
 		return fmt.Errorf("failed to encode NZB: %w", err)
