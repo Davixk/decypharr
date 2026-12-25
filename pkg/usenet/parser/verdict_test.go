@@ -49,9 +49,9 @@ func TestProcessClassifiesEachGroupBeforeJoining(t *testing.T) {
 		{"unreachable then missing", map[string]error{"a.mkv": errUnreachable, "b.mkv": errGone}, ErrProbeInfrastructure},
 		{"broken archive and unreachable", map[string]error{"b.mkv": errUnreachable, "c.rar": nil}, ErrProbeInfrastructure},
 		{"all missing", map[string]error{"a.mkv": errGone, "b.mkv": errGone}, ErrArticlesUnavailable},
-		// No partial import: one failed group fails the NZB.
+		// No partial import: one group without its articles fails the NZB.
 		{"one missing", map[string]error{"b.mkv": errGone}, ErrArticlesUnavailable},
-		{"broken archive", map[string]error{"c.rar": nil}, nil},
+		{"broken archive and one missing", map[string]error{"b.mkv": errGone, "c.rar": nil}, ErrArticlesUnavailable},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			files := []posted{{"a.mkv", media(100)}, {"b.mkv", media(100)}}

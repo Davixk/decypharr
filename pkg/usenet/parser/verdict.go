@@ -6,6 +6,7 @@ import (
 	"sync/atomic"
 
 	"github.com/sirrobot01/decypharr/internal/nntp"
+	"github.com/sirrobot01/decypharr/pkg/usenet/archive"
 )
 
 // This file holds the rules of this fork about what a failed parse may say
@@ -82,6 +83,28 @@ func countGroupFailure(counts *probeFailureCounts, err error) {
 	case errors.Is(err, ErrProbeInfrastructure) || isUnanswered(err):
 		counts.infrastructure++
 	}
+}
+
+var (
+	errNoFiles           = errors.New("no files")
+	errNoStreamableFiles = errors.New("no streamable files")
+)
+
+// isStructural reports whether a file group failed only because it cannot be
+// streamed by its nature: it is compressed, encrypted without a usable key, or
+// not in a format that is read. Such a group says nothing about the rest of the
+// release. Missing volumes and failed reads do: the release is incomplete.
+func isStructural(err error) bool {
+	var nntpErr *nntp.Error
+	if errors.Is(err, archive.ErrVolumes) || errors.As(err, &nntpErr) || isUnanswered(err) {
+		return false
+	}
+	for _, reason := range []error{errNoFiles, errNoStreamableFiles, archive.ErrPassword, archive.ErrUnsupported, archive.ErrFormat} {
+		if errors.Is(err, reason) {
+			return true
+		}
+	}
+	return false
 }
 
 // isUnanswered reports whether a request ended without any provider saying

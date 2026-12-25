@@ -3,9 +3,11 @@ package parser
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"maps"
+	"math"
 	"path"
 	"slices"
 	"strings"
@@ -37,13 +39,14 @@ func (p *NZBParser) processArchive(ctx context.Context, group *FileGroup, passwo
 	if err != nil {
 		return nil, err
 	}
-	return p.listArchive(ctx, group.Type, layout, vols, password, slices.Sorted(maps.Keys(group.Groups)))
+	return p.listArchive(ctx, group, group.Type, layout, vols, password)
 }
 
 // listArchive lists the archive whose volumes lie end to end in layout. Stored
 // entries that are themselves archive volumes are listed in turn, so a RAR
-// set packed into a 7z yields the files of the RAR set.
-func (p *NZBParser) listArchive(ctx context.Context, kind storage.NZBFileType, layout *segmentLayout, vols []archive.Volume, password string, groups []string) ([]*storage.NZBFile, error) {
+// set packed into a 7z yields the files of the RAR set. Videos and archives that
+// cannot be streamed are left out and noted in group.dropped.
+func (p *NZBParser) listArchive(ctx context.Context, group *FileGroup, kind storage.NZBFileType, layout *segmentLayout, vols []archive.Volume, password string) ([]*storage.NZBFile, error) {
 	var list func(io.ReaderAt, []archive.Volume, string) ([]archive.Entry, error)
 	switch kind {
 	case storage.NZBFileTypeRar:
@@ -53,12 +56,17 @@ func (p *NZBParser) listArchive(ctx context.Context, kind storage.NZBFileType, l
 	case storage.NZBFileTypeZip:
 		list = zip.List
 	default:
-		return nil, fmt.Errorf("unsupported archive type %q", kind)
+		return nil, fmt.Errorf("archive type %q: %w", kind, archive.ErrUnsupported)
 	}
 	entries, err := list(&articleReaderAt{ctx: ctx, source: p.source, layout: layout, workers: p.maxConcurrent}, vols, password)
+	if errors.Is(err, archive.ErrFormat) && (len(vols) > 1 || isNumberedVolume(vols[0].Name)) {
+		// A set that lacks a volume can look like this too.
+		err = fmt.Errorf("%w: %w", archive.ErrVolumes, err)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("list %s archive: %w", kind, err)
 	}
+	groups := slices.Sorted(maps.Keys(group.Groups))
 
 	type nestedVolume struct {
 		name     string
@@ -78,12 +86,17 @@ func (p *NZBParser) listArchive(ctx context.Context, kind storage.NZBFileType, l
 		if internal == "" || entry.Size <= 0 {
 			continue
 		}
-		if !entry.Stored {
-			compressed++
-			continue
-		}
 		if !entry.Streamable() {
-			locked++
+			reason := "compressed"
+			if entry.Stored {
+				reason = "encrypted without a usable key"
+				locked++
+			} else {
+				compressed++
+			}
+			if utils.IsMediaFile(internal) || isArchive(p.detectFileType(internal)) {
+				group.dropped = append(group.dropped, fmt.Errorf("%q in %s archive is %s", internal, kind, reason))
+			}
 			continue
 		}
 		var segments []storage.NZBSegment
@@ -98,7 +111,7 @@ func (p *NZBParser) listArchive(ctx context.Context, kind storage.NZBFileType, l
 		}
 		name := cmp.Or(utils.RemoveInvalidChars(path.Base(internal)), path.Base(internal))
 
-		if t := p.detectFileType(name); !entry.Encrypted && (t == storage.NZBFileTypeRar || t == storage.NZBFileTypeSevenZip || t == storage.NZBFileTypeZip) {
+		if t := p.detectFileType(name); !entry.Encrypted && isArchive(t) {
 			base := p.getBaseFilename(name)
 			i := slices.IndexFunc(nested, func(s *nestedSet) bool { return s.kind == t && s.base == base })
 			if i < 0 {
@@ -126,6 +139,7 @@ func (p *NZBParser) listArchive(ctx context.Context, kind storage.NZBFileType, l
 		files = append(files, file)
 	}
 
+	var nestedErrs []error
 	for _, set := range nested {
 		slices.SortStableFunc(set.volumes, func(a, b nestedVolume) int {
 			return cmp.Compare(volumeOrder(a.name), volumeOrder(b.name))
@@ -140,13 +154,22 @@ func (p *NZBParser) listArchive(ctx context.Context, kind storage.NZBFileType, l
 		if err != nil {
 			return nil, err
 		}
-		innerFiles, err := p.listArchive(ctx, set.kind, inner, vols, password, groups)
+		innerFiles, err := p.listArchive(ctx, group, set.kind, inner, vols, password)
 		if err != nil {
-			return nil, fmt.Errorf("nested archive %q: %w", set.base, err)
+			err = fmt.Errorf("nested archive %q: %w", set.base, err)
+			if !isStructural(err) {
+				return nil, err
+			}
+			nestedErrs = append(nestedErrs, err)
+			continue
 		}
 		files = append(files, innerFiles...)
 	}
 
+	if len(files) == 0 && len(nestedErrs) > 0 {
+		return nil, errors.Join(nestedErrs...)
+	}
+	group.dropped = append(group.dropped, nestedErrs...)
 	if len(files) == 0 {
 		var reasons []string
 		if compressed > 0 {
@@ -156,11 +179,21 @@ func (p *NZBParser) listArchive(ctx context.Context, kind storage.NZBFileType, l
 			reasons = append(reasons, fmt.Sprintf("%d encrypted without a usable key", locked))
 		}
 		if len(reasons) == 0 {
-			return nil, fmt.Errorf("%s archive has no files", kind)
+			return nil, fmt.Errorf("%s archive has %w", kind, errNoFiles)
 		}
-		return nil, fmt.Errorf("%s archive has no streamable files: %s", kind, strings.Join(reasons, ", "))
+		return nil, fmt.Errorf("%s archive has %w: %s", kind, errNoStreamableFiles, strings.Join(reasons, ", "))
 	}
 	return files, nil
+}
+
+// isNumberedVolume reports whether the name is that of one volume of a set.
+func isNumberedVolume(name string) bool {
+	n := volumeOrder(name)
+	return n > 0 && n < math.MaxInt-1
+}
+
+func isArchive(t storage.NZBFileType) bool {
+	return t == storage.NZBFileTypeRar || t == storage.NZBFileTypeSevenZip || t == storage.NZBFileTypeZip
 }
 
 func NormalizeArchivePath(name string) string {

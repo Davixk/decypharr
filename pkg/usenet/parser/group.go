@@ -75,6 +75,9 @@ type FileGroup struct {
 	fileMeta        map[string]filePartMeta
 	Groups          map[string]struct{}
 	articleObserved bool
+	// dropped holds, after processing, why files that could have been the
+	// release's content were left out.
+	dropped []error
 }
 
 func (f *FileGroup) getMetadata() *fileAnalysisResult {
