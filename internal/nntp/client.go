@@ -391,6 +391,9 @@ func (c *Client) ExecuteWithFailover(ctx context.Context, fn func(conn *Connecti
 	var unreachable error
 	// replies is the audit trail of a verdict: what each provider answered.
 	var replies []ProviderReply
+	// noneReachable records that a retry could not get a connection from any
+	// provider either.
+	noneReachable := false
 
 	for providerAttempts := 0; providerAttempts < len(c.providers); providerAttempts++ {
 		if ctx.Err() != nil {
@@ -399,6 +402,9 @@ func (c *Client) ExecuteWithFailover(ctx context.Context, fn func(conn *Connecti
 
 		conn, connProvider, err := c.getAnyAvailableConnection(ctx, exclusions)
 		if err != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return ctxErr
+			}
 			// An acquire failure here has two very different causes and they must
 			// not be conflated.
 			//
@@ -418,7 +424,9 @@ func (c *Client) ExecuteWithFailover(ctx context.Context, fn func(conn *Connecti
 			if !IsContentMissingError(lastErr) {
 				lastErr = err
 			}
-			continue
+			// The acquire has tried every provider that is not excluded. Another
+			// one would only wait for the same providers again.
+			break
 		}
 
 		// Use retry-go for retry logic with exponential backoff.
@@ -489,6 +497,7 @@ func (c *Client) ExecuteWithFailover(ctx context.Context, fn func(conn *Connecti
 							if newProvider.Host != "" {
 								errorProvider = newProvider
 							}
+							noneReachable = true
 							return retry.Unrecoverable(connErr)
 						}
 						currentConn = newConn
@@ -579,6 +588,9 @@ func (c *Client) ExecuteWithFailover(ctx context.Context, fn func(conn *Connecti
 		} else {
 			// Unknown error type - return immediately
 			return err
+		}
+		if noneReachable {
+			break
 		}
 	}
 

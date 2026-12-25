@@ -260,3 +260,77 @@ func TestRetryFallbackDoesNotRedialUnreachableProviders(t *testing.T) {
 	wantDials(t, "the silent provider", dials, 2) // first acquire and retry acquire
 	wantNoSlotsHeld(t, client)
 }
+
+// An acquire that failed on every provider ends the operation. Another one
+// would dial the same providers again and cost their timeouts once more.
+func TestOperationStopsAfterEveryProviderFailedToConnect(t *testing.T) {
+	newSilentPair := func(t *testing.T) (*Client, *atomic.Int32, *atomic.Int32) {
+		first, firstDials := newSilentProvider(t)
+		second, secondDials := newSilentProvider(t)
+		second.Host = "localhost" // pools are keyed by host
+		return newDialTestClient(first, second), firstDials, secondDials
+	}
+
+	t.Run("no provider can be reached", func(t *testing.T) {
+		client, first, second := newSilentPair(t)
+		err := client.ExecuteWithFailover(context.Background(), func(*Connection) error {
+			t.Error("ran without a connection")
+			return nil
+		})
+		if !IsRetryableError(err) || IsContentMissingError(err) || !strings.Contains(err.Error(), "read greeting") {
+			t.Fatalf("error = %v, want the retryable greeting timeout", err)
+		}
+		wantDials(t, "the first provider", first, 1)
+		wantDials(t, "the second provider", second, 1)
+		wantNoSlotsHeld(t, client)
+	})
+
+	t.Run("one answered 430 and the rest cannot be reached", func(t *testing.T) {
+		client, first, second := newSilentPair(t)
+		answering := config.UsenetProvider{Host: "answering", MaxConnections: 1}
+		addPooledProvider(t, client, answering)
+		// Asked first, so that only the second acquire meets the silent ones.
+		client.providers = append([]config.UsenetProvider{answering}, client.providers[:2]...)
+
+		err := client.ExecuteWithFailover(context.Background(), func(*Connection) error {
+			return &Error{Type: ErrorTypeArticleNotFound, Code: 430, Message: "No Such Article"}
+		})
+		if !IsInfrastructureError(err) || IsContentMissingError(err) {
+			t.Fatalf("error = %v, want an infrastructure error: two providers never answered", err)
+		}
+		wantDials(t, "the first silent provider", first, 1)
+		wantDials(t, "the second silent provider", second, 1)
+		wantNoSlotsHeld(t, client)
+	})
+
+	t.Run("a retry finds no provider at all", func(t *testing.T) {
+		client, first, second := newSilentPair(t)
+		client.retries = 1
+		// One live connection. Dialing for another one fails at once: the host is
+		// no valid address.
+		dropping := config.UsenetProvider{Host: "dropping::", MaxConnections: 1}
+		addPooledProvider(t, client, dropping)
+		client.providers = append([]config.UsenetProvider{dropping}, client.providers[:2]...)
+
+		err := client.ExecuteWithFailover(context.Background(), func(*Connection) error {
+			return NewConnectionError(errors.New("dropped mid-operation"))
+		})
+		if !IsRetryableError(err) || IsContentMissingError(err) {
+			t.Fatalf("error = %v, want a retryable infrastructure error", err)
+		}
+		wantDials(t, "the first silent provider", first, 1)
+		wantDials(t, "the second silent provider", second, 1)
+		wantNoSlotsHeld(t, client)
+	})
+
+	t.Run("the caller gives up", func(t *testing.T) {
+		client, _, second := newSilentPair(t)
+		ctx, cancel := context.WithTimeout(context.Background(), testHandshakeTimeout/4)
+		defer cancel()
+		err := client.ExecuteWithFailover(ctx, func(*Connection) error { return nil })
+		if !errors.Is(err, context.DeadlineExceeded) || IsInfrastructureError(err) {
+			t.Fatalf("error = %v, want the caller's own deadline", err)
+		}
+		wantDials(t, "the second provider", second, 0)
+	})
+}
