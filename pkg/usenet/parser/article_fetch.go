@@ -92,23 +92,21 @@ func fetchFileHeaderPrefix(ctx context.Context, source ArticleSource, file manif
 	return nil, lastErr
 }
 
-// fetchSegmentData returns exactly the decoded bytes described by segment.
-func fetchSegmentData(ctx context.Context, source ArticleSource, segment storage.NZBSegment) ([]byte, error) {
-	body, err := source.Body(ctx, segment.MessageID)
-	if err != nil {
-		return nil, err
-	}
-
-	start := segment.SegmentDataStart
-	if start < 0 || start > int64(len(body)) {
-		return nil, fmt.Errorf("decoded segment starts at %d with only %d bytes", start, len(body))
-	}
-	end := int64(len(body))
-	if segment.Bytes > 0 && start+segment.Bytes < end {
-		end = start + segment.Bytes
-	}
-	if end <= start {
-		return nil, fmt.Errorf("decoded segment has no usable data")
-	}
-	return body[start:end:end], nil
+// readSegmentData passes exactly the decoded bytes described by segment to
+// read. They are only valid during the call.
+func readSegmentData(ctx context.Context, source ArticleSource, segment storage.NZBSegment, read func([]byte) error) error {
+	return source.Read(ctx, segment.MessageID, func(body []byte) error {
+		start := segment.SegmentDataStart
+		if start < 0 || start > int64(len(body)) {
+			return fmt.Errorf("decoded segment starts at %d with only %d bytes", start, len(body))
+		}
+		end := int64(len(body))
+		if segment.Bytes > 0 && start+segment.Bytes < end {
+			end = start + segment.Bytes
+		}
+		if end <= start {
+			return fmt.Errorf("decoded segment has no usable data")
+		}
+		return read(body[start:end:end])
+	})
 }

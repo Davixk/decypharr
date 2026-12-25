@@ -239,6 +239,7 @@ func (r *contextSectionReader) Read(p []byte) (int, error) {
 
 type Usenet struct {
 	nntp                     *nntp.Client
+	analyzer                 *parser.NZBParser // Shared by every Parse and Process, so its article memory is bounded once
 	logger                   zerolog.Logger
 	metadataDir              string
 	nzbStorage               *NZBStorage   // File-based NZB metadata storage
@@ -430,6 +431,7 @@ func New() (*Usenet, error) {
 	u := &Usenet{
 		nzbStorage:               nzbStorage,
 		nntp:                     client,
+		analyzer:                 parser.NewParserWithBudget(client, processingMaxConns, usenetConfig.ParseMemoryBytes(), _logger.With().Str("component", "parser").Logger()),
 		logger:                   _logger,
 		metadataDir:              metadataDir,
 		maxConnections:           maxConns,
@@ -653,11 +655,8 @@ func (u *Usenet) parseWithGeneration(ctx context.Context, id, generation, name s
 		return nil, nil, fmt.Errorf("invalid NZB content: %w", err)
 	}
 
-	// Create parser with the manager
-	prs := parser.NewParser(u.nntp, u.processingMaxConnections, u.logger.With().Str("component", "parser").Logger())
-
 	// Quick parse: defer archive extraction for async processing
-	nzb, groups, err := prs.Parse(ctx, name, content)
+	nzb, groups, err := u.analyzer.Parse(ctx, name, content)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -735,10 +734,8 @@ func (u *Usenet) Process(ctx context.Context, nzb *storage.NZB, groups map[strin
 		Msg("Processing archive files in NZB")
 	started := time.Now()
 
-	// Create parser with the manager
-	prs := parser.NewParser(u.nntp, u.processingMaxConnections, u.logger.With().Str("component", "parser").Logger())
 	// Process the groups (archives)
-	updatedNZB, err := prs.Process(ctx, nzb, groups)
+	updatedNZB, err := u.analyzer.Process(ctx, nzb, groups)
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			// Cancellation is a workflow interruption, not evidence that the
@@ -1920,6 +1917,7 @@ func (u *Usenet) PreCache(ctx context.Context, nzoID, filename string) error {
 func (u *Usenet) Stats() map[string]any {
 	stats := u.nntp.Stats()
 	stats["readers"] = u.fs.Size()
+	stats["analyzer"] = u.analyzer.Metrics()
 	stats["nzb_storage"] = u.nzbStorage.Stats()
 	return stats
 }

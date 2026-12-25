@@ -14,6 +14,7 @@ import (
 
 	"github.com/sirrobot01/decypharr/internal/config"
 	"github.com/sirrobot01/decypharr/internal/testutil/nntpd"
+	"github.com/sirrobot01/decypharr/pkg/usenet/parser"
 )
 
 // These tests import a post over NNTP, read the stored metadata back and serve
@@ -100,6 +101,59 @@ func TestImportedArchivesServeTheirContent(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// All imports must share one article cache: its budget is only a limit on the
+// memory of the process if nothing parses outside it.
+func TestImportsShareOneArticleBudget(t *testing.T) {
+	server, err := nntpd.New(nntpd.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(server.Close)
+	// Parse only downloads articles when the names in the post say nothing.
+	document := postDirectory(t, server, filepath.Join("archive", "testdata", "rar5-multi"), "", 10000, true)
+
+	config.Reset()
+	config.SetConfigPath(t.TempDir())
+	t.Cleanup(config.Reset)
+	host, port := server.Addr()
+	cfg := config.Get()
+	cfg.Usenet.DiskBufferPath = filepath.Join(t.TempDir(), "streams")
+	cfg.Usenet.Providers = []config.UsenetProvider{{Host: host, Port: port, MaxConnections: 8}}
+	cfg.Usenet.ParseMemory = "96MB"
+	u, err := New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = u.Close() })
+
+	if _, _, err := u.Parse(t.Context(), "First.nzb", document, ""); err != nil {
+		t.Fatal(err)
+	}
+	first := u.Stats()["analyzer"].(parser.ArticleMetrics)
+	if first.BudgetBytes != 96<<20 {
+		t.Errorf("budget = %d bytes, want the configured 96 MB", first.BudgetBytes)
+	}
+	if first.NetworkBodies == 0 {
+		t.Fatal("Parse downloaded its articles outside the shared cache")
+	}
+
+	nzb, groups, err := u.Parse(t.Context(), "Second.nzb", document, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	second := u.Stats()["analyzer"].(parser.ArticleMetrics)
+	if second.NetworkBodies != first.NetworkBodies || second.CacheHits == first.CacheHits {
+		t.Errorf("the second Parse did not use the articles of the first: %+v, then %+v", first, second)
+	}
+
+	if _, err := u.Process(t.Context(), nzb, groups); err != nil {
+		t.Fatal(err)
+	}
+	if processed := u.Stats()["analyzer"].(parser.ArticleMetrics); processed.BodyRequests == second.BodyRequests {
+		t.Error("Process read its articles outside the shared cache")
 	}
 }
 

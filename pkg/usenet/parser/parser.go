@@ -34,8 +34,15 @@ type NZBParser struct {
 
 // NewParser creates an NZB parser with a connection manager.
 func NewParser(manager *nntp.Client, maxConcurrent int, logger zerolog.Logger) *NZBParser {
+	return NewParserWithBudget(manager, maxConcurrent, defaultArticleBodyCacheBytes, logger)
+}
+
+// NewParserWithBudget creates an NZB parser that uses at most articleBytes of
+// memory for article bodies. That holds for all its concurrent jobs together,
+// so one parser is meant to serve them all. maxConcurrent is per job.
+func NewParserWithBudget(manager *nntp.Client, maxConcurrent int, articleBytes int64, logger zerolog.Logger) *NZBParser {
 	return NewParserWithSource(
-		newArticleBroker(nntpArticleBackend{manager: manager}, maxConcurrent, defaultArticleBodyCacheBytes),
+		newArticleBroker(nntpArticleBackend{manager: manager}, maxConcurrent, articleBytes),
 		maxConcurrent,
 		logger,
 	)

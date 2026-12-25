@@ -66,6 +66,12 @@ type Usenet struct {
 	// smooth playback; this bounds the aggregate so many concurrent streams
 	// can't OOM. Empty = default (512MB); "0" disables the cap.
 	BufferMemory string `json:"buffer_memory,omitempty"`
+
+	// ParseMemory caps the total RAM that parsing and processing NZBs may use
+	// for downloaded articles, across all concurrent imports. An import that
+	// finds no room waits. Empty = default (256MB); the minimum is 64MB, so the
+	// cap cannot be disabled.
+	ParseMemory string `json:"parse_memory,omitempty"`
 }
 
 // BufferMemoryBytes resolves the usenet streaming-buffer RAM cap. Empty ->
@@ -79,6 +85,25 @@ func (u Usenet) BufferMemoryBytes() int64 {
 		return 512 << 20
 	}
 	return n
+}
+
+const (
+	defaultParseMemory = 256 << 20
+	// minParseMemory still leaves room for about 20 downloads at a time.
+	minParseMemory = 64 << 20
+)
+
+// ParseMemoryBytes resolves the cap on article memory for NZB parsing. Empty or
+// unreadable -> 256MB default; anything below 64MB, "0" included -> 64MB.
+func (u Usenet) ParseMemoryBytes() int64 {
+	if u.ParseMemory == "" {
+		return defaultParseMemory
+	}
+	n, err := ParseSize(u.ParseMemory)
+	if err != nil {
+		return defaultParseMemory
+	}
+	return max(n, minParseMemory)
 }
 
 func (u Usenet) IsZero() bool {
@@ -297,6 +322,10 @@ func (c *Config) applyUsenetEnvVars() {
 
 	if v := getEnv("USENET__SOCKET_WRITE_BUFFER"); v != "" {
 		c.Usenet.SocketWriteBuffer = v
+	}
+
+	if v := getEnv("USENET__PARSE_MEMORY"); v != "" {
+		c.Usenet.ParseMemory = v
 	}
 
 	if processingTimeout := getEnv("USENET__PROCESSING_TIMEOUT"); processingTimeout != "" {

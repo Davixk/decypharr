@@ -138,10 +138,10 @@ func (r *probeRecorder) Header(ctx context.Context, messageID string, maxSnippet
 	return metadata, err
 }
 
-func (r *probeRecorder) Body(ctx context.Context, messageID string) ([]byte, error) {
-	body, err := r.ArticleSource.Body(ctx, messageID)
+func (r *probeRecorder) Read(ctx context.Context, messageID string, read func([]byte) error) error {
+	err := r.ArticleSource.Read(ctx, messageID, read)
 	r.observe(ctx, err)
-	return body, err
+	return err
 }
 
 func (r *probeRecorder) Stat(ctx context.Context, messageID string) error {
