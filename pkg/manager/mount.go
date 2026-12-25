@@ -122,6 +122,27 @@ func (m *Manager) forgetEntryPaths(folder, failMsg string) {
 	}
 }
 
+// entryCacheDropper is a mount that keeps file contents of its own, under the
+// file's path alone. It must be told when the bytes behind a path change.
+type entryCacheDropper interface {
+	// DropEntryCache forgets the contents of every file in one entry folder and
+	// returns how many of them are open. Those are forgotten once closed.
+	DropEntryCache(folder string) (open int)
+}
+
+// refreshChangedEntry makes the mount re-read an entry whose files now have other
+// contents under the same names.
+func (m *Manager) refreshChangedEntry(folder string) {
+	if dropper, ok := m.mountManager.(entryCacheDropper); ok && folder != "" {
+		if open := dropper.DropEntryCache(folder); open > 0 {
+			m.logger.Warn().Str("folder", folder).Int("open_files", open).
+				Msg("Files with replaced contents are being read; the mount serves their old bytes until they are closed")
+		}
+	}
+	m.forgetEntryPaths(folder, "Could not drop the mount's cached node for a changed entry; it may serve stale metadata "+
+		"for that path until the client expires it on its own")
+}
+
 // WarmFileCache reads the head and tail of each media file through the mount
 // to warm the VFS disk cache, so a subsequent media probe or import scan over
 // the mount is fast. This replaces spawning ffprobe: the read pattern is
