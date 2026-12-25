@@ -39,6 +39,11 @@ func (s *Storage) AddOrUpdate(entry *Entry) error {
 
 // addOrUpdateLocked writes an entry while its mutation stripe is held.
 func (s *Storage) addOrUpdateLocked(entry *Entry) error {
+	return s.putEntryLocked(entry, entry.GetFolder())
+}
+
+// putEntryLocked writes an entry that listings show under listedName.
+func (s *Storage) putEntryLocked(entry *Entry, listedName string) error {
 	previousGeneration := entry.mainStoreGeneration
 	previousRevision := entry.mainStoreRevision
 	previousCreatedAt := entry.CreatedAt
@@ -93,7 +98,9 @@ func (s *Storage) addOrUpdateLocked(entry *Entry) error {
 		return fmt.Errorf("failed to marshal entry: %w", err)
 	}
 
-	if err := s.entries.Put(entry.InfoHash, data, entryPutOptions(entry)); err != nil {
+	options := entryPutOptions(entry)
+	options.Attributes[attributeName] = listedName
+	if err := s.entries.Put(entry.InfoHash, data, options); err != nil {
 		return err
 	}
 	committed = true
@@ -136,6 +143,27 @@ func entryItemUpdateNeedsRebuild(previous, current *Entry) bool {
 // MutateEntryIfPresent atomically reloads and updates an existing main entry.
 // It never creates a record that was concurrently deleted.
 func (s *Storage) MutateEntryIfPresent(infohash string, mutate func(*Entry) (bool, error)) (*Entry, bool, error) {
+	return s.mutateEntryIfPresent(infohash, mutate, (*Entry).GetFolder)
+}
+
+// MutateEntryInPlace is MutateEntryIfPresent for a change that must not move the
+// entry. The name an entry is listed under is computed when it is written, so an
+// entry last written under another FolderNaming is listed under a name that still
+// works, see EntryItemAliases, and that library links use. Any other write
+// replaces that name in the listing. This one keeps it.
+func (s *Storage) MutateEntryInPlace(infohash string, mutate func(*Entry) (bool, error)) (*Entry, bool, error) {
+	return s.mutateEntryIfPresent(infohash, mutate, func(entry *Entry) string {
+		folder := entry.GetFolder()
+		if meta, ok := s.EntryMeta(infohash); ok && meta.Name != folder {
+			if alias, ok := s.LegacyEntryItemName(meta.Name); ok && alias == folder {
+				return meta.Name
+			}
+		}
+		return folder
+	})
+}
+
+func (s *Storage) mutateEntryIfPresent(infohash string, mutate func(*Entry) (bool, error), listedName func(*Entry) string) (*Entry, bool, error) {
 	unlock := s.lockEntryMutation(infohash)
 	defer unlock()
 
@@ -163,7 +191,7 @@ func (s *Storage) MutateEntryIfPresent(infohash string, mutate func(*Entry) (boo
 		// merged in.
 		entry.mainStoreGeneration = storeGeneration
 		entry.mainStoreRevision = storeRevision
-		if err := s.addOrUpdateLocked(entry); err != nil {
+		if err := s.putEntryLocked(entry, listedName(entry)); err != nil {
 			return nil, true, err
 		}
 	}
@@ -369,16 +397,29 @@ type EntryMetaInfo struct {
 // This is O(n) in-memory only - no disk reads, no protobuf deserialization.
 func (s *Storage) ForEachMeta(fn func(*EntryMetaInfo) error) error {
 	return s.entries.ForEachMetadata(func(key string, meta *appendstore.Metadata) error {
-		return fn(&EntryMetaInfo{
-			InfoHash: key,
-			Name:     meta.Attribute(attributeName),
-			Size:     metadataInt64(meta, attributeTotalSize),
-			AddedOn:  time.Unix(metadataInt64(meta, attributeAddedOn), 0),
-			Provider: meta.Attribute(attributeProvider),
-			Protocol: meta.Attribute(attributeProtocol),
-			Bad:      metadataBool(meta, attributeBad),
-		})
+		return fn(entryMetaInfo(key, meta))
 	})
+}
+
+// EntryMeta returns what ForEachMeta yields for one entry.
+func (s *Storage) EntryMeta(infohash string) (*EntryMetaInfo, bool) {
+	meta, err := s.entries.GetMetadata(infohash)
+	if err != nil || meta == nil {
+		return nil, false
+	}
+	return entryMetaInfo(infohash, meta), true
+}
+
+func entryMetaInfo(infohash string, meta *appendstore.Metadata) *EntryMetaInfo {
+	return &EntryMetaInfo{
+		InfoHash: infohash,
+		Name:     meta.Attribute(attributeName),
+		Size:     metadataInt64(meta, attributeTotalSize),
+		AddedOn:  time.Unix(metadataInt64(meta, attributeAddedOn), 0),
+		Provider: meta.Attribute(attributeProvider),
+		Protocol: meta.Attribute(attributeProtocol),
+		Bad:      metadataBool(meta, attributeBad),
+	}
 }
 
 // MigrateMetadata re-saves all entries to populate the new metadata fields

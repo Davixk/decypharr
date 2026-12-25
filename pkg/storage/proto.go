@@ -22,6 +22,9 @@ func fileToProto(f *File) *FileProto {
 	if !f.AddedOn.IsZero() {
 		pb.AddedOnUnix = f.AddedOn.Unix()
 	}
+	if !f.ModifiedAt.IsZero() {
+		pb.ModifiedAtUnix = f.ModifiedAt.Unix()
+	}
 	if f.ByteRange != nil {
 		pb.HasByteRange = true
 		pb.ByteRangeStart = f.ByteRange[0]
@@ -40,6 +43,9 @@ func protoToFile(pb *FileProto) *File {
 	}
 	if pb.AddedOnUnix != 0 {
 		f.AddedOn = time.Unix(pb.AddedOnUnix, 0)
+	}
+	if pb.ModifiedAtUnix != 0 {
+		f.ModifiedAt = time.Unix(pb.ModifiedAtUnix, 0)
 	}
 	if pb.HasByteRange {
 		f.ByteRange = &[2]int64{pb.ByteRangeStart, pb.ByteRangeEnd}

@@ -210,6 +210,21 @@ type File struct {
 	ByteRange *[2]int64 `msgpack:"byte_range,omitempty" json:"byte_range,omitempty"`
 	Deleted   bool      `msgpack:"deleted" json:"deleted"`
 	InfoHash  string    `msgpack:"infohash,omitempty" json:"infohash,omitempty"` // Parent infohash(might be an nzb or torrent)
+
+	// ModifiedAt is when the contents behind this name were last replaced. Zero
+	// means never. It is separate from AddedOn, which also decides which entry
+	// provides a file that several entries of one folder have.
+	ModifiedAt time.Time `msgpack:"modified_at,omitempty" json:"modified_at,omitzero"`
+}
+
+// ModTime is the modification time shown to clients. They compare it to decide
+// whether what they cached of the file is still good, so it only changes with the
+// contents.
+func (f *File) ModTime() time.Time {
+	if f.ModifiedAt.After(f.AddedOn) {
+		return f.ModifiedAt
+	}
+	return f.AddedOn
 }
 
 // ProviderFile represents debrid-specific file information
