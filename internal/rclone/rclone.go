@@ -171,6 +171,36 @@ func (r *Client) Refresh(ctx context.Context, dirs []string, fs string) error {
 	return nil
 }
 
+// RefreshDirs re-reads directories, and nothing beneath them. Unlike Refresh it
+// reports a directory that rclone could not read: rclone answers 200 and puts the
+// error into the result. One that rclone does not know holds nothing to refresh.
+func (r *Client) RefreshDirs(ctx context.Context, dirs []string, fs string) error {
+	args := map[string]any{}
+	if fs != "" {
+		args["fs"] = fs
+	}
+	for i, dir := range dirs {
+		args[fmt.Sprintf("dir%d", i+1)] = dir
+	}
+	var response struct {
+		Result map[string]string `json:"result"`
+	}
+	if err := r.Do(ctx, Request{Command: "vfs/refresh", Args: args}, &response); err != nil {
+		return fmt.Errorf("failed to refresh directories %s for fs %s: %w", dirs, fs, err)
+	}
+	var errs []error
+	for _, dir := range dirs {
+		switch result := response.Result[dir]; result {
+		case "OK", "file does not exist":
+		case "":
+			errs = append(errs, fmt.Errorf("rclone did not say whether it refreshed %s", dir))
+		default:
+			errs = append(errs, fmt.Errorf("rclone could not refresh %s: %s", dir, result))
+		}
+	}
+	return errors.Join(errs...)
+}
+
 func (r *Client) CheckMountHealth(ctx context.Context, fs string) error {
 	req := Request{
 		Command: "operations/list",
