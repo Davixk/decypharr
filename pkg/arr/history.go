@@ -408,7 +408,14 @@ func (a *Arr) CleanupQueue() error {
 	if len(manualImports) > 0 {
 		go func() {
 			for downloadID, attempts := range manualImports {
-				if err := a.manualImportItem(downloadID); err != nil {
+				err := a.manualImportItem(downloadID)
+				if errors.Is(err, errImportRefused) {
+					// Stays acted: re-arming would repeat the arr's file scan
+					// on every sweep for an answer that cannot change.
+					l.Warn().Err(err).Str("arr", a.Name).Str("download_id", downloadID).Msg("queue cleanup: manual import refused")
+					continue
+				}
+				if err != nil {
 					a.retryCleanupDecisions(attempts)
 					l.Error().Err(err).Str("arr", a.Name).Str("download_id", downloadID).Msg("queue cleanup: manual import failed")
 				}

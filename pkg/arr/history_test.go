@@ -327,7 +327,9 @@ func TestCleanupQueueRearmsOnlyFailedDownloadImport(t *testing.T) {
 			})
 		case r.Method == http.MethodGet && r.URL.Path == "/api/v3/manualimport":
 			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode([]ImportResponseSchema{{Path: "/download/file.mkv"}})
+			_ = json.NewEncoder(w).Encode([]map[string]any{{
+				"path": "/download/file.mkv", "movie": map[string]any{"id": 42}, "quality": map[string]any{"quality": map[string]any{"id": 3}},
+			}})
 		case r.Method == http.MethodPost && r.URL.Path == "/api/v3/command":
 			var request ManualImportRequestSchema
 			if err := json.NewDecoder(r.Body).Decode(&request); err != nil || len(request.Files) != 1 {
