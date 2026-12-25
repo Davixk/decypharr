@@ -51,6 +51,9 @@ type FixerRequest struct {
 	LastAttempt      time.Time
 	done             chan struct{}
 	result           *FixResult
+	// cancelled: the owner's context ended with providers still unasked, so the
+	// result says nothing about the entry. Read it only after done closes.
+	cancelled bool
 }
 
 // FixResult is the result of a fix operation
@@ -103,10 +106,21 @@ func (f *Fixer) FixTorrent(ctx context.Context, entry *storage.Entry, skipCurren
 		LastAttempt:      time.Now(),
 		done:             make(chan struct{}),
 	}
-	// Join a repair that is already in flight
-	if inFlight, loaded := f.inFlightRepairs.LoadOrStore(entry.InfoHash, req); loaded {
+	// Join a repair that is already in flight. One its owner cancelled was never
+	// finished: the waiters race for its place, and the rest join the new owner.
+	for {
+		inFlight, loaded := f.inFlightRepairs.LoadOrStore(entry.InfoHash, req)
+		if !loaded {
+			break
+		}
 		select {
 		case <-inFlight.done:
+			if inFlight.cancelled {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+				continue
+			}
 			if inFlight.result == nil {
 				// The owner panicked out of the repair before it had a result.
 				return nil, fmt.Errorf("repair of %s ended without a result", entry.Name)
@@ -118,8 +132,10 @@ func (f *Fixer) FixTorrent(ctx context.Context, entry *storage.Entry, skipCurren
 			return nil, fmt.Errorf("repair timeout for %s", entry.Name)
 		}
 	}
-	defer f.inFlightRepairs.Delete(entry.InfoHash)
+	// The slot is freed before the waiters wake, so one that retakes the repair
+	// cannot find this finished request again.
 	defer close(req.done)
+	defer f.inFlightRepairs.Delete(entry.InfoHash)
 	req.CurrentDebrid = entry.ActiveProvider
 
 	// Build debrid attempt order: current debrid first, then others in config order
@@ -148,8 +164,12 @@ func (f *Fixer) FixTorrent(ctx context.Context, entry *storage.Entry, skipCurren
 
 		select {
 		case <-ctx.Done():
+			// Only here is the repair cut short. A cancellation during the last
+			// provider's answer changes nothing: MoveTorrent takes no context, so
+			// that answer is real and the waiters may share it.
 			result := &FixResult{Success: false, Error: ctx.Err(), AttemptsCount: totalAttempts}
 			req.result = result
+			req.cancelled = true
 			return result, ctx.Err()
 		default:
 		}
