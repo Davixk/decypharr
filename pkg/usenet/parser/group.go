@@ -56,6 +56,7 @@ type contentResult struct {
 	segmentSize     int64 // decoded size of a segment (from yEnc), if available
 	partNumber      int64 // yEnc part number, if available
 	partBegin       int64 // yEnc begin offset, if available
+	err             error // detection error, if any (used to classify probe failures)
 }
 
 type filePartMeta struct {
@@ -100,7 +101,9 @@ func (f *FileGroup) getMetadata() *fileAnalysisResult {
 	return f.metadata
 }
 
-func (p *NZBParser) groupFiles(ctx context.Context, files []manifest.File) map[string]*FileGroup {
+// groupFiles groups NZB files by base name and type. The second return value
+// counts the files whose content type could not be probed on the network.
+func (p *NZBParser) groupFiles(ctx context.Context, files []manifest.File) (map[string]*FileGroup, probeFailureCounts) {
 	// Assign XML document order as Number for files with uniform Number values.
 	// This preserves upload order for obfuscated archives where the subject
 	// line doesn't contain file number patterns like [X/Y].
@@ -147,7 +150,11 @@ func (p *NZBParser) groupFiles(ctx context.Context, files []manifest.File) map[s
 	unknownResults := p.batchDetectContentTypes(ctx, unknownFiles)
 
 	// Only detected, supported content proceeds to logical grouping.
+	var probeFailures probeFailureCounts
 	for _, result := range unknownResults {
+		if result.err != nil {
+			countGroupFailure(&probeFailures, classifyProbeError(result.err))
+		}
 		if result.fileType != storage.NZBFileTypeUnknown && result.fileType != storage.NZBFileTypeIgnore {
 			allFiles = append(allFiles, result)
 		}
@@ -160,7 +167,7 @@ func (p *NZBParser) groupFiles(ctx context.Context, files []manifest.File) map[s
 	// each RAR volume gets its own group. This merges them back together.
 	groups = p.mergeObfuscatedRarGroups(groups)
 
-	return groups
+	return groups, probeFailures
 }
 
 func (p *NZBParser) batchDetectContentTypes(ctx context.Context, unknownFiles []manifest.File) []contentResult {
@@ -177,6 +184,7 @@ func (p *NZBParser) batchDetectContentTypes(ctx context.Context, unknownFiles []
 				Err(err).
 				Str("file", f.Filename).
 				Msg("Failed to detect file type by content")
+			result.err = err
 		}
 		return result
 	})

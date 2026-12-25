@@ -12,11 +12,11 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/Tensai75/nzbparser"
 	"github.com/rs/zerolog"
 	"github.com/sirrobot01/decypharr/internal/config"
 	"github.com/sirrobot01/decypharr/internal/nntp"
 	"github.com/sirrobot01/decypharr/pkg/storage"
+	"github.com/sirrobot01/decypharr/pkg/usenet/manifest"
 )
 
 // gatingTestNZB is a structurally valid single-file, single-segment NZB whose
@@ -389,18 +389,18 @@ func TestProcessKeepsOneFileOrder(t *testing.T) {
 		want = append(want, base+".mkv")
 		groups[base] = &FileGroup{
 			BaseName: base, ActualFilename: base + ".mkv", Type: storage.NZBFileTypeMedia, Groups: map[string]struct{}{},
-			Files: []nzbparser.NzbFile{{
+			Files: []manifest.File{{
 				Filename: base + ".mkv", Number: 1, TotalSegments: 1,
-				Segments: nzbparser.NzbSegments{{Number: 1, Bytes: 4, Id: base + "@test"}},
+				Segments: []manifest.Segment{{Number: 1, Bytes: 4, MessageID: base + "@test"}},
 			}},
 		}
 	}
-	files, failures := parser.processFileGroups(context.Background(), groups, "")
+	files, err := parser.processFileGroups(context.Background(), groups, "")
 	var got []string
 	for _, file := range files {
 		got = append(got, file.Name)
 	}
 	if !slices.Equal(got, want) {
-		t.Fatalf("files = %q (%+v), want %q", got, failures, want)
+		t.Fatalf("files = %q (%v), want %q", got, err, want)
 	}
 }

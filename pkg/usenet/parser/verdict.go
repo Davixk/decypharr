@@ -1,0 +1,144 @@
+package parser
+
+import (
+	"context"
+	"errors"
+	"sync/atomic"
+
+	"github.com/sirrobot01/decypharr/internal/nntp"
+)
+
+// This file holds the rules of this fork about what a failed parse may say
+// about a release. Upstream's parser has none of them.
+
+// ErrArticlesUnavailable classifies parse-time network probe failures: the NZB
+// itself was structurally valid, but every provider answered that its articles
+// do not exist. Callers refuse the add or record a failed history entry, which
+// lets Sonarr/Radarr move on to another release.
+var ErrArticlesUnavailable = errors.New("articles missing on provider")
+
+// ErrProbeInfrastructure classifies parse-time probe failures where the NNTP
+// substrate itself failed (connection refused/reset, timeouts, auth failures,
+// no acquirable provider connection) so no verdict about the articles exists.
+// Callers must NOT treat this as "content is missing": marking such an entry
+// failed blocklists a release that may be perfectly available once the
+// substrate recovers. Unknown/ambiguous errors deliberately classify here —
+// a wrong "infrastructure" verdict merely retries later, while a wrong
+// "missing" verdict permanently blocklists a good release.
+var ErrProbeInfrastructure = errors.New("availability probe failed: provider connectivity problem")
+
+// classifyProbeError wraps a segment-probe failure in the sentinel matching
+// its verdict: a genuine provider article-not-found answer (430/423) becomes
+// ErrArticlesUnavailable, everything else (infrastructure and unknown errors)
+// becomes ErrProbeInfrastructure.
+func classifyProbeError(err error) error {
+	if nntp.IsArticleNotFoundError(err) {
+		return ErrArticlesUnavailable
+	}
+	return ErrProbeInfrastructure
+}
+
+// probeFailureCounts tallies probe failures by verdict class. Failures are
+// counted one by one, before errors.Join: errors.As finds only the first match
+// in a joined error, so a 430 would hide an unreachable provider behind it.
+type probeFailureCounts struct {
+	// articlesMissing counts probes a provider genuinely answered 430/423 for.
+	articlesMissing int
+	// infrastructure counts probes that failed without any article verdict
+	// (connection/timeout/auth/acquire failures and unknown errors).
+	infrastructure int
+}
+
+func (c probeFailureCounts) total() int {
+	return c.articlesMissing + c.infrastructure
+}
+
+// verdict returns the sentinel the counted failures justify, or nil when none
+// of them came from the network. Only failures that are all genuine 430s say
+// that the articles are missing.
+func (c probeFailureCounts) verdict() error {
+	switch {
+	case c.infrastructure > 0:
+		return ErrProbeInfrastructure
+	case c.articlesMissing > 0:
+		return ErrArticlesUnavailable
+	}
+	return nil
+}
+
+// countGroupFailure classifies a file-group processing failure into the
+// probe-failure tally. Only failures that demonstrably came from the NNTP
+// substrate (or carry a genuine article-not-found verdict) are counted;
+// cancellation/deadline errors count as infrastructure because they leave no
+// verdict either. Unknown errors (corrupt archives, unsupported types,
+// inconsistent segment numbering) represent real content problems and are
+// deliberately NOT counted, so a genuinely unusable NZB keeps its terminal
+// outcome.
+func countGroupFailure(counts *probeFailureCounts, err error) {
+	switch {
+	case err == nil:
+	case errors.Is(err, ErrArticlesUnavailable) || nntp.IsArticleNotFoundError(err):
+		counts.articlesMissing++
+	case errors.Is(err, ErrProbeInfrastructure) || isUnanswered(err):
+		counts.infrastructure++
+	}
+}
+
+// isUnanswered reports whether a request ended without any provider saying
+// something about the article.
+func isUnanswered(err error) bool {
+	return nntp.IsInfrastructureError(err) ||
+		errors.Is(err, context.Canceled) ||
+		errors.Is(err, context.DeadlineExceeded)
+}
+
+// probeRecorder is an article source that remembers the first request no
+// provider answered. Some readers drop a failed read and go on, and then report
+// a broken archive. Judged by that error alone, an outage would become a
+// verdict about the content.
+type probeRecorder struct {
+	ArticleSource
+	unanswered atomic.Pointer[error]
+}
+
+// recordProbes returns a parser that sends its requests through a new recorder.
+func (p *NZBParser) recordProbes() (*NZBParser, *probeRecorder) {
+	recorder := &probeRecorder{ArticleSource: p.source}
+	recording := *p
+	recording.source = recorder
+	return &recording, recorder
+}
+
+func (r *probeRecorder) Header(ctx context.Context, messageID string, maxSnippet int) (*nntp.YencMetadata, error) {
+	metadata, err := r.ArticleSource.Header(ctx, messageID, maxSnippet)
+	r.observe(ctx, err)
+	return metadata, err
+}
+
+func (r *probeRecorder) Body(ctx context.Context, messageID string) ([]byte, error) {
+	body, err := r.ArticleSource.Body(ctx, messageID)
+	r.observe(ctx, err)
+	return body, err
+}
+
+func (r *probeRecorder) Stat(ctx context.Context, messageID string) error {
+	err := r.ArticleSource.Stat(ctx, messageID)
+	r.observe(ctx, err)
+	return err
+}
+
+// observe ignores requests whose own context is done: parallel reads cancel
+// each other once one of them has failed, and that one decides.
+func (r *probeRecorder) observe(ctx context.Context, err error) {
+	if err != nil && ctx.Err() == nil && isUnanswered(err) {
+		r.unanswered.CompareAndSwap(nil, &err)
+	}
+}
+
+// outage returns the first request no provider answered, or nil.
+func (r *probeRecorder) outage() error {
+	if err := r.unanswered.Load(); err != nil {
+		return *err
+	}
+	return nil
+}
