@@ -77,16 +77,21 @@ func (p *NZBParser) ReadFilePrefix(ctx context.Context, file *storage.NZBFile, m
 			return nil, fmt.Errorf("file %q has a source gap at offset %d", file.Name, position)
 		}
 
-		data, err := fetchSegmentData(ctx, p.source, segment)
+		var count int64
+		err := readSegmentData(ctx, p.source, segment, func(data []byte) error {
+			within := position - segment.StartOffset
+			count = min(wanted-position, int64(len(data))-within)
+			if count > 0 {
+				copy(result[position:position+count], data[within:within+count])
+			}
+			return nil
+		})
 		if err != nil {
 			return nil, fmt.Errorf("read head segment %s for %q: %w", segment.MessageID, file.Name, err)
 		}
-		within := position - segment.StartOffset
-		count := min(wanted-position, int64(len(data))-within)
 		if count <= 0 {
 			return nil, fmt.Errorf("file %q segment %s does not cover offset %d", file.Name, segment.MessageID, position)
 		}
-		copy(result[position:position+count], data[within:within+count])
 		position += count
 	}
 	if position != wanted {

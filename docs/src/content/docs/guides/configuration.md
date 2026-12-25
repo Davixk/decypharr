@@ -153,6 +153,7 @@ Array of Debrid services:
 | `read_timeout`                | string | Max time a stream may make no forward progress before the read fails. `"0"`, `"off"`, or `"none"` disables the deadline (slow links keep playing instead of erroring) | `30s` |
 | `download_timeout`            | string | Max time for a single segment download attempt. `"0"`, `"off"`, or `"none"` disables the per-attempt cap; the attempt is then bounded only by `read_timeout` and connection-level idle detection | `60s` |
 | `processing_timeout`          | string | Max time for NZB processing     | `10m`                        |
+| `parse_memory`                | string | Max RAM for downloaded articles while parsing and processing NZBs, across all concurrent imports. An import that finds no room waits. Minimum `64MB` | `256MB` |
 | `availability_sample_percent` | int    | % of segments to check during repairs (1-100) | `10`             |
 | `import_availability_sample_percent` | int | % of segments to check when adding an NZB (1-100) | `1`         |
 | `disk_buffer_path`            | string | Disk buffer location            | `{main_path}/usenet/streams` |

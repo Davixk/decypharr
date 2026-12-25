@@ -43,3 +43,27 @@ func TestUsenetTimeoutDisableSpellingsSurviveDefaulting(t *testing.T) {
 		t.Fatalf("download timeout = %q, want %q", got, want)
 	}
 }
+
+func TestUsenetParseMemory(t *testing.T) {
+	for setting, want := range map[string]int64{
+		"":        256 << 20,
+		"garbage": 256 << 20,
+		"1GB":     1 << 30,
+		"64MB":    64 << 20,
+		// The cap must neither starve an import nor be switched off.
+		"1MB": 64 << 20,
+		"0":   64 << 20,
+		"-1":  64 << 20,
+	} {
+		if got := (Usenet{ParseMemory: setting}).ParseMemoryBytes(); got != want {
+			t.Errorf("parse_memory %q = %d bytes, want %d", setting, got, want)
+		}
+	}
+
+	cfg := &Config{}
+	t.Setenv("DECYPHARR_USENET__PARSE_MEMORY", "128MB")
+	cfg.applyUsenetEnvVars()
+	if got := cfg.Usenet.ParseMemoryBytes(); got != 128<<20 {
+		t.Errorf("environment parse memory = %d bytes, want %d", got, 128<<20)
+	}
+}

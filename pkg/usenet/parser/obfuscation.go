@@ -127,17 +127,16 @@ func (p *NZBParser) claimArchiveVolumes(ctx context.Context, groups map[string]*
 				continue
 			}
 			last := slices.MaxFunc(post.Segments, func(a, b manifest.Segment) int { return cmp.Compare(a.Number, b.Number) })
-			body, err := p.source.Body(ctx, last.MessageID)
-			if err != nil {
-				break
-			}
-			i := bytes.LastIndex(body, []byte("PK\x05\x06"))
-			if i < 0 || len(body)-i < 22 {
-				break
-			}
-			disk, cdDisk := int(binary.LittleEndian.Uint16(body[i+4:])), int(binary.LittleEndian.Uint16(body[i+6:]))
-			done = disk == len(posts)-1 && cdDisk <= disk && int64(binary.LittleEndian.Uint32(body[i+16:])) < sizes[cdDisk]
-			if !done {
+			err := p.source.Read(ctx, last.MessageID, func(body []byte) error {
+				i := bytes.LastIndex(body, []byte("PK\x05\x06"))
+				if i < 0 || len(body)-i < 22 {
+					return nil
+				}
+				disk, cdDisk := int(binary.LittleEndian.Uint16(body[i+4:])), int(binary.LittleEndian.Uint16(body[i+6:]))
+				done = disk == len(posts)-1 && cdDisk <= disk && int64(binary.LittleEndian.Uint32(body[i+16:])) < sizes[cdDisk]
+				return nil
+			})
+			if err != nil || !done {
 				break
 			}
 		}
