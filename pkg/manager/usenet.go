@@ -239,12 +239,24 @@ func (m *Manager) AddNewNZB(ctx context.Context, req *ImportRequest) (string, er
 	job.Entry = entry
 	job.NZBMeta = meta
 	job.NZBGroups = groups
+	// The worker owns entry, meta and job from here on.
+	nzoID := meta.ID
+	var verdict *nzbVerdict
+	if req.Type != ImportTypeWatch { // nobody waits with another candidate there
+		verdict = newNZBVerdict()
+		job.verdict = verdict
+	}
 	if err := m.SubmitJob(job); err != nil {
 		entry.MarkAsError(err)
 		_ = m.queue.Update(entry)
 		return "", fmt.Errorf("failed to queue NZB: %w", err)
 	}
-	return meta.ID, nil
+	if verdict != nil {
+		if err := m.awaitNZBVerdict(verdict); err != nil {
+			return "", err
+		}
+	}
+	return nzoID, nil
 }
 
 // nzbInfraRetryBaseDelay/nzbInfraRetryMaxDelay bound the backoff used when an

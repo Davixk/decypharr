@@ -175,6 +175,21 @@ Use `availability_sample_percent` for repair checks and
 - `10`: Check 10% (fast but may miss issues)
 - `1`: Quick import check (default)
 
+### Content Verification
+
+Articles can all exist and still hold no video: the content is encrypted, assembled
+in the wrong order, or a post of zeros. When adding an NZB, Decypharr therefore reads
+the start of every media file, the way a player gets it, and refuses the NZB unless
+each one starts like a known media format. The reason names what was found:
+
+- `zeros`: Nothing but zeros
+- `archive_signature`: A RAR, 7z or ZIP archive under a media name
+- `no_container`: No known format
+
+An Arr that is adding the NZB sees the refusal right away and tries its next candidate.
+If the check takes more than 10 seconds, the NZB is accepted and fails in the history
+instead. A read that fails is no verdict: the NZB stays queued and is tried again.
+
 ## Disk Buffer
 
 ```json

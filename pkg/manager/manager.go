@@ -519,6 +519,9 @@ func (m *Manager) processJob(ctx context.Context, job *Job) {
 		err = m.processTorrentJob(ctx, job)
 	case JobTypeNZB:
 		err = m.processNZBJob(ctx, job)
+		if m.settleNZBAdd(job, err) {
+			return
+		}
 	default:
 		err = fmt.Errorf("unknown job type: %s", job.Type)
 	}

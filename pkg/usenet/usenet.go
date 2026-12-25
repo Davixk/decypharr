@@ -776,6 +776,24 @@ func (u *Usenet) Process(ctx context.Context, nzb *storage.NZB, groups map[strin
 		return updatedNZB, availabilityErr
 	}
 
+	// Payload gate: the articles exist, but do they add up to a media file? Still
+	// encrypted, wrongly assembled or zero-filled content passes every check above
+	// and would be imported as a success.
+	if err := u.verifyNZBPayload(ctx, updatedNZB); err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return updatedNZB, ctxErr
+		}
+		payloadErr := fmt.Errorf("payload check failed: %w", err)
+		if errors.Is(err, parser.ErrProbeInfrastructure) {
+			// Nothing was learned about the content. Keep the metadata resumable.
+			return updatedNZB, payloadErr
+		}
+		if markErr := u.markAsFailed(updatedNZB, err); markErr != nil {
+			return updatedNZB, errors.Join(payloadErr, fmt.Errorf("record NZB payload failure: %w", markErr))
+		}
+		return updatedNZB, payloadErr
+	}
+
 	// Mark as completed
 	if err := u.markAsCompleted(updatedNZB); err != nil {
 		return updatedNZB, fmt.Errorf("failed to mark NZB as completed: %w", err)
@@ -966,18 +984,9 @@ func (u *Usenet) readFileSample(ctx context.Context, file *storage.NZBFile, wind
 		window = readableProbeBytes
 	}
 	filename := file.Name
-	volumes := GetFileVolumes(file)
-	if len(volumes) == 0 {
-		return 0, fmt.Errorf("no volumes available for file %s", filename)
-	}
-
-	probeFS, err := fs.NewFS(ctx, u.nntp, 1, 0, volumes, u.logger, fs.WithDownloadTimeout(u.downloadTimeout))
+	readerAt, size, cleanup, err := u.openProbeReader(ctx, file)
 	if err != nil {
-		return 0, fmt.Errorf("create probe reader for %q: %w", filename, err)
-	}
-	readerAt, size, cleanup, err := probeFS.CreateReaderAtForVolume(volumes[0])
-	if err != nil {
-		return 0, fmt.Errorf("create probe reader for %q: %w", filename, err)
+		return 0, err
 	}
 	defer cleanup()
 
@@ -989,6 +998,24 @@ func (u *Usenet) readFileSample(ctx context.Context, file *storage.NZBFile, wind
 	}
 
 	return u.probeReadable(ctx, readerAt, filename, size, segmentPayloadBytes(file), window, points)
+}
+
+// openProbeReader opens the streaming reader for a few bounded reads: one
+// connection and no read-ahead.
+func (u *Usenet) openProbeReader(ctx context.Context, file *storage.NZBFile) (fs.PrefetchableReaderAt, int64, func(), error) {
+	volumes := GetFileVolumes(file)
+	if len(volumes) == 0 {
+		return nil, 0, nil, fmt.Errorf("no volumes available for file %s", file.Name)
+	}
+	probeFS, err := fs.NewFS(ctx, u.nntp, 1, 0, volumes, u.logger, fs.WithDownloadTimeout(u.downloadTimeout))
+	if err != nil {
+		return nil, 0, nil, fmt.Errorf("create probe reader for %q: %w", file.Name, err)
+	}
+	readerAt, size, cleanup, err := probeFS.CreateReaderAtForVolume(volumes[0])
+	if err != nil {
+		return nil, 0, nil, fmt.Errorf("create probe reader for %q: %w", file.Name, err)
+	}
+	return readerAt, size, cleanup, nil
 }
 
 // segmentPayloadBytes is the file size the NZB's segment map adds up to.

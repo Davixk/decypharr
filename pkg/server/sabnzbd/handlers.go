@@ -14,6 +14,7 @@ import (
 	"github.com/sirrobot01/decypharr/pkg/arr"
 	"github.com/sirrobot01/decypharr/pkg/manager"
 	"github.com/sirrobot01/decypharr/pkg/storage"
+	"github.com/sirrobot01/decypharr/pkg/usenet"
 )
 
 // handleAPI is the main handler for all SABnzbd API requests
@@ -682,14 +683,15 @@ func (s *SABnzbd) addNZBURL(ctx context.Context, url string, arr *arr.Arr, actio
 //	                    down and defers every remaining candidate of that
 //	                    protocol to a LATER cycle.
 //
-// So an unservable release must answer 4xx: it is a fact about that release,
-// and the arr has other candidates it can try immediately. Everything else —
+// So a release that is unservable, or whose payload is not media, must answer
+// 4xx: it is a fact about that release, and the arr has other candidates it can
+// try immediately. Everything else —
 // a broken parse, storage failures, our own NNTP substrate being unreachable —
 // stays 5xx, because those are facts about us, and telling the arr to burn
 // through its remaining candidates while we are broken would blocklist a whole
 // ranked list for no reason.
 func addNZBErrorStatus(err error) int {
-	if goerrors.Is(err, manager.ErrNZBUnavailable) {
+	if goerrors.Is(err, manager.ErrNZBUnavailable) || goerrors.Is(err, usenet.ErrInvalidPayload) {
 		return http.StatusUnprocessableEntity
 	}
 	return http.StatusInternalServerError

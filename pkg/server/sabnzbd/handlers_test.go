@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/sirrobot01/decypharr/internal/config"
+	"github.com/sirrobot01/decypharr/internal/testutil"
 	debridTypes "github.com/sirrobot01/decypharr/pkg/debrid/types"
 	"github.com/sirrobot01/decypharr/pkg/manager"
 	"github.com/sirrobot01/decypharr/pkg/storage"
@@ -164,6 +165,13 @@ func (s *fakeNNTPServer) Close() {
 func newSABTestHarness(t *testing.T, server *fakeNNTPServer) (*SABnzbd, *manager.Manager) {
 	t.Helper()
 	host, port := server.address(t)
+	s, m := newSABTestHarnessAt(t, host, port)
+	t.Cleanup(server.Close)
+	return s, m
+}
+
+func newSABTestHarnessAt(t *testing.T, host string, port int) (*SABnzbd, *manager.Manager) {
+	t.Helper()
 	config.Reset()
 	config.SetConfigPath(t.TempDir())
 	t.Cleanup(config.Reset)
@@ -180,7 +188,6 @@ func newSABTestHarness(t *testing.T, server *fakeNNTPServer) (*SABnzbd, *manager
 			t.Errorf("Stop manager: %v", err)
 		}
 	})
-	t.Cleanup(server.Close)
 	// The boot restore runs in a goroutine started inside New(), so entries a
 	// test seeds immediately afterwards RACE it: the restore lists the queue at
 	// its own moment, sweeps in an entry created a microsecond earlier, and
@@ -329,6 +336,29 @@ func TestAddFileInfraProbeFailureStaysQueuedAndOutOfFailedHistory(t *testing.T) 
 	for _, slot := range history.Slots {
 		if slot.NzoId == nzoID {
 			t.Fatalf("infrastructure-deferred NZB appeared in history as %q: %+v", slot.Status, slot)
+		}
+	}
+}
+
+// Content that is not media is refused like a dead release, and the reason names
+// what it is. See TestAddFileUnservableReleaseIsRefusedAtAddTime for the status.
+func TestAddFilePayloadThatIsNotMediaIsRefusedAtAddTime(t *testing.T) {
+	server := testutil.NewNewsServer(t)
+	s, m := newSABTestHarnessAt(t, server.Host, server.Port)
+	for class, head := range map[string]string{"zeros": "", "archive_signature": "PK\x03\x04", "no_container": "\xAB\x13\x37"} {
+		data := append([]byte(head), make([]byte, 9000)...)
+		recorder := postNZBFile(t, s, "movie.nzb", server.Post(1000, testutil.PostedFile{Name: "movie.mkv", Data: data}))
+		if recorder.Code != http.StatusUnprocessableEntity {
+			t.Fatalf("%s: addfile status = %d, want 422; body=%q", class, recorder.Code, recorder.Body.String())
+		}
+		if body := recorder.Body.String(); !strings.Contains(body, "payload is not a media file") || !strings.Contains(body, "("+class+",") {
+			t.Fatalf("%s: refusal body = %q, want the reason with its class", class, body)
+		}
+		if history := fetchHistory(t, s); len(history.Slots) != 0 {
+			t.Fatalf("%s: refused add wrote history: %+v", class, history.Slots)
+		}
+		if entries, err := m.Queue().ListFilter("", "", "", nil, "", false); err != nil || len(entries) != 0 {
+			t.Fatalf("%s: refused add left %d queue entries (%v)", class, len(entries), err)
 		}
 	}
 }

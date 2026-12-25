@@ -37,6 +37,8 @@ type Job struct {
 	RebuildQueued  bool                         // Re-parse a queued NZB from its staged source (or resume completed metadata) before processing
 	RetryCount     int                          // Infrastructure-retry attempts already made for this job (drives backoff)
 	CreatedAt      time.Time
+
+	verdict *nzbVerdict // Set while the request that added the NZB may wait for this job
 }
 
 // NewJob creates a new job
