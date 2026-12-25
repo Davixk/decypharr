@@ -345,6 +345,13 @@ func IsInfrastructureError(err error) bool {
 	}
 }
 
+// IsYencDecodeError reports whether the provider served the article but its
+// body did not decode. That includes a body without any payload.
+func IsYencDecodeError(err error) bool {
+	var nntpErr *Error
+	return errors.As(err, &nntpErr) && nntpErr.Type == ErrorTypeYencDecode
+}
+
 func IsAuthenticationError(err error) bool {
 	var nntpErr *Error
 	if errors.As(err, &nntpErr) {
