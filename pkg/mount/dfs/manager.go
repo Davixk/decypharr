@@ -2,6 +2,7 @@ package dfs
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"strings"
@@ -136,13 +137,22 @@ func (m *Manager) ForgetPath(path string) error {
 	return nil
 }
 
-// DropEntryCache forgets the cached file contents of one entry folder and returns
-// how many of its files are open.
-func (m *Manager) DropEntryCache(folder string) int {
-	if m.vfs == nil {
-		return 0
+// RefreshContents forgets the cached contents of the folders' files and re-reads
+// the folders. The cache does not know the group a folder was opened through.
+func (m *Manager) RefreshContents(folders []string) (open int, err error) {
+	seen := map[string]bool{}
+	for _, folder := range folders {
+		name := folder[strings.LastIndex(folder, "/")+1:]
+		if name == "" || seen[name] {
+			continue
+		}
+		seen[name] = true
+		if m.vfs != nil {
+			open += m.vfs.DropEntryCache(name)
+		}
+		err = errors.Join(err, m.ForgetPath(name))
 	}
-	return m.vfs.DropEntryCache(folder)
+	return open, err
 }
 
 // Stats returns unified statistics across all DFS mounts

@@ -57,21 +57,22 @@ func reparseJournalDir() string {
 	return filepath.Join(config.GetMainPath(), "usenet")
 }
 
-// Append writes and syncs one record. entry is stored as JSON.
-func (j *ReparseJournal) Append(id string, commit ReparseCommit, entry any) error {
+// Append writes and syncs one record and returns it. entry is stored as JSON.
+func (j *ReparseJournal) Append(id string, commit ReparseCommit, entry any) (record ReparseJournalRecord, err error) {
 	state, err := json.Marshal(entry)
 	if err != nil {
-		return fmt.Errorf("encode reparse journal record for %s: %w", id, err)
+		return record, fmt.Errorf("encode reparse journal record for %s: %w", id, err)
 	}
-	line, err := json.Marshal(ReparseJournalRecord{
+	record = ReparseJournalRecord{
 		At:            time.Now().UTC(),
 		NZOID:         id,
 		Meta:          commit.OldMeta,
 		WrittenSHA256: metaSHA256(commit.NewMeta),
 		Entry:         state,
-	})
+	}
+	line, err := json.Marshal(record)
 	if err != nil {
-		return fmt.Errorf("encode reparse journal record for %s: %w", id, err)
+		return record, fmt.Errorf("encode reparse journal record for %s: %w", id, err)
 	}
 
 	j.mu.Lock()
@@ -81,18 +82,18 @@ func (j *ReparseJournal) Append(id string, commit ReparseCommit, entry any) erro
 		// Metadata holds archive passwords and keys.
 		file, err := os.OpenFile(filepath.Join(reparseJournalDir(), name), os.O_CREATE|os.O_EXCL|os.O_WRONLY|os.O_APPEND, 0o600)
 		if err != nil {
-			return fmt.Errorf("open reparse journal: %w", err)
+			return record, fmt.Errorf("open reparse journal: %w", err)
 		}
 		j.file, j.name = file, name
 	}
 	if _, err := j.file.Write(append(line, '\n')); err != nil {
-		return fmt.Errorf("write reparse journal record for %s: %w", id, err)
+		return record, fmt.Errorf("write reparse journal record for %s: %w", id, err)
 	}
 	if err := j.file.Sync(); err != nil {
-		return fmt.Errorf("sync reparse journal record for %s: %w", id, err)
+		return record, fmt.Errorf("sync reparse journal record for %s: %w", id, err)
 	}
 	j.records++
-	return nil
+	return record, nil
 }
 
 // Close closes the journal and returns its name and number of records. The name

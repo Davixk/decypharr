@@ -57,14 +57,16 @@ type ReparseOptions struct {
 	Force              bool
 	AllowDifferentPost bool
 	// Commit runs after every check has passed and before the metadata is
-	// replaced. An error from it keeps the stored metadata.
+	// replaced. An error from it keeps the stored metadata. Reparse returns the
+	// error along with the result.
 	Commit func(ReparseCommit) error
 }
 
 // ReparseCommit is a replacement about to be written.
 type ReparseCommit struct {
-	OldMeta []byte // the stored bytes
-	NewMeta []byte // the bytes that replace them
+	OldMeta []byte       // the stored bytes
+	NewMeta []byte       // the bytes that replace them
+	NZB     *storage.NZB // what NewMeta holds
 }
 
 // ReparseResult says how the stored map of one NZB compares to a new parse.
@@ -120,7 +122,8 @@ type ReparseMessageIDs struct {
 // it is empty, a source that is still on disk is used. It never touches the
 // entry, a provider placement or an arr.
 //
-// It returns an error only when the stored metadata cannot be read or written.
+// It returns an error only when the stored metadata cannot be read or written, or
+// when opts.Commit refused.
 func (u *Usenet) Reparse(ctx context.Context, id string, upload []byte, opts ReparseOptions) (*ReparseResult, error) {
 	stored, err := u.nzbStorage.GetNZB(id)
 	if err != nil {
@@ -228,7 +231,7 @@ func (u *Usenet) replaceFilesWithLifecycleHeld(id string, parsed *storage.NZB, c
 		return errors.Join(fmt.Errorf("the metadata of %s changed during the repair", id), err)
 	}
 	if opts.Commit != nil {
-		if err := opts.Commit(ReparseCommit{OldMeta: oldMeta, NewMeta: newMeta}); err != nil {
+		if err := opts.Commit(ReparseCommit{OldMeta: oldMeta, NewMeta: newMeta, NZB: stored}); err != nil {
 			return err
 		}
 	}

@@ -158,7 +158,10 @@ func TestReparseRepairsAnEncryptedEntryInPlace(t *testing.T) {
 	// A dry run writes nothing at all.
 	p.u.failedFiles.Store(key, errors.New("scrambled"))
 	journal := NewReparseJournal()
-	commit := func(c ReparseCommit) error { return journal.Append(p.id, c, map[string]int{"size": 1}) }
+	commit := func(c ReparseCommit) error {
+		_, err := journal.Append(p.id, c, map[string]int{"size": 1})
+		return err
+	}
 	result := p.reparse(t, ReparseOptions{DryRun: true, Commit: commit}, ReparseWouldRepair)
 	if len(result.Files) != 1 || !slices.Equal(result.Files[0].Changes, []string{"encrypted", "segments"}) || !slices.Equal(result.FailedMarks, []string{name}) {
 		t.Errorf("differences = %+v, failed marks %q", result.Files, result.FailedMarks)

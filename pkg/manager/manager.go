@@ -140,6 +140,10 @@ type Manager struct {
 	nzbAdmissionMu sync.Mutex
 	reparseMu      sync.Mutex // One ReparseNZBs or RestoreReparsedNZBs at a time
 
+	// reparseTestHook runs at the steps of publishReparsedEntry. An error stands
+	// for one of the step.
+	reparseTestHook func(step string) error
+
 	// processSem bounds concurrent heavy NZB Process/availability passes so
 	// their combined connection demand never oversubscribes the provider pool.
 	// Sized max(1, floor(providerPoolSize / processing_max_connections)) so

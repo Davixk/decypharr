@@ -273,13 +273,15 @@ func (m *Manager) GetEntryInfo(name string) (*FileInfo, error) {
 		return nil, fmt.Errorf("entry %s not found", name)
 	}
 
-	// get metadata from first file (all files in an entry share the same parent entry)
+	// All files share the same parent entry. The newest one dates the folder, so
+	// that the date does not depend on the order of a map.
 	var modTime time.Time
 	var infohash string
 	for _, f := range entry.Files {
-		modTime = f.AddedOn
+		if t := f.ModTime(); t.After(modTime) {
+			modTime = t
+		}
 		infohash = f.InfoHash
-		break
 	}
 
 	return &FileInfo{
@@ -310,7 +312,7 @@ func (m *Manager) GetTorrentFile(torrentName, fileName string) (*FileInfo, error
 		infohash:  file.InfoHash,
 		name:      file.Name,
 		size:      file.Size,
-		modTime:   file.AddedOn,
+		modTime:   file.ModTime(),
 		isDir:     false,
 		parent:    entry.Name,
 		canDelete: true,
@@ -615,12 +617,16 @@ func (m *Manager) getTorrentChildren(name string) (*FileInfo, []FileInfo) {
 	// Convert files to FileInfo
 	infos := make([]FileInfo, 0, len(entry.Files))
 	size := int64(0)
+	var modTime time.Time
 	for _, file := range entry.Files {
+		if t := file.ModTime(); t.After(modTime) {
+			modTime = t
+		}
 		infos = append(infos, FileInfo{
 			infohash: file.InfoHash,
 			name:     file.Name,
 			size:     file.Size,
-			modTime:  file.AddedOn,
+			modTime:  file.ModTime(),
 			isDir:    false,
 			// The LIVE key, never the requested alias: parent is what every
 			// mutation path (RemoveTorrentFile, COPY/MOVE) keys off, and those
@@ -640,7 +646,7 @@ func (m *Manager) getTorrentChildren(name string) (*FileInfo, []FileInfo) {
 		// client asked for. Identical to entry.Name for every live name.
 		name:    name,
 		size:    size,
-		modTime: infos[0].modTime,
+		modTime: modTime,
 		isDir:   true,
 	}
 	return currentDir, infos
@@ -1094,24 +1100,7 @@ func (m *Manager) getCustomFolderChildren(folder string) []FileInfo {
 	var infos []FileInfo
 	seen := make(map[string]struct{})
 	err := m.storage.ForEachMeta(func(meta *storage.EntryMetaInfo) error {
-		if meta.Bad {
-			return nil
-		}
-		getFileNames := func() []string {
-			item, err := m.storage.GetEntryItem(meta.Name)
-			if err != nil || item == nil {
-				return nil
-			}
-			names := make([]string, 0, len(item.Files))
-			for fn := range item.Files {
-				names = append(names, strings.ToLower(fn))
-			}
-			return names
-		}
-		if m.customFolders.matchesFilter(folder, &FileInfo{
-			name: meta.Name,
-			size: meta.Size,
-		}, meta.AddedOn, getFileNames) {
+		if m.customFolderLists(folder, meta) {
 			if _, ok := seen[meta.Name]; ok {
 				return nil
 			}
@@ -1132,4 +1121,62 @@ func (m *Manager) getCustomFolderChildren(folder string) []FileInfo {
 		return nil
 	}
 	return infos
+}
+
+// customFolderLists reports whether a custom folder shows an entry.
+func (m *Manager) customFolderLists(folder string, meta *storage.EntryMetaInfo) bool {
+	if meta.Bad {
+		return false
+	}
+	getFileNames := func() []string {
+		item, err := m.storage.GetEntryItem(meta.Name)
+		if err != nil || item == nil {
+			return nil
+		}
+		names := make([]string, 0, len(item.Files))
+		for fn := range item.Files {
+			names = append(names, strings.ToLower(fn))
+		}
+		return names
+	}
+	return m.customFolders.matchesFilter(folder, &FileInfo{
+		name: meta.Name,
+		size: meta.Size,
+	}, meta.AddedOn, getFileNames)
+}
+
+// entryFolders returns every folder that shows an entry, relative to the WebDAV
+// root: one per group that lists it. It must agree with getEntryChildren.
+func (m *Manager) entryFolders(entry *storage.Entry) []string {
+	meta, ok := m.storage.EntryMeta(entry.InfoHash)
+	if !ok || meta.Name == "" {
+		return nil
+	}
+	folders := []string{EntryAllFolder + "/" + meta.Name}
+	if live := entry.GetFolder(); live != meta.Name {
+		// Listed under both names, see reconcileAllFolderChildren.
+		folders = append(folders, EntryAllFolder+"/"+live)
+	}
+	switch meta.Protocol {
+	case "torrent":
+		folders = append(folders, EntryTorrentFolder+"/"+meta.Name)
+	case "nzb":
+		folders = append(folders, EntryNZBFolder+"/"+meta.Name)
+	}
+	if meta.Bad {
+		folders = append(folders, EntryBadFolder+"/"+meta.Name)
+	}
+	if m.clients != nil {
+		if _, ok := m.clients.Load(meta.Provider); ok {
+			folders = append(folders, meta.Provider+"/"+meta.Name)
+		}
+	}
+	if m.customFolders != nil {
+		for _, folder := range m.customFolders.folders {
+			if m.customFolderLists(folder, meta) {
+				folders = append(folders, folder+"/"+meta.Name)
+			}
+		}
+	}
+	return folders
 }

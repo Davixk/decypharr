@@ -327,6 +327,18 @@ func (m *Manager) ForgetPath(path string) error {
 	return m.client.Forget(context.Background(), path, FSName)
 }
 
+// RefreshContents makes rclone re-read the folders. It then drops what it cached
+// of a file with another size when that is opened next. A file of the same size
+// keeps its cached contents: this remote has the vendor "other", for which rclone
+// ignores modification times.
+func (m *Manager) RefreshContents(folders []string) (int, error) {
+	mountInfo := m.getMountInfo()
+	if mountInfo == nil || !mountInfo.Mounted {
+		return 0, fmt.Errorf("mount is not mounted")
+	}
+	return 0, m.client.RefreshDirs(context.Background(), folders, FSName)
+}
+
 func (m *Manager) GetLogger() zerolog.Logger {
 	return m.logger
 }

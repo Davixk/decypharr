@@ -34,6 +34,12 @@ type MountManager interface {
 	// RefreshDeletedEntry for what it is for and why a recursive refresh is the
 	// wrong answer.
 	ForgetPath(path string) error
+	// RefreshContents re-reads the given entry folders, and nothing beneath them,
+	// after the contents of their files changed under the same names. Whatever the
+	// mount kept of the old contents must not be served to a new reader. It
+	// returns how many of the files are open and keep the old contents until they
+	// are closed.
+	RefreshContents(folders []string) (open int, err error)
 }
 
 func (m *Manager) RefreshEntries(refreshMount bool) {
@@ -122,25 +128,24 @@ func (m *Manager) forgetEntryPaths(folder, failMsg string) {
 	}
 }
 
-// entryCacheDropper is a mount that keeps file contents of its own, under the
-// file's path alone. It must be told when the bytes behind a path change.
-type entryCacheDropper interface {
-	// DropEntryCache forgets the contents of every file in one entry folder and
-	// returns how many of them are open. Those are forgotten once closed.
-	DropEntryCache(folder string) (open int)
-}
-
 // refreshChangedEntry makes the mount re-read an entry whose files now have other
-// contents under the same names.
-func (m *Manager) refreshChangedEntry(folder string) {
-	if dropper, ok := m.mountManager.(entryCacheDropper); ok && folder != "" {
-		if open := dropper.DropEntryCache(folder); open > 0 {
-			m.logger.Warn().Str("folder", folder).Int("open_files", open).
-				Msg("Files with replaced contents are being read; the mount serves their old bytes until they are closed")
-		}
+// contents under the same names, in every folder that shows it. The new
+// modification times must be stored before: a client that keeps file contents
+// drops them only if the refresh shows it another time.
+func (m *Manager) refreshChangedEntry(folders []string) error {
+	if m.mountManager == nil || len(folders) == 0 {
+		return nil
 	}
-	m.forgetEntryPaths(folder, "Could not drop the mount's cached node for a changed entry; it may serve stale metadata "+
-		"for that path until the client expires it on its own")
+	open, err := m.mountManager.RefreshContents(folders)
+	if open > 0 {
+		m.logger.Warn().Strs("folders", folders).Int("open_files", open).
+			Msg("Files with replaced contents are being read; the mount serves their old bytes until they are closed")
+	}
+	if err != nil {
+		m.logger.Warn().Err(err).Strs("folders", folders).
+			Msg("Could not refresh the mount for an entry with replaced contents; it may serve old bytes until it re-reads the folder")
+	}
+	return err
 }
 
 // WarmFileCache reads the head and tail of each media file through the mount
@@ -240,6 +245,10 @@ func (s *stubMountManager) Refresh(dirs []string) error {
 
 // No mount is configured, so there is no cached node anywhere to drop. Nil is
 // the honest answer here rather than a silent no-op standing in for one.
+func (s *stubMountManager) RefreshContents(folders []string) (int, error) {
+	return 0, nil
+}
+
 func (s *stubMountManager) ForgetPath(path string) error {
 	return nil
 }
