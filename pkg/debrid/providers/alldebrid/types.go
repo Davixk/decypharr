@@ -105,13 +105,14 @@ type UploadMagnetResponse struct {
 	Status string `json:"status"`
 	Data   struct {
 		Magnets []struct {
-			Magnet           string `json:"magnet"`
-			Hash             string `json:"hash"`
-			Name             string `json:"name"`
-			FilenameOriginal string `json:"filename_original"`
-			Size             int64  `json:"size"`
-			Ready            bool   `json:"ready"`
-			ID               int    `json:"id"`
+			Magnet           string         `json:"magnet"`
+			Hash             string         `json:"hash"`
+			Name             string         `json:"name"`
+			FilenameOriginal string         `json:"filename_original"`
+			Size             int64          `json:"size"`
+			Ready            bool           `json:"ready"`
+			ID               int            `json:"id"`
+			Error            *errorResponse `json:"error"`
 		} `json:"magnets"`
 	}
 	Error *errorResponse `json:"error"`

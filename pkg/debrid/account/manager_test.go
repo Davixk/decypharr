@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -272,5 +273,32 @@ func TestGetDownloadLinkReturnsTransportError(t *testing.T) {
 	_, err := m.GetDownloadLink("torrent-1", testFile(), newTestFetcher(deadURL))
 	if err == nil {
 		t.Fatal("GetDownloadLink() error = nil, want the transport failure to be returned")
+	}
+}
+
+// RealDebrid sends typed link verdicts (hoster unavailable, traffic exceeded)
+// with status 503. If this client retried them, the give-up error would replace
+// the type and every retry would spend RealDebrid's global request budget.
+func TestOnlyAllDebridRetries503OnDownloadAccounts(t *testing.T) {
+	for provider, want := range map[string]int32{"realdebrid": 1, "torbox": 1, "alldebrid": 2} {
+		t.Run(provider, func(t *testing.T) {
+			var requests atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				if requests.Add(1) == 1 {
+					w.WriteHeader(http.StatusServiceUnavailable)
+				}
+			}))
+			defer server.Close()
+
+			m := NewManager(config.Debrid{Name: "renamed", Provider: provider, DownloadAPIKeys: []string{"token"}}, nil, zerolog.Nop())
+			resp, err := m.Current().Client().Get(server.URL)
+			if err != nil {
+				t.Fatalf("Get() error = %v", err)
+			}
+			_ = resp.Body.Close()
+			if got := requests.Load(); got != want {
+				t.Fatalf("requests = %d, want %d", got, want)
+			}
+		})
 	}
 }
