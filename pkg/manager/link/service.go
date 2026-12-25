@@ -232,12 +232,9 @@ func (s *Service) ceiling() time.Duration {
 // behind a per-account retry chain, repeated across every other configured
 // account, and — when the provider answers "hoster unavailable" or hands back an
 // empty link — a full inline re-insertion cascade (submit magnet, then poll the
-// provider for completion) run up to MaxReinsertionAttempt times. Not one link
-// in that chain carries the caller's context: the provider clients build their
-// requests with http.NewRequest, so a disconnected reader cannot abort any of
-// it, and singleflight.Do could not be interrupted either. A WebDAV GET could
-// therefore sit inside this function for MINUTES during a provider flap, which
-// is exactly how a FUSE reader ends up in uninterruptible sleep instead of
+// provider for completion) run up to MaxReinsertionAttempt times. A WebDAV GET
+// could therefore sit inside this function for MINUTES during a provider flap,
+// which is exactly how a FUSE reader ends up in uninterruptible sleep instead of
 // receiving an error it can act on.
 //
 // So the CALLER is released on a ceiling while the resolution keeps running on
@@ -250,6 +247,10 @@ func (s *Service) ceiling() time.Duration {
 //     account-level link cache, so the client's next attempt is served from it
 //     with no provider call at all. Cancelling would throw that away and
 //     guarantee the retry pays the same cost again.
+//
+// The mint itself does honour its context, so backgroundResolveBudget really
+// ends it, and with the ceiling disabled the caller's own cancellation does. A
+// done context starts no further account, refresh or re-insertion.
 //
 // A late arrival joins the in-flight resolution through singleflight rather
 // than starting a second one, so a retrying client cannot amplify load against
@@ -350,6 +351,12 @@ func (s *Service) fetchAndValidate(ctx context.Context, entry *storage.Entry, fi
 	}
 	link, err := s.fetchLink(ctx, entry, filename, attempt)
 	if err != nil {
+		if ctx.Err() != nil {
+			// The mint was cut short, so this error is not worth acting on:
+			// refreshing or re-inserting now would start new provider work that
+			// nobody waits for.
+			return emptyDownloadLink, err
+		}
 		// 🔑 BEFORE THE CLASSIFIER, NOT INSIDE IT. The mint takes our stored
 		// link as its INPUT, so a failure here may be nothing but our own cached
 		// state having gone stale. handleBadLink can turn this error into a
@@ -755,7 +762,7 @@ func (s *Service) fetchLink(ctx context.Context, entry *storage.Entry, filename 
 	}
 
 	// This uses account-level caching internally
-	downloadLink, err := client.GetDownloadLink(placement.ID, debridFile)
+	downloadLink, err := client.GetDownloadLink(ctx, placement.ID, debridFile)
 	if err != nil {
 		return downloadLink, err
 	}

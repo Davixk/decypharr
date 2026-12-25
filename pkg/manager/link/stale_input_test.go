@@ -49,7 +49,7 @@ type rotatingLinkClient struct {
 	refreshes atomic.Int32
 }
 
-func (c *rotatingLinkClient) GetDownloadLink(_ string, file *debridTypes.File) (debridTypes.DownloadLink, error) {
+func (c *rotatingLinkClient) GetDownloadLink(_ context.Context, _ string, file *debridTypes.File) (debridTypes.DownloadLink, error) {
 	c.mints.Add(1)
 	if file.Link != c.currentLink {
 		if c.goneOn404 {
@@ -212,7 +212,7 @@ func (c *unchangedLinkClient) GetTorrent(string) (*debridTypes.Torrent, error) {
 	}, nil
 }
 
-func (c *unchangedLinkClient) GetDownloadLink(_ string, file *debridTypes.File) (debridTypes.DownloadLink, error) {
+func (c *unchangedLinkClient) GetDownloadLink(_ context.Context, _ string, file *debridTypes.File) (debridTypes.DownloadLink, error) {
 	return debridTypes.DownloadLink{}, customerror.NewContentGoneError(
 		fmt.Errorf("unrestrict returned HTTP 404 for %s", file.Name))
 }

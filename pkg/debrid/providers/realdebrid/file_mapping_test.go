@@ -2,6 +2,7 @@ package realdebrid
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -270,7 +271,7 @@ func TestPositionalMisassignmentIsRefusedAtMint(t *testing.T) {
 	if file.Link != link1 {
 		t.Fatalf("e01.mkv link = %q, want positional %q", file.Link, link1)
 	}
-	_, err := r.GetDownloadLink(tor.Id, &file)
+	_, err := r.GetDownloadLink(context.Background(), tor.Id, &file)
 	if !errors.Is(err, types.ErrProviderFileMappingMismatch) {
 		t.Fatalf("GetDownloadLink(misassigned) error = %v, want ErrProviderFileMappingMismatch", err)
 	}
@@ -286,7 +287,7 @@ func TestMintAcceptsNameOnlyDifference(t *testing.T) {
 	tor := f.update(r)
 
 	file := tor.Files["what?.mkv"]
-	if _, err := r.GetDownloadLink(tor.Id, &file); err != nil {
+	if _, err := r.GetDownloadLink(context.Background(), tor.Id, &file); err != nil {
 		t.Fatalf("GetDownloadLink error = %v, want nil", err)
 	}
 
@@ -295,7 +296,7 @@ func TestMintAcceptsNameOnlyDifference(t *testing.T) {
 	r2 := f2.client(false)
 	tor2 := f2.update(r2)
 	file2 := tor2.Files["a.mkv"]
-	if _, err := r2.GetDownloadLink(tor2.Id, &file2); err != nil {
+	if _, err := r2.GetDownloadLink(context.Background(), tor2.Id, &file2); err != nil {
 		t.Fatalf("GetDownloadLink(same size, other name) error = %v, want nil", err)
 	}
 }

@@ -43,7 +43,7 @@ func (p *probeClient) CheckFile(context.Context, string, string) error {
 	return p.checkErr
 }
 
-func (p *probeClient) GetDownloadLink(string, *debridTypes.File) (debridTypes.DownloadLink, error) {
+func (p *probeClient) GetDownloadLink(context.Context, string, *debridTypes.File) (debridTypes.DownloadLink, error) {
 	p.linkCalls.Add(1)
 	if p.linkErr != nil {
 		return debridTypes.DownloadLink{}, p.linkErr

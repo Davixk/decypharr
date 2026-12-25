@@ -53,8 +53,8 @@ func newCachedLinkClient(t *testing.T, urls ...string) *cachedLinkClient {
 	}
 }
 
-func (c *cachedLinkClient) GetDownloadLink(id string, file *debridTypes.File) (debridTypes.DownloadLink, error) {
-	return c.accounts.GetDownloadLink(id, file, func(acc *account.Account, _ string, f *debridTypes.File) (debridTypes.DownloadLink, error) {
+func (c *cachedLinkClient) GetDownloadLink(ctx context.Context, id string, file *debridTypes.File) (debridTypes.DownloadLink, error) {
+	return c.accounts.GetDownloadLink(ctx, id, file, func(_ context.Context, acc *account.Account, _ string, f *debridTypes.File) (debridTypes.DownloadLink, error) {
 		n := c.mints.Add(1)
 		if c.mintErr != nil {
 			if err := c.mintErr(n); err != nil {

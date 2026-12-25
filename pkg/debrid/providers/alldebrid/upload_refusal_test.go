@@ -121,7 +121,7 @@ func TestClientsRetry503(t *testing.T) {
 			name: "download account",
 			body: `{"status":"success","data":{"link":"https://download.example/movie.mkv"}}`,
 			call: func(ad *AllDebrid) error {
-				_, err := ad.GetDownloadLink("1", &types.File{Name: "movie.mkv", Link: "https://alldebrid.com/f/movie"})
+				_, err := ad.GetDownloadLink(context.Background(), "1", &types.File{Name: "movie.mkv", Link: "https://alldebrid.com/f/movie"})
 				return err
 			},
 		},

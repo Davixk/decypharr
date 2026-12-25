@@ -2,6 +2,7 @@ package account
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -89,8 +90,8 @@ func newLinkServer(t *testing.T, statusByToken map[string]int) *httptest.Server 
 // provider error vocabulary. 404 is wrapped so the tests also prove a wrapped
 // sentinel survives the account-manager layer.
 func newTestFetcher(serverURL string) LinkFetcher {
-	return func(acc *Account, id string, file *types.File) (types.DownloadLink, error) {
-		req, err := http.NewRequest(http.MethodGet, serverURL+"/unrestrict?token="+url.QueryEscape(acc.Token), nil)
+	return func(ctx context.Context, acc *Account, id string, file *types.File) (types.DownloadLink, error) {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, serverURL+"/unrestrict?token="+url.QueryEscape(acc.Token), nil)
 		if err != nil {
 			return types.DownloadLink{}, err
 		}
@@ -142,7 +143,7 @@ func TestGetDownloadLinkReturnsProviderError(t *testing.T) {
 	server := newLinkServer(t, map[string]int{"only": http.StatusNotFound})
 	m := newTestManager("only")
 
-	dl, err := m.GetDownloadLink("torrent-1", testFile(), newTestFetcher(server.URL))
+	dl, err := m.GetDownloadLink(context.Background(), "torrent-1", testFile(), newTestFetcher(server.URL))
 	if err == nil {
 		t.Fatal("GetDownloadLink() error = nil, want the provider error to be returned, not swallowed")
 	}
@@ -158,7 +159,7 @@ func TestGetDownloadLinkSucceedsOnCurrentAccount(t *testing.T) {
 	server := newLinkServer(t, nil)
 	m := newTestManager("primary", "secondary")
 
-	dl, err := m.GetDownloadLink("torrent-1", testFile(), newTestFetcher(server.URL))
+	dl, err := m.GetDownloadLink(context.Background(), "torrent-1", testFile(), newTestFetcher(server.URL))
 	if err != nil {
 		t.Fatalf("GetDownloadLink() error = %v, want nil", err)
 	}
@@ -176,7 +177,7 @@ func TestGetDownloadLinkFallbackSucceedsWithNilError(t *testing.T) {
 	server := newLinkServer(t, map[string]int{"primary": http.StatusNotFound})
 	m := newTestManager("primary", "secondary")
 
-	dl, err := m.GetDownloadLink("torrent-1", testFile(), newTestFetcher(server.URL))
+	dl, err := m.GetDownloadLink(context.Background(), "torrent-1", testFile(), newTestFetcher(server.URL))
 	if err != nil {
 		t.Fatalf("GetDownloadLink() error = %v, want nil once a fallback account succeeds", err)
 	}
@@ -202,7 +203,7 @@ func TestGetDownloadLinkErrorTypePreservedWhenFallbackExhausted(t *testing.T) {
 	})
 	m := newTestManager("primary", "secondary")
 
-	_, err := m.GetDownloadLink("torrent-1", testFile(), newTestFetcher(server.URL))
+	_, err := m.GetDownloadLink(context.Background(), "torrent-1", testFile(), newTestFetcher(server.URL))
 	if err == nil {
 		t.Fatal("GetDownloadLink() error = nil, want an error once all accounts failed")
 	}
@@ -219,7 +220,7 @@ func TestGetDownloadLinkPreservesTrafficExceeded(t *testing.T) {
 	server := newLinkServer(t, map[string]int{"only": http.StatusForbidden})
 	m := newTestManager("only")
 
-	_, err := m.GetDownloadLink("torrent-1", testFile(), newTestFetcher(server.URL))
+	_, err := m.GetDownloadLink(context.Background(), "torrent-1", testFile(), newTestFetcher(server.URL))
 	if !errors.Is(err, customerror.TrafficExceededError) {
 		t.Fatalf("GetDownloadLink() error = %v, want customerror.TrafficExceededError", err)
 	}
@@ -241,7 +242,7 @@ func TestGetDownloadLinkSkipsDisabledFallback(t *testing.T) {
 	}
 	secondary.MarkDisabled()
 
-	_, err = m.GetDownloadLink("torrent-1", testFile(), newTestFetcher(server.URL))
+	_, err = m.GetDownloadLink(context.Background(), "torrent-1", testFile(), newTestFetcher(server.URL))
 	if err == nil {
 		t.Fatal("GetDownloadLink() error = nil, want the primary error with no usable fallback")
 	}
@@ -254,7 +255,7 @@ func TestGetDownloadLinkNoActiveAccount(t *testing.T) {
 	server := newLinkServer(t, nil)
 	m := newTestManager()
 
-	_, err := m.GetDownloadLink("torrent-1", testFile(), newTestFetcher(server.URL))
+	_, err := m.GetDownloadLink(context.Background(), "torrent-1", testFile(), newTestFetcher(server.URL))
 	if err == nil {
 		t.Fatal("GetDownloadLink() error = nil, want an error when no account exists")
 	}
@@ -271,7 +272,7 @@ func TestGetDownloadLinkReturnsTransportError(t *testing.T) {
 	server.Close()
 
 	m := newTestManager("only")
-	_, err := m.GetDownloadLink("torrent-1", testFile(), newTestFetcher(deadURL))
+	_, err := m.GetDownloadLink(context.Background(), "torrent-1", testFile(), newTestFetcher(deadURL))
 	if err == nil {
 		t.Fatal("GetDownloadLink() error = nil, want the transport failure to be returned")
 	}
@@ -364,4 +365,41 @@ func TestNoActiveAccountWarningIsThrottled(t *testing.T) {
 	if got := strings.Count(logs.String(), "No active accounts"); got != 2 {
 		t.Fatalf("warnings after a second outage = %d, want 2", got)
 	}
+}
+
+func TestGetDownloadLinkStopsWhenTheCallerIsGone(t *testing.T) {
+	t.Run("before the first account", func(t *testing.T) {
+		m := newTestManager("primary", "secondary")
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		_, err := m.GetDownloadLink(ctx, "id", testFile(), func(context.Context, *Account, string, *types.File) (types.DownloadLink, error) {
+			t.Error("minted a link for a caller that had already left")
+			return types.DownloadLink{}, nil
+		})
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("error = %v, want context.Canceled", err)
+		}
+	})
+
+	t.Run("during the first account", func(t *testing.T) {
+		m := newTestManager("primary", "secondary")
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		calls := 0
+		_, err := m.GetDownloadLink(ctx, "id", testFile(), func(got context.Context, _ *Account, _ string, _ *types.File) (types.DownloadLink, error) {
+			calls++
+			if got != ctx {
+				t.Error("the caller's context did not reach the provider")
+			}
+			cancel()
+			return types.DownloadLink{}, customerror.TrafficExceededError
+		})
+		if calls != 1 {
+			t.Fatalf("accounts asked = %d, want 1", calls)
+		}
+		// The first account did answer, and that answer keeps its type.
+		if !errors.Is(err, customerror.TrafficExceededError) {
+			t.Fatalf("error = %v, want the primary account's answer", err)
+		}
+	})
 }

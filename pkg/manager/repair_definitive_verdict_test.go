@@ -134,6 +134,6 @@ type emptyLinkClient struct {
 	err error
 }
 
-func (c *emptyLinkClient) GetDownloadLink(string, *debridTypes.File) (debridTypes.DownloadLink, error) {
+func (c *emptyLinkClient) GetDownloadLink(context.Context, string, *debridTypes.File) (debridTypes.DownloadLink, error) {
 	return debridTypes.DownloadLink{}, c.err
 }

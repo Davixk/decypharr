@@ -19,9 +19,8 @@ import (
 )
 
 // stallingClient models the shape of the production wedge: a provider call that
-// does not return, cannot be cancelled (the debrid clients build their requests
-// with http.NewRequest, so no caller context ever reaches them), and eventually
-// completes with a usable link once the provider recovers.
+// does not return, ignores its context, and eventually completes with a usable
+// link once the provider recovers.
 type stallingClient struct {
 	debrid.Client
 	entered chan struct{}
@@ -30,7 +29,7 @@ type stallingClient struct {
 	link    debridTypes.DownloadLink
 }
 
-func (c *stallingClient) GetDownloadLink(string, *debridTypes.File) (debridTypes.DownloadLink, error) {
+func (c *stallingClient) GetDownloadLink(context.Context, string, *debridTypes.File) (debridTypes.DownloadLink, error) {
 	c.calls.Add(1)
 	select {
 	case c.entered <- struct{}{}:

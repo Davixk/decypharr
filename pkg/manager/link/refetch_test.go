@@ -55,8 +55,8 @@ func newCachingMintClient(t *testing.T, mint func(file *debridTypes.File, n int3
 	}
 }
 
-func (c *cachingMintClient) GetDownloadLink(id string, file *debridTypes.File) (debridTypes.DownloadLink, error) {
-	return c.accounts.GetDownloadLink(id, file, func(acc *account.Account, _ string, f *debridTypes.File) (debridTypes.DownloadLink, error) {
+func (c *cachingMintClient) GetDownloadLink(ctx context.Context, id string, file *debridTypes.File) (debridTypes.DownloadLink, error) {
+	return c.accounts.GetDownloadLink(ctx, id, file, func(_ context.Context, acc *account.Account, _ string, f *debridTypes.File) (debridTypes.DownloadLink, error) {
 		n := c.mints.Add(1)
 		c.mu.Lock()
 		url := c.mint(f, n)
@@ -155,7 +155,7 @@ func TestCachedMintedURLThatHEAD404sIsRemintedAndServed(t *testing.T) {
 	// The account cache already holds the URL that has since died (a previous
 	// read, or the periodic link refresh, put it there).
 	file := &debridTypes.File{Link: entry.Providers["provider"].Files["Movie.mkv"].Link, Name: "Movie.mkv"}
-	if _, err := client.GetDownloadLink("id-1", file); err != nil {
+	if _, err := client.GetDownloadLink(context.Background(), "id-1", file); err != nil {
 		t.Fatalf("warm the account cache: %v", err)
 	}
 

@@ -1,6 +1,7 @@
 package realdebrid
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net/http"
@@ -62,7 +63,7 @@ func TestUnrestrictErrorCodesSplitOutageFromTakedown(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			rd := newUnrestrictErrorRealDebrid(t, tc.status, tc.errorCode)
-			_, err := rd.GetDownloadLink("torrent-id", &types.File{
+			_, err := rd.GetDownloadLink(context.Background(), "torrent-id", &types.File{
 				Id:   "file-1",
 				Name: "Movie.mkv",
 				Link: "https://real-debrid.com/d/ABCDEFGHIJKLMNOPQ",

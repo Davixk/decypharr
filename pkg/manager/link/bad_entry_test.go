@@ -28,7 +28,7 @@ type countingClient struct {
 	err               error
 }
 
-func (c *countingClient) GetDownloadLink(_ string, _ *debridTypes.File) (debridTypes.DownloadLink, error) {
+func (c *countingClient) GetDownloadLink(_ context.Context, _ string, _ *debridTypes.File) (debridTypes.DownloadLink, error) {
 	c.downloadLinkCalls.Add(1)
 	return c.link, c.err
 }
