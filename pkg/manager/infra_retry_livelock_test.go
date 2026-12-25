@@ -119,7 +119,11 @@ func TestInfraRetryChainIsCappedAndParks(t *testing.T) {
 	}
 	// No-false-blocklist invariant: a parked entry must NOT appear in the SAB
 	// Failed history projection (which lists EntryStateError NZBs).
-	for _, e := range m.queue.ListFilter("", config.ProtocolNZB, storage.EntryStateError, nil, "added_on", false) {
+	failed, err := m.queue.ListFilter("", config.ProtocolNZB, storage.EntryStateError, nil, "added_on", false)
+	if err != nil {
+		t.Fatalf("ListFilter: %v", err)
+	}
+	for _, e := range failed {
 		if e.InfoHash == entry.InfoHash {
 			t.Fatalf("parked infra entry leaked into the Failed history projection")
 		}

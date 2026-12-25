@@ -227,7 +227,11 @@ func (m *Manager) reviveErrorEntries(ctx context.Context, limit int, resubmit bo
 	if m.queue == nil {
 		return 0
 	}
-	entries := m.queue.ListFilter("", config.ProtocolNZB, storage.EntryStateError, nil, "added_on", false)
+	entries, err := m.queue.ListFilter("", config.ProtocolNZB, storage.EntryStateError, nil, "added_on", false)
+	if err != nil {
+		m.logger.Error().Err(err).Msg("Failed to read the download queue; skipping failed-entry revival")
+		return 0
+	}
 	revived := 0
 	for _, entry := range entries {
 		if ctx != nil && ctx.Err() != nil {
@@ -307,7 +311,11 @@ func (m *Manager) resweepParkedInfraNZBs(ctx context.Context, limit int) int {
 	if m.queue == nil {
 		return 0
 	}
-	entries := m.queue.ListFilter("", config.ProtocolNZB, storage.EntryStateDownloading, nil, "added_on", false)
+	entries, err := m.queue.ListFilter("", config.ProtocolNZB, storage.EntryStateDownloading, nil, "added_on", false)
+	if err != nil {
+		m.logger.Error().Err(err).Msg("Failed to read the download queue; skipping the parked-NZB retry sweep")
+		return 0
+	}
 	fed := 0
 	for _, entry := range entries {
 		if ctx != nil && ctx.Err() != nil {

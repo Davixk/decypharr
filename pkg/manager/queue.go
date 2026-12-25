@@ -7,7 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -1038,43 +1038,49 @@ func (q *Queue) ListFilterFunc(category string, protocol config.Protocol, state 
 	return filterFunc
 }
 
-func (q *Queue) ListFilter(category string, protocol config.Protocol, state storage.TorrentState, hashes []string, sortBy string, reverse bool) []*storage.Entry {
+// ListFilter returns the matching queue rows. A failed read is an error, never an
+// empty list: "the queue is empty" is a claim callers act on, and an unreadable
+// store has not made it.
+func (q *Queue) ListFilter(category string, protocol config.Protocol, state storage.TorrentState, hashes []string, sortBy string, reverse bool) ([]*storage.Entry, error) {
 	filterFunc := q.ListFilterFunc(category, protocol, state, hashes)
 	torrents, err := q.storage.FilterQueued(filterFunc)
 	if err != nil {
-		// return empty list on error
-		return []*storage.Entry{}
+		return nil, err
 	}
 
 	if sortBy != "" {
-		sort.Slice(torrents, func(i, j int) bool {
-			// If ascending is false, swap i and j to get descending order
+		slices.SortFunc(torrents, func(a, b *storage.Entry) int {
+			// Descending unless reverse is set.
 			if !reverse {
-				i, j = j, i
+				a, b = b, a
 			}
-
 			switch sortBy {
 			case "name":
-				return torrents[i].Name < torrents[j].Name
+				return cmp.Compare(a.Name, b.Name)
 			case "size":
-				return torrents[i].Size < torrents[j].Size
-			case "added_on":
-				return torrents[i].AddedOn.Before(torrents[j].AddedOn)
+				return cmp.Compare(a.Size, b.Size)
 			case "completed", "downloaded":
-				return torrents[i].CompletedAt.Before(*torrents[j].CompletedAt)
+				// A row that has not completed has no timestamp.
+				var left, right time.Time
+				if a.CompletedAt != nil {
+					left = *a.CompletedAt
+				}
+				if b.CompletedAt != nil {
+					right = *b.CompletedAt
+				}
+				return left.Compare(right)
 			case "progress":
-				return torrents[i].Progress < torrents[j].Progress
+				return cmp.Compare(a.Progress, b.Progress)
 			case "category":
-				return torrents[i].Category < torrents[j].Category
+				return cmp.Compare(a.Category, b.Category)
 			case "seeders":
-				return torrents[i].Seeders < torrents[j].Seeders
+				return cmp.Compare(a.Seeders, b.Seeders)
 			default:
-				// Default sort by added_on
-				return torrents[i].AddedOn.Before(torrents[j].AddedOn)
+				return a.AddedOn.Compare(b.AddedOn)
 			}
 		})
 	}
-	return torrents
+	return torrents, nil
 }
 
 func (q *Queue) UpdateWhere(predicate func(*storage.Entry) bool, updateFunc func(*storage.Entry) bool) error {

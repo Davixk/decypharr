@@ -225,7 +225,12 @@ func (m *Manager) collectLocalClaims() (localClaims, error) {
 	}); err != nil {
 		return claims, err
 	}
-	for _, entry := range m.queue.ListFilter("", config.ProtocolAll, "", nil, "", false) {
+	// Without the queue's claims every in-flight download would read as unclaimed.
+	queued, err := m.queue.ListFilter("", config.ProtocolAll, "", nil, "", false)
+	if err != nil {
+		return claims, err
+	}
+	for _, entry := range queued {
 		claims.add(entry)
 	}
 	return claims, nil

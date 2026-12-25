@@ -47,7 +47,11 @@ func (m *Manager) reconcileMissingDownloads(ctx context.Context, limit int, resu
 	if m.queue == nil {
 		return 0
 	}
-	entries := m.queue.ListFilter("", config.ProtocolAll, storage.EntryStatePausedUP, nil, "added_on", false)
+	entries, err := m.queue.ListFilter("", config.ProtocolAll, storage.EntryStatePausedUP, nil, "added_on", false)
+	if err != nil {
+		m.logger.Error().Err(err).Msg("Failed to read the download queue; skipping missing-download recovery")
+		return 0
+	}
 	recovered := 0
 	for _, entry := range entries {
 		if ctx != nil && ctx.Err() != nil {

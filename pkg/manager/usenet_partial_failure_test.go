@@ -98,7 +98,7 @@ func requirePackIntact(t *testing.T, m *Manager, hash string) {
 	}
 	// SABnzbd's failed history, "delete all failed" and the revival sweep all
 	// read this list.
-	if failed := m.queue.ListFilter("", config.ProtocolNZB, storage.EntryStateError, nil, "added_on", false); len(failed) != 0 {
+	if failed, err := m.queue.ListFilter("", config.ProtocolNZB, storage.EntryStateError, nil, "added_on", false); err != nil || len(failed) != 0 {
 		t.Error("the arr would be told that the download failed")
 	}
 	if shown := m.getCustomFolderChildren("shows"); len(shown) != 1 {

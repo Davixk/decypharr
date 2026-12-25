@@ -179,7 +179,11 @@ func (m *Manager) pruneStalledDownloads(ctx context.Context, settings stallPrune
 		return 0
 	}
 
-	entries := m.queue.ListFilter("", config.ProtocolTorrent, storage.EntryStateDownloading, nil, "", true)
+	entries, err := m.queue.ListFilter("", config.ProtocolTorrent, storage.EntryStateDownloading, nil, "", true)
+	if err != nil {
+		m.logger.Error().Err(err).Msg("Failed to read the download queue; skipping the stall prune")
+		return 0
+	}
 	if len(entries) == 0 {
 		return 0
 	}
