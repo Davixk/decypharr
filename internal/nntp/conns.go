@@ -17,7 +17,6 @@ import (
 
 	"github.com/rs/zerolog"
 	nntpyenc "github.com/sirrobot01/decypharr/internal/nntp/yenc"
-	"github.com/sirrobot01/decypharr/internal/utils"
 )
 
 // Note: Timeout values are defined in TimeoutConfig (client.go).
@@ -211,7 +210,7 @@ func (c *Connection) readResponseWithDeadline(timeout time.Duration) (Response, 
 	if timeout <= 0 {
 		timeout = timeouts.StreamBodyTimeout
 	}
-	_ = c.conn.SetReadDeadline(utils.Now().Add(timeout))
+	_ = c.conn.SetReadDeadline(time.Now().Add(timeout))
 	defer func() { _ = c.conn.SetReadDeadline(time.Time{}) }()
 	return c.readResponse()
 }
@@ -220,7 +219,7 @@ func (c *Connection) readResponseCodeWithDeadline(timeout time.Duration) (int, [
 	if timeout <= 0 {
 		timeout = timeouts.StreamBodyTimeout
 	}
-	_ = c.conn.SetReadDeadline(utils.Now().Add(timeout))
+	_ = c.conn.SetReadDeadline(time.Now().Add(timeout))
 	defer func() { _ = c.conn.SetReadDeadline(time.Time{}) }()
 	return c.readResponseCode()
 }
@@ -324,7 +323,7 @@ func (c *Connection) ping() error {
 	if c.conn == nil {
 		return NewConnectionError(errors.New("connection is nil"))
 	}
-	_ = c.conn.SetDeadline(utils.Now().Add(timeouts.PingTimeout))
+	_ = c.conn.SetDeadline(time.Now().Add(timeouts.PingTimeout))
 	defer func() { _ = c.conn.SetDeadline(time.Time{}) }()
 
 	if err := c.sendCommand("DATE"); err != nil {
@@ -346,7 +345,7 @@ func (c *Connection) sendCommand(command string) error {
 }
 
 func (c *Connection) sendCommandArg(command, arg string) error {
-	_ = c.conn.SetWriteDeadline(utils.Now().Add(timeouts.HandshakeTimeout))
+	_ = c.conn.SetWriteDeadline(time.Now().Add(timeouts.HandshakeTimeout))
 	defer func() { _ = c.conn.SetWriteDeadline(time.Time{}) }()
 
 	if err := c.writeCommandArg(command, arg); err != nil {
@@ -467,7 +466,7 @@ func (c *Connection) GetHeader(messageID string, maxSnippet int) (*YencMetadata,
 	}
 
 	// Set read deadline to prevent hanging on stalled servers
-	_ = c.conn.SetReadDeadline(utils.Now().Add(timeouts.StreamBodyTimeout))
+	_ = c.conn.SetReadDeadline(time.Now().Add(timeouts.StreamBodyTimeout))
 	defer func() { _ = c.conn.SetReadDeadline(time.Time{}) }()
 
 	dec := nntpyenc.AcquireDecoder(c.reader)
@@ -531,7 +530,7 @@ func (c *Connection) GetHeaderPrefix(messageID string, maxSnippet int) (*YencMet
 		return nil, classifyNNTPError(code, string(message))
 	}
 
-	_ = c.conn.SetReadDeadline(utils.Now().Add(timeouts.StreamBodyTimeout))
+	_ = c.conn.SetReadDeadline(time.Now().Add(timeouts.StreamBodyTimeout))
 	defer func() { _ = c.conn.SetReadDeadline(time.Time{}) }()
 
 	dec := nntpyenc.AcquireDecoder(c.reader)
@@ -573,7 +572,7 @@ func (c *Connection) GetBody(messageID string) ([]byte, error) {
 	}
 
 	// Set read deadline to prevent hanging on stalled servers
-	_ = c.conn.SetReadDeadline(utils.Now().Add(timeouts.StreamBodyTimeout))
+	_ = c.conn.SetReadDeadline(time.Now().Add(timeouts.StreamBodyTimeout))
 	defer func() { _ = c.conn.SetReadDeadline(time.Time{}) }()
 
 	body, err := c.readDotBytes()
@@ -702,7 +701,7 @@ func (c *Connection) GetHead(messageID string) ([]byte, error) {
 }
 
 func (c *Connection) Post(messageID, filename string, body []byte) error {
-	now := utils.Now().Format("2006-01-02 15:04:05")
+	now := time.Now().Format("2006-01-02 15:04:05")
 	if err := c.sendCommand("POST"); err != nil {
 		return NewConnectionError(fmt.Errorf("failed to send POST command: %w", err))
 	}
@@ -846,7 +845,7 @@ func (c *Connection) StatBatch(messageIDs []string) ([]StatResult, error) {
 }
 
 func (c *Connection) writeStatPipeline(messageIDs []string) error {
-	_ = c.conn.SetWriteDeadline(utils.Now().Add(timeouts.HandshakeTimeout))
+	_ = c.conn.SetWriteDeadline(time.Now().Add(timeouts.HandshakeTimeout))
 	defer func() { _ = c.conn.SetWriteDeadline(time.Time{}) }()
 
 	for i, messageID := range messageIDs {

@@ -307,7 +307,7 @@ func (c *Client) put(conn *Connection, provider config.UsenetProvider) {
 		return
 	}
 
-	entry := acquireConnectionEntry(conn, provider, utils.Now())
+	entry := acquireConnectionEntry(conn, provider, time.Now())
 
 	pp.mu.Lock()
 	// Cap stack size (shouldn't happen with semaphore, but be safe)
@@ -891,7 +891,7 @@ func (c *Client) getOrCreateFromPool(ctx context.Context, pp *ProviderPool, prov
 			pp.conns = pp.conns[:n-1]
 			pp.mu.Unlock()
 
-			now := utils.Now()
+			now := time.Now()
 			if c.isIdleExpired(entry.lastUsed, now) {
 				conn := entry.conn
 				releaseConnectionEntry(entry)
@@ -1046,7 +1046,9 @@ func (c *Client) createConnection(ctx context.Context, provider config.UsenetPro
 
 	// Set deadline for handshake (greeting + auth)
 	// If the server doesn't respond quickly during setup, we should abort.
-	_ = netConn.SetDeadline(utils.Now().Add(timeouts.HandshakeTimeout))
+	// Socket deadlines use the real clock: utils.Now() only advances in the
+	// daemon, and a stale one times out a healthy provider at once.
+	_ = netConn.SetDeadline(time.Now().Add(timeouts.HandshakeTimeout))
 
 	// Read greeting
 	line, err := reader.ReadString('\n')
@@ -1099,7 +1101,7 @@ func (c *Client) reaper() {
 }
 
 func (c *Client) reapIdleConnections() {
-	now := utils.Now()
+	now := time.Now()
 	for _, pp := range c.pools {
 		var toClose, toPing []*connectionEntry
 
@@ -1653,7 +1655,7 @@ func (c *Client) Close() error {
 func (c *Client) SpeedTest(ctx context.Context, providerHost string, messageID string) SpeedTestResult {
 	result := SpeedTestResult{
 		Provider: providerHost,
-		TestedAt: utils.Now(),
+		TestedAt: time.Now(),
 	}
 
 	// Find the provider by host
@@ -1683,7 +1685,7 @@ func (c *Client) SpeedTest(ctx context.Context, providerHost string, messageID s
 	}(conn)
 
 	// Measure latency using ping (true network RTT)
-	pingStart := utils.Now()
+	pingStart := time.Now()
 	if err := conn.ping(); err != nil {
 		result.Error = fmt.Sprintf("ping failed: %v", err)
 		c.speedTestResults.Store(providerHost, result)
@@ -1698,7 +1700,7 @@ func (c *Client) SpeedTest(ctx context.Context, providerHost string, messageID s
 	}
 
 	// Download the segment to measure actual speed
-	downloadStart := utils.Now()
+	downloadStart := time.Now()
 	data, err := conn.GetBody(messageID)
 	downloadDuration := time.Since(downloadStart)
 
