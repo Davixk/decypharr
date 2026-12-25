@@ -427,7 +427,8 @@ func (s *Storage) ResolveCategory(category string) *Arr {
 //
 // With auth off, an arr learned through the shim (source "auto") still picks up
 // a new host and token from the request once that host answers its health
-// probe; an empty-credential poll never touches it.
+// probe; an empty-credential poll never touches it, and one with credentials
+// that fail the probe acts for the stored arr unchanged.
 func AuthenticateClient(s *Storage, refusals *logger.RateLimitedLogger, shim, remote, category, username, password string) (*Arr, error) {
 	resolved := s.ResolveCategory(category)
 	if !config.Get().UseAuth {
@@ -475,6 +476,12 @@ func (s *Storage) discover(resolved *Arr, host, token string) *Arr {
 	candidate := resolved.WithCredentials(host, token)
 	if candidate.Validate() == nil {
 		s.AddOrUpdate(candidate)
+		return candidate
+	}
+	if resolved.Host != "" && resolved.Token != "" {
+		// The request named credentials no arr answers to: act for the arr we
+		// already know, not for the one it claimed to be.
+		return resolved
 	}
 	return candidate
 }
