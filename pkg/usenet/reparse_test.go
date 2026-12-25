@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -298,7 +299,15 @@ func TestReparseRefusesADifferentPost(t *testing.T) {
 		added, missing int
 	}{
 		{"one ID swapped", func(f *storage.NZBFile) { f.Segments[2].MessageID = "other@post" }, 1, 1},
-		{"one ID more in the new parse", func(f *storage.NZBFile) { f.Segments[2].MessageID = f.Segments[1].MessageID }, 1, 0},
+		{"no ID in common", func(f *storage.NZBFile) {
+			for i := range f.Segments {
+				f.Segments[i].MessageID = fmt.Sprintf("other%d@post", i)
+			}
+		}, 4, 4},
+		{"cut short, with one other ID", func(f *storage.NZBFile) {
+			f.Segments = f.Segments[:2]
+			f.Segments[1].MessageID = "other@post"
+		}, 3, 1},
 		{"one ID less in the new parse", func(f *storage.NZBFile) {
 			f.Segments = append(f.Segments, storage.NZBSegment{Number: 5, MessageID: "extra@post", Bytes: 1, StartOffset: f.Size, EndOffset: f.Size})
 		}, 0, 1},
@@ -321,6 +330,73 @@ func TestReparseRefusesADifferentPost(t *testing.T) {
 			}
 			p.reparse(t, ReparseOptions{AllowDifferentPost: true}, ReparseRepaired)
 		})
+	}
+}
+
+// Older parsers dropped the volumes that they could not place. What they stored is
+// a part of the post, and the rest of it is no reason to refuse.
+func TestReparseRecoversDroppedVolumes(t *testing.T) {
+	p := importPost(t, "7z-aes-tail", "secret")
+	whole := p.metaLocked(t)
+	cut := func(nzb *storage.NZB) {
+		file := &nzb.Files[0]
+		file.Segments = file.Segments[:2]
+		file.Size = file.Segments[1].EndOffset + 1
+	}
+	old := p.change(t, func(nzb *storage.NZB) { cut(nzb); nzb.Files[0].Name = "Old.Name.mkv" })
+	want := []string{"recovers_dropped_volumes", `would rename "Old.Name.mkv" to "Release.mkv"`}
+	if result := p.reparse(t, ReparseOptions{}, ReparseConflict); !slices.Equal(result.Reasons, want) {
+		t.Errorf("reasons with another name = %q, want %q", result.Reasons, want)
+	}
+	if !bytes.Equal(p.metaLocked(t), old) {
+		t.Fatal("a conflict was written")
+	}
+
+	p.change(t, func(nzb *storage.NZB) { nzb.Files[0].Name = "Release.mkv" })
+	for _, tc := range []struct {
+		opts   ReparseOptions
+		action string
+	}{{ReparseOptions{DryRun: true}, ReparseWouldRepair}, {ReparseOptions{}, ReparseRepaired}} {
+		result := p.reparse(t, tc.opts, tc.action)
+		if !slices.Equal(result.Reasons, want[:1]) {
+			t.Errorf("%s: reasons = %q, want %q", tc.action, result.Reasons, want[:1])
+		}
+		if ids := *result.MessageIDs; ids != (ReparseMessageIDs{Stored: 2, Parsed: 4, Added: 2, StoredInNZB: 2}) {
+			t.Errorf("%s: message IDs = %+v", tc.action, ids)
+		}
+	}
+	var got, imported *storage.NZB
+	var err error
+	if got, err = decodeNZB(p.metaLocked(t)); err != nil {
+		t.Fatal(err)
+	}
+	if imported, err = decodeNZB(whole); err != nil {
+		t.Fatal(err)
+	}
+	if got.Files[0].Size != imported.Files[0].Size || segmentHash(&got.Files[0]) != segmentHash(&imported.Files[0]) {
+		t.Errorf("repaired to %d bytes in %d segments", got.Files[0].Size, len(got.Files[0].Segments))
+	}
+	if result := p.reparse(t, ReparseOptions{}, ReparseUnchanged); len(result.Reasons) != 0 {
+		t.Errorf("reasons of a second run = %q", result.Reasons)
+	}
+}
+
+func TestSamePost(t *testing.T) {
+	for _, tc := range []struct {
+		ids  ReparseMessageIDs
+		want bool
+	}{
+		{ReparseMessageIDs{Stored: 1964, Parsed: 2111, Added: 147, StoredInNZB: 1964}, true},
+		{ReparseMessageIDs{Stored: 5, Parsed: 5, StoredInNZB: 5}, true},
+		{ReparseMessageIDs{Stored: 938, Parsed: 940, Added: 940, Missing: 938}, false},
+		{ReparseMessageIDs{Stored: 5, Parsed: 4, Missing: 1, StoredInNZB: 5}, false},
+		{ReparseMessageIDs{Stored: 5, Parsed: 9, Added: 4, StoredInNZB: 4}, false},
+		// Nothing is a part of every post.
+		{ReparseMessageIDs{Parsed: 5, Added: 5}, false},
+	} {
+		if got := tc.ids.samePost(); got != tc.want {
+			t.Errorf("%+v: same post = %v", tc.ids, got)
+		}
 	}
 }
 

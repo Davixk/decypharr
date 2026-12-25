@@ -32,9 +32,10 @@ import (
 // other:
 //   - a result that renames, adds or removes a file, because library links point
 //     at the names (Force);
-//   - an NZB whose message IDs differ from the stored ones, because that is a
-//     different post under the same release name. Writing it is a re-grab, not a
-//     repair (AllowDifferentPost).
+//   - an NZB without some of the stored message IDs, because that is a different
+//     post under the same release name. Writing it is a re-grab, not a repair
+//     (AllowDifferentPost). IDs that only the new parse has are fine: older parsers
+//     dropped volumes that they could not place, and the file ended early.
 //
 // REVERSIBILITY. The caller gets the stored bytes before they are replaced and
 // journals them, see ReparseJournal.
@@ -49,7 +50,10 @@ const (
 	ReparseParseError  = "parse_error"
 )
 
-const reasonDifferentPost = "different post (message-ids differ)"
+const (
+	reasonDifferentPost   = "different post (message-ids differ)"
+	reasonRecoversVolumes = "recovers_dropped_volumes"
+)
 
 // ReparseOptions selects what Reparse may do.
 type ReparseOptions struct {
@@ -73,7 +77,7 @@ type ReparseCommit struct {
 type ReparseResult struct {
 	Action  string   `json:"action"`
 	Source  string   `json:"source,omitempty"`  // "upload", or the name of the file on disk
-	Reasons []string `json:"reasons,omitempty"` // of a conflict, or what was overridden
+	Reasons []string `json:"reasons,omitempty"` // of a conflict, what was overridden, or what a repair recovers
 	Error   string   `json:"error,omitempty"`
 	// Retryable: the providers did not answer, so nothing is known yet.
 	Retryable  bool               `json:"retryable,omitempty"`
@@ -115,6 +119,12 @@ type ReparseMessageIDs struct {
 	// is every one of them, the post is the same and the maps use different
 	// parts of it.
 	StoredInNZB int `json:"stored_in_nzb"`
+}
+
+// samePost reports whether the new parse uses every stored article. An ID is unique
+// across all posts, so it is the same post then. Nothing stored proves nothing.
+func (ids *ReparseMessageIDs) samePost() bool {
+	return ids.Missing == 0 && (ids.Added == 0 || ids.Stored > 0 && ids.StoredInNZB == ids.Stored)
 }
 
 // Reparse parses the source of a stored NZB again and, unless opts.DryRun,
@@ -190,14 +200,17 @@ func (u *Usenet) replaceFilesWithLifecycleHeld(id string, parsed *storage.NZB, c
 
 	nameConflicts := compareReparsed(stored, parsed, result)
 	result.MessageIDs = compareMessageIDs(stored, parsed, content)
-	differentPost := result.MessageIDs.Added > 0 || result.MessageIDs.Missing > 0
+	differentPost := !result.MessageIDs.samePost()
 	if len(result.Files) == 0 {
 		result.Action = ReparseUnchanged
 		return nil
 	}
 	result.Reasons = nameConflicts
-	if differentPost {
+	switch {
+	case differentPost:
 		result.Reasons = append([]string{reasonDifferentPost}, result.Reasons...)
+	case result.MessageIDs.Added > 0:
+		result.Reasons = append([]string{reasonRecoversVolumes}, result.Reasons...)
 	}
 	if len(nameConflicts) > 0 && !opts.Force || differentPost && !opts.AllowDifferentPost {
 		result.Action = ReparseConflict
