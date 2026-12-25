@@ -10,7 +10,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 
 	"github.com/Tensai75/nzbparser"
@@ -41,22 +40,11 @@ type fakeStatServer struct {
 	listener  net.Listener
 	statReply string
 	body      string // answer to BODY; empty means the command is unknown
-	// articles answers BODY by message ID and takes the place of body.
-	articles map[string]string
-	faults   sync.Map // message ID to *articleFault
 
 	closeOnce sync.Once
 	mu        sync.Mutex
 	conns     map[net.Conn]struct{}
 	wg        sync.WaitGroup
-}
-
-// articleFault replaces an article by a reply once it was fetched after times.
-// Without a reply the server drops the connection.
-type articleFault struct {
-	after   int32
-	reply   string
-	fetches atomic.Int32
 }
 
 func newFakeStatServer(t *testing.T, statReply string) *fakeStatServer {
@@ -128,19 +116,12 @@ func (s *fakeStatServer) serveConnection(conn net.Conn) {
 			continue
 		}
 		command := strings.ToUpper(fields[0])
-		body := s.body
-		if command == "BODY" && s.articles != nil && len(fields) == 2 {
-			body = s.article(strings.Trim(fields[1], "<>"))
-			if body == "" {
-				return
-			}
-		}
-		if command == "BODY" && body == "" {
+		if command == "BODY" && s.body == "" {
 			command = ""
 		}
 		switch command {
 		case "BODY":
-			_, _ = writer.WriteString(body)
+			_, _ = writer.WriteString(s.body)
 			if err := writer.Flush(); err != nil {
 				return
 			}
@@ -160,21 +141,6 @@ func (s *fakeStatServer) serveConnection(conn net.Conn) {
 			}
 		}
 	}
-}
-
-func (s *fakeStatServer) article(id string) string {
-	if fault, ok := s.faults.Load(id); ok {
-		if f := fault.(*articleFault); f.fetches.Add(1) > f.after {
-			if f.reply == "" {
-				return ""
-			}
-			return f.reply + "\r\n"
-		}
-	}
-	if article, ok := s.articles[id]; ok {
-		return article
-	}
-	return "430 no such article\r\n"
 }
 
 func (s *fakeStatServer) Close() {
