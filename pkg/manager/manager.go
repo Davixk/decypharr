@@ -617,7 +617,11 @@ func (m *Manager) processJob(ctx context.Context, job *Job) {
 			}
 			return
 		}
-		m.logger.Error().Err(err).Str("job_id", job.ID).Str("type", string(job.Type)).Msg("Active download failed")
+		event := m.logger.Error().Err(err).Str("job_id", job.ID).Str("type", string(job.Type))
+		if job.Entry != nil {
+			event = event.Str("name", job.Entry.Name)
+		}
+		event.Msg("Active download failed")
 		if job.Entry != nil {
 			// THIS IS THE HEAL PATH FOR ALREADY-ACCEPTED ROWS, so the recorded
 			// error has to say why in a sentence.
