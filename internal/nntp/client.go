@@ -71,6 +71,8 @@ type Client struct {
 	idleTimeout    time.Duration // close pooled conns unused for this long
 	staleThreshold time.Duration // verify-ping on checkout after this much inactivity
 	pingInterval   time.Duration // reaper keepalive-ping cadence for idle conns
+
+	handshakeTimeout time.Duration // greeting + auth deadline of a new connection
 }
 
 // SpeedTestResult holds the result of a provider speed test
@@ -257,6 +259,7 @@ func NewClient(cfg *config.Config) (*Client, error) {
 		idleTimeout:      timeouts.IdleTimeout,
 		staleThreshold:   timeouts.StaleThreshold,
 		pingInterval:     timeouts.PingInterval,
+		handshakeTimeout: timeouts.HandshakeTimeout,
 	}
 	if cfg.Usenet.ConnIdleTimeout != "" {
 		if d, err := utils.ParseDuration(cfg.Usenet.ConnIdleTimeout); err != nil || d <= 0 {
@@ -354,9 +357,9 @@ func (c *Client) isHealthy(entry *connectionEntry) bool {
 	return true
 }
 
-// lifetimeOr returns a per-client pool lifetime value, falling back to the
-// package default when the Client was built without NewClient (a zero idle
-// timeout would otherwise expire every pooled connection on checkout).
+// lifetimeOr returns a per-client timing value, falling back to the package
+// default when the Client was built without NewClient (a zero idle timeout
+// would otherwise expire every pooled connection on checkout).
 func lifetimeOr(d, def time.Duration) time.Duration {
 	if d > 0 {
 		return d
@@ -468,8 +471,8 @@ func (c *Client) ExecuteWithFailover(ctx context.Context, fn func(conn *Connecti
 						// provider after a connection/timeout/server-busy error;
 						// otherwise one slow provider can consume the whole DFS
 						// no-progress window before failover gets a chance. If
-						// there is no alternative provider, fall back to retrying
-						// the same one.
+						// no alternative can be reached, fall back to retrying the
+						// same one, and only that one: the others just failed.
 						//
 						// Providers excluded by an EARLIER round stay excluded: they
 						// have already answered. Asking one again returned its 430 as
@@ -480,7 +483,7 @@ func (c *Client) ExecuteWithFailover(ctx context.Context, fn func(conn *Connecti
 						retryExclusions.excludeHost(failedProvider.Host)
 						newConn, newProvider, connErr := c.getAnyAvailableConnection(ctx, retryExclusions)
 						if connErr != nil {
-							newConn, newProvider, connErr = c.getAnyAvailableConnection(ctx, exclusions)
+							newConn, newProvider, connErr = c.getConnectionFromProvider(ctx, failedProvider)
 						}
 						if connErr != nil {
 							if newProvider.Host != "" {
@@ -692,14 +695,34 @@ func (c *Client) safeExecute(ctx context.Context, conn *Connection, fn func(conn
 	return fn(conn)
 }
 
+// acquireFailure collects why the providers asked during one acquire failed.
+type acquireFailure struct {
+	err      error
+	provider config.UsenetProvider
+}
+
+// add keeps the first error, unless a later one is retryable and it is not. A
+// provider that timed out may answer the next time, so a login another provider
+// rejected must not make the whole acquire look permanent.
+func (f *acquireFailure) add(provider config.UsenetProvider, err error) {
+	if f.err == nil || (!IsRetryableError(f.err) && IsRetryableError(err)) {
+		f.err = err
+		f.provider = provider
+	}
+}
+
 // getAnyAvailableConnection gets a connection from ANY provider that isn't excluded.
 // Phase 1: Non-blocking scan of all eligible providers (fast path)
-// Phase 2: If all busy, race goroutines to get first available slot
+// Phase 2: If the rest are busy, race goroutines to get first available slot
+//
+// A provider that fails to connect is out for the rest of this acquire: a
+// silent one costs a full handshake timeout, and asking it again right away
+// only doubles that. If every provider fails, the error says why.
 //
 // Tiering: providers with Backup=true are NOT considered until every
-// non-backup ("primary") provider is excluded. A primary's pool being
-// merely busy is not enough — the caller waits for a primary slot to free
-// up rather than dipping into a backup. This matches the
+// non-backup ("primary") provider is excluded or failed to connect. A primary's
+// pool being merely busy is not enough — the caller waits for a primary slot to
+// free up rather than dipping into a backup. This matches the
 // unlimited-primary + block-backup-for-completion model and prevents
 // block providers from being billed for articles the primary could have
 // served given a moment's patience.
@@ -707,57 +730,84 @@ func (c *Client) safeExecute(ctx context.Context, conn *Connection, fn func(conn
 // Within a tier, providers are still consumed opportunistically across
 // hosts — so two unlimited primaries split load the way they do today.
 func (c *Client) getAnyAvailableConnection(ctx context.Context, exclusions providerExclusions) (*Connection, config.UsenetProvider, error) {
-	// Determine whether any primary is eligible first. Avoid building provider
-	// slices on the common path: when a pool has a free slot, the first scan
-	// returns immediately. A slice is only needed for the uncommon all-busy
-	// fallback that races across providers.
-	useBackups := true
-	for _, p := range c.providers {
-		if !p.Backup && !exclusions.excludes(p) {
-			useBackups = false
+	var failure acquireFailure
+	for {
+		// Determine whether any primary is eligible first. Avoid building provider
+		// slices on the common path: when a pool has a free slot, the first scan
+		// returns immediately. A slice is only needed for the uncommon all-busy
+		// fallback that races across providers.
+		useBackups := true
+		for _, p := range c.providers {
+			if !p.Backup && !exclusions.excludes(p) {
+				useBackups = false
+				break
+			}
+		}
+
+		// Phase 1: Non-blocking scan - try to get a free slot from any provider
+		// within the current tier.
+		busyCount := 0
+		for _, provider := range c.providers {
+			if provider.Backup != useBackups || exclusions.excludes(provider) {
+				continue
+			}
+			pp := c.pools[provider.Host]
+
+			select {
+			case pp.slots <- struct{}{}:
+				// Got a slot - try to get or create connection
+				conn, err := c.getOrCreateFromPool(ctx, pp, provider)
+				if err == nil {
+					return conn, provider, nil
+				}
+				<-pp.slots // Release slot on error
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					return nil, config.UsenetProvider{}, ctxErr
+				}
+				failure.add(provider, err)
+				// The caller's exclusions outlive this acquire, so extend a copy.
+				exclusions = exclusions.clone()
+				exclusions.excludeHost(provider.Host)
+			default:
+				// Pool at capacity, try next provider
+				busyCount++
+			}
+		}
+
+		if busyCount > 0 {
+			// Phase 2: the providers left in this tier are busy - race for the
+			// first available slot. When the primary tier is in use this is the
+			// wait that lets a backup remain idle rather than getting roped in.
+			busy := make([]config.UsenetProvider, 0, busyCount)
+			for _, provider := range c.providers {
+				if provider.Backup == useBackups && !exclusions.excludes(provider) {
+					busy = append(busy, provider)
+				}
+			}
+			conn, provider, err := c.raceForConnection(ctx, busy)
+			if err == nil {
+				return conn, provider, nil
+			}
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return nil, config.UsenetProvider{}, ctxErr
+			}
+			failure.add(provider, err)
+			exclusions = exclusions.clone()
+			for _, provider := range busy {
+				exclusions.excludeHost(provider.Host)
+			}
+		}
+
+		// Nothing is left in this tier. The backups are the last one.
+		if useBackups {
 			break
 		}
 	}
 
-	// Phase 1: Non-blocking scan - try to get a free slot from any provider
-	// within the current tier.
-	eligibleCount := 0
-	for _, provider := range c.providers {
-		if provider.Backup != useBackups || exclusions.excludes(provider) {
-			continue
-		}
-		eligibleCount++
-		pp := c.pools[provider.Host]
-
-		select {
-		case pp.slots <- struct{}{}:
-			// Got a slot - try to get or create connection
-			conn, err := c.getOrCreateFromPool(ctx, pp, provider)
-			if err != nil {
-				<-pp.slots // Release slot on error
-				continue   // Try next provider
-			}
-			return conn, provider, nil
-		default:
-			// Pool at capacity, try next provider
-			continue
-		}
+	if failure.err != nil {
+		return nil, failure.provider, failure.err
 	}
-
-	if eligibleCount == 0 {
-		return nil, config.UsenetProvider{}, NewNoAvailableConnectionError("no eligible providers available", nil)
-	}
-
-	// Phase 2: All providers in this tier busy - race for first available
-	// slot in the tier. When the primary tier is in use this is the wait
-	// that lets a backup remain idle rather than getting roped in.
-	eligible := make([]config.UsenetProvider, 0, eligibleCount)
-	for _, provider := range c.providers {
-		if provider.Backup == useBackups && !exclusions.excludes(provider) {
-			eligible = append(eligible, provider)
-		}
-	}
-	return c.raceForConnection(ctx, eligible)
+	return nil, config.UsenetProvider{}, NewNoAvailableConnectionError("no eligible providers available", nil)
 }
 
 // raceForConnection spawns goroutines that race to acquire a connection slot.
@@ -845,8 +895,7 @@ func (c *Client) raceForConnection(ctx context.Context, eligible []config.Usenet
 		}()
 	}
 
-	var lastErr error
-	var lastErrProvider config.UsenetProvider
+	var failure acquireFailure
 
 	for {
 		select {
@@ -854,8 +903,8 @@ func (c *Client) raceForConnection(ctx context.Context, eligible []config.Usenet
 			if !ok {
 				cancel()
 				// Channel closed — all goroutines have finished.
-				if lastErr != nil {
-					return nil, lastErrProvider, lastErr
+				if failure.err != nil {
+					return nil, failure.provider, failure.err
 				}
 				return nil, config.UsenetProvider{}, NewNoAvailableConnectionError("failed to get connection from any provider", nil)
 			}
@@ -864,8 +913,7 @@ func (c *Client) raceForConnection(ctx context.Context, eligible []config.Usenet
 				drainRemaining()
 				return r.conn, r.provider, nil
 			} else if r.err != nil {
-				lastErr = r.err
-				lastErrProvider = r.provider
+				failure.add(r.provider, r.err)
 			}
 		case <-ctx.Done():
 			// Parent context cancelled — cancel inner and transfer ownership of all
@@ -1048,7 +1096,7 @@ func (c *Client) createConnection(ctx context.Context, provider config.UsenetPro
 	// If the server doesn't respond quickly during setup, we should abort.
 	// Socket deadlines use the real clock: utils.Now() only advances in the
 	// daemon, and a stale one times out a healthy provider at once.
-	_ = netConn.SetDeadline(time.Now().Add(timeouts.HandshakeTimeout))
+	_ = netConn.SetDeadline(time.Now().Add(lifetimeOr(c.handshakeTimeout, timeouts.HandshakeTimeout)))
 
 	// Read greeting
 	line, err := reader.ReadString('\n')
