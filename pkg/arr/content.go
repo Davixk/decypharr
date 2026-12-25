@@ -37,7 +37,9 @@ func (a *Arr) GetMedia(ctx context.Context, mediaId string) ([]Content, error) {
 		return a.GetMovies(ctx, mediaId)
 	}
 	// This is likely Sonarr
-	resp, err := a.RequestCtx(ctx, http.MethodGet, fmt.Sprintf("api/v3/series?tvdbId=%s", mediaId), nil, &data)
+	resp, err := getArray(ctx, a, fmt.Sprintf("api/v3/series?tvdbId=%s", mediaId), func(item series) {
+		data = append(data, item)
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -52,12 +54,16 @@ func (a *Arr) GetMedia(ctx context.Context, mediaId string) ([]Content, error) {
 	}
 	// GetReader series files
 	contents := make([]Content, 0)
-	var seriesFiles []seriesFile
 	for _, d := range data {
 		if ctx != nil && ctx.Err() != nil {
 			return contents, ctx.Err()
 		}
-		_, err = a.RequestCtx(ctx, http.MethodGet, fmt.Sprintf("api/v3/episodefile?seriesId=%d", d.Id), nil, &seriesFiles)
+		// Fresh per series: a series whose listing fails must not inherit the
+		// previous one's files, since ARR-DELETE acts on these file ids.
+		var seriesFiles []seriesFile
+		_, err = getArray(ctx, a, fmt.Sprintf("api/v3/episodefile?seriesId=%d", d.Id), func(file seriesFile) {
+			seriesFiles = append(seriesFiles, file)
+		})
 		if err != nil {
 			continue
 		}
@@ -68,13 +74,11 @@ func (a *Arr) GetMedia(ctx context.Context, mediaId string) ([]Content, error) {
 			Title: d.Title,
 			Id:    d.Id,
 		}
-		var episodes []episode
-		_, err = a.RequestCtx(ctx, http.MethodGet, fmt.Sprintf("api/v3/episode?seriesId=%d", d.Id), nil, &episodes)
+		_, err = getArray(ctx, a, fmt.Sprintf("api/v3/episode?seriesId=%d", d.Id), func(e episode) {
+			episodeFileIDMap[e.EpisodeFileID] = e.Id
+		})
 		if err != nil {
 			continue
-		}
-		for _, e := range episodes {
-			episodeFileIDMap[e.EpisodeFileID] = e.Id
 		}
 		files := make([]ContentFile, 0)
 		for _, file := range seriesFiles {
@@ -106,8 +110,23 @@ func (a *Arr) GetMedia(ctx context.Context, mediaId string) ([]Content, error) {
 }
 
 func (a *Arr) GetMovies(ctx context.Context, tvId string) ([]Content, error) {
-	var movies []Movie
-	resp, err := a.RequestCtx(ctx, http.MethodGet, fmt.Sprintf("api/v3/movie?tmdbId=%s", tvId), nil, &movies)
+	contents := make([]Content, 0)
+	resp, err := getArray(ctx, a, fmt.Sprintf("api/v3/movie?tmdbId=%s", tvId), func(movie Movie) {
+		if movie.MovieFile.Id == 0 || movie.MovieFile.Path == "" {
+			// Skip movies without files
+			return
+		}
+		contents = append(contents, Content{
+			Title: movie.Title,
+			Id:    movie.Id,
+			Files: []ContentFile{{
+				FileId: movie.MovieFile.Id,
+				Id:     movie.Id,
+				Path:   movie.MovieFile.Path,
+				Size:   movie.MovieFile.Size,
+			}},
+		})
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -116,27 +135,6 @@ func (a *Arr) GetMovies(ctx context.Context, tvId string) ([]Content, error) {
 		return nil, fmt.Errorf("failed to get movies: %s", resp.Status)
 	}
 	a.Type = Radarr
-	contents := make([]Content, 0)
-	for _, movie := range movies {
-		if movie.MovieFile.Id == 0 || movie.MovieFile.Path == "" {
-			// Skip movies without files
-			continue
-		}
-		ct := Content{
-			Title: movie.Title,
-			Id:    movie.Id,
-		}
-		files := make([]ContentFile, 0)
-
-		files = append(files, ContentFile{
-			FileId: movie.MovieFile.Id,
-			Id:     movie.Id,
-			Path:   movie.MovieFile.Path,
-			Size:   movie.MovieFile.Size,
-		})
-		ct.Files = files
-		contents = append(contents, ct)
-	}
 	return contents, nil
 }
 

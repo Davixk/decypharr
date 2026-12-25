@@ -5,6 +5,7 @@ import (
 	"cmp"
 	"context"
 	"crypto/subtle"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -114,6 +115,28 @@ func NewWithOptions(name, host, token string, options Options) *Arr {
 // cancels the in-flight HTTP call — this is what lets the repair pipeline
 // abort long Sonarr enumerations when a user presses Stop.
 func (a *Arr) RequestCtx(ctx context.Context, method, endpoint string, payload any, res any) (*http.Response, error) {
+	var decode responseDecoder
+	if res != nil {
+		decode = func(resp *http.Response) error { return request.DecodeJSON(resp, res) }
+	}
+	return a.requestDecoded(ctx, method, endpoint, payload, decode)
+}
+
+// responseDecoder consumes the body of a successful response.
+type responseDecoder func(*http.Response) error
+
+// getArray streams a top-level JSON array, visiting one item at a time. Use it
+// for library listings, which run to many megabytes.
+func getArray[T any](ctx context.Context, a *Arr, endpoint string, visit func(T)) (*http.Response, error) {
+	return a.requestDecoded(ctx, http.MethodGet, endpoint, nil, func(resp *http.Response) error {
+		return request.DecodeJSONArray(resp, func(item T) error {
+			visit(item)
+			return nil
+		})
+	})
+}
+
+func (a *Arr) requestDecoded(ctx context.Context, method, endpoint string, payload any, decode responseDecoder) (*http.Response, error) {
 	if a.Token == "" || a.Host == "" {
 		return nil, fmt.Errorf("arr not configured")
 	}
@@ -147,13 +170,10 @@ func (a *Arr) RequestCtx(ctx context.Context, method, endpoint string, payload a
 		return nil, err
 	}
 
-	// Parse success result if provided. Stream-decode directly from the
-	// response body so large payloads (e.g. full Sonarr series lists) don't
-	// sit on the heap as raw bytes alongside the decoded object graph.
-	if res != nil && resp.StatusCode >= 200 && resp.StatusCode < 300 {
+	// An empty body is accepted and leaves the result untouched.
+	if decode != nil && resp.StatusCode >= 200 && resp.StatusCode < 300 {
 		defer resp.Body.Close()
-		dec := json.ConfigDefault.NewDecoder(resp.Body)
-		if err := dec.Decode(res); err != nil && err != io.EOF {
+		if err := decode(resp); err != nil && !errors.Is(err, io.EOF) {
 			return resp, fmt.Errorf("failed to decode response: %w", err)
 		}
 	}
