@@ -9,14 +9,13 @@ import (
 // WHAT A READ THAT HITS DEAD USENET CONTENT DOES TO THE ENTRY.
 //
 // NNTP 430 No-Such-Article from every provider means the file cannot be served,
-// so the entry stops serving at once. Deleting it is the repair sweep's job, and
+// so that file stops serving at once. Deleting it is the repair sweep's job, and
 // only after it has seen the same thing for itself. No arr calls.
 //
 // WHAT WAS ALREADY TRUE, AND WHAT WAS MISSING. The verdict itself was already
 // solid and already durable: a 430 reaches recordPermanentArticleFailure only
 // after per-segment failover across every configured provider, the file is
-// written IsDeleted, the NZB is IsBad/Failed, its cached readers are retired and
-// every later read short-circuits to a permanent 410. What was missing was the
+// written IsDeleted, its cached readers are retired and every later read short-circuits to a permanent 410. What was missing was the
 // consequence. Nothing touched the storage.Entry, so the entry stayed listed in
 // the mount, its library symlink kept resolving, and the *arr went on believing
 // it had a file it could not play. The nightly sweep would eventually classify
@@ -34,11 +33,10 @@ import (
 // number that could never be counted to.
 //
 // HOW MUCH TO CONDEMN. The whole entry, and only once EVERY file in it is
-// confirmed dead. This is the rule that needed the census: markFilePermanently-
-// Failed sets IsBad on the FIRST dead file, so an entry with one dead episode
-// and twelve live ones carries the identical flag as one with nothing left.
-// Condemning on IsBad would delete a thirteen-file pack because one episode
-// expired.
+// confirmed dead. That is the census, and everything that condemns the whole
+// entry follows it: IsBad and the failed status on the NZB, and Bad and Error on
+// the entry (see markUsenetStreamFailuresForGeneration). Following the first
+// dead file instead condemned a thirteen-file pack because one episode expired.
 //
 // WHAT DELETION IS ALLOWED. None. A read is one sighting, and a stream dying on
 // a degraded network has produced false ones: mark the entry Bad now, which is

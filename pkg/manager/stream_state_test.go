@@ -9,6 +9,7 @@ import (
 	"github.com/rs/zerolog"
 	"github.com/sirrobot01/decypharr/internal/config"
 	"github.com/sirrobot01/decypharr/pkg/storage"
+	"github.com/sirrobot01/decypharr/pkg/usenet"
 )
 
 func TestPersistUsenetFileSizeUpdatesAuthoritativeEntryIndexAndQueue(t *testing.T) {
@@ -98,6 +99,7 @@ func TestPersistUsenetFileSizeRepairsStaleQueueMirror(t *testing.T) {
 
 func TestMarkUsenetStreamFailureUpdatesMainAndQueueIdempotently(t *testing.T) {
 	m, entry := newUsenetStateTestManager(t)
+	addDeadNZB(t, m, entry)
 	cause := errors.New("430 no such article")
 
 	if err := m.markUsenetStreamFailure(entry.InfoHash, "one.mkv", cause, true); err != nil {
@@ -113,6 +115,7 @@ func TestMarkUsenetStreamFailureUpdatesMainAndQueueIdempotently(t *testing.T) {
 
 func TestPermanentUsenetFailureIdentityDoesNotDependOnRequestSubset(t *testing.T) {
 	m, entry := newUsenetStateTestManager(t)
+	addDeadNZB(t, m, entry)
 	batch := map[string]usenetFileFailure{
 		"two.mkv": {cause: errors.New("430 missing two"), articlesMissing: true},
 		"one.mkv": {cause: errors.New("430 missing one"), articlesMissing: true},
@@ -206,6 +209,26 @@ func newUsenetStateTestManager(t *testing.T) (*Manager, *storage.Entry) {
 	}
 	m.entry = NewEntryCache(m)
 	return m, entry
+}
+
+// addDeadNZB gives entry NZB metadata in which every file is marked dead: only
+// then may a failure condemn the entry itself.
+func addDeadNZB(t *testing.T, m *Manager, entry *storage.Entry) {
+	t.Helper()
+	config.Get().Usenet.Providers = []config.UsenetProvider{{Host: "127.0.0.1", Port: 119, MaxConnections: 1}}
+	u, err := usenet.New()
+	if err != nil {
+		t.Fatalf("usenet.New: %v", err)
+	}
+	t.Cleanup(func() { _ = u.Close() })
+	m.usenet = u
+	nzb := &storage.NZB{ID: entry.InfoHash}
+	for name, file := range entry.Files {
+		nzb.Files = append(nzb.Files, storage.NZBFile{Name: name, Size: file.Size, IsDeleted: true})
+	}
+	if err := u.NZBStorage().AddNZB(nzb); err != nil {
+		t.Fatalf("AddNZB: %v", err)
+	}
 }
 
 func assertUsenetSizes(t *testing.T, store *storage.Storage, original *storage.Entry, one, two int64) {

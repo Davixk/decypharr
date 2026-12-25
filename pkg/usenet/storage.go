@@ -396,11 +396,10 @@ func (s *NZBStorage) markFilePermanentlyFailedForGeneration(id, generation, file
 // racing a concurrent 430 for a sibling file, and two files dying at once is the
 // normal case for a pack whose whole posting expired.
 //
-// The second is that IsBad CANNOT stand in for it. markFilePermanentlyFailed
-// sets IsBad on the FIRST dead file, so an entry with one dead episode and
-// twelve live ones is IsBad exactly like one with nothing left. Condemning on
-// IsBad would delete a thirteen-file pack because one episode died — the mistake
-// the debrid takedown path went to some length to avoid, waiting there.
+// The second is that everything condemning the whole NZB hangs on it: IsBad, the
+// failed status, and the entry's own Bad flag. They used to follow the FIRST dead
+// file, which condemned a thirteen-file pack because one episode died — the
+// mistake the debrid takedown path went to some length to avoid.
 type fileDeathCensus struct {
 	dead  int
 	total int
@@ -416,6 +415,29 @@ type fileDeathCensus struct {
 // delete it" to a question we cannot see the subject of is how an empty read
 // becomes a deletion.
 func (c fileDeathCensus) allDead() bool { return c.total > 0 && c.dead >= c.total }
+
+func countDeadFiles(nzb *storage.NZB) (dead, total int) {
+	for i := range nzb.Files {
+		if nzb.Files[i].IsDeleted {
+			dead++
+		}
+	}
+	return dead, len(nzb.Files)
+}
+
+// withoutPartialFailure withdraws the NZB-wide failure that older versions wrote
+// on the first dead file. Status readers turn it into a failed entry, although
+// the surviving files still serve. The file marks and FailMessage stay. Applied
+// to every decoded NZB; it becomes durable with the next write.
+func withoutPartialFailure(nzb *storage.NZB) *storage.NZB {
+	if dead, total := countDeadFiles(nzb); nzb.IsBad && dead > 0 && dead < total {
+		nzb.IsBad = false
+		if nzb.Status == NZBStatusFailed {
+			nzb.Status = NZBStatusCompleted
+		}
+	}
+	return nzb
+}
 
 func (s *NZBStorage) markFilePermanentlyFailedWithLifecycleHeld(id, generation, filename, reason string) (fileDeathCensus, error) {
 	s.mu.Lock()
@@ -450,17 +472,14 @@ func (s *NZBStorage) markFilePermanentlyFailedWithLifecycleHeld(id, generation, 
 		census.refs = append(census.refs, marked.InternalPath)
 	}
 	census.nameDead = nzb.Files[nzb.ResolveFile(marked.Name)].IsDeleted
-	nzb.IsBad = true
-	nzb.Status = NZBStatusFailed
 	nzb.FailMessage = reason
 
 	// Counted AFTER the mark and BEFORE the write, so it describes exactly the
 	// state about to become durable.
-	census.total = len(nzb.Files)
-	for i := range nzb.Files {
-		if nzb.Files[i].IsDeleted {
-			census.dead++
-		}
+	census.dead, census.total = countDeadFiles(nzb)
+	if census.allDead() {
+		nzb.IsBad = true
+		nzb.Status = NZBStatusFailed
 	}
 
 	if writeErr := s.writeNZBLocked(nzb); writeErr != nil {
@@ -791,7 +810,7 @@ func decodeNZB(data []byte) (*storage.NZB, error) {
 	if err := proto.Unmarshal(data, &pb); err != nil {
 		return nil, fmt.Errorf("failed to unmarshal NZB: %w", err)
 	}
-	return protoToNZB(&pb), nil
+	return withoutPartialFailure(protoToNZB(&pb)), nil
 }
 
 // DeleteNZB removes an NZB from file storage

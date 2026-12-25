@@ -14,12 +14,9 @@ import (
 
 // THE CENSUS IS THE WHOLE REASON THIS HOOK CARRIES NUMBERS.
 //
-// markFilePermanentlyFailed sets IsBad on the FIRST dead file. An NZB with one
-// dead episode and twelve live ones therefore carries exactly the same flag as
-// one with nothing left, so a handler that condemned on IsBad would delete a
-// thirteen-file pack because one episode expired. Only a count of the durable
-// per-file IsDeleted flags can tell those apart, and it has to be taken under
-// the same lock as the write or a concurrent 430 for a sibling file races it.
+// One dead episode and twelve live ones is not a dead pack. Only a count of the
+// durable per-file IsDeleted flags can tell those apart, and it has to be taken
+// under the same lock as the write or a concurrent 430 for a sibling file races it.
 func multiFileNZB(id string, filenames ...string) *storage.NZB {
 	nzb := &storage.NZB{ID: id, TotalSize: int64(len(filenames)) * 100}
 	for _, name := range filenames {
@@ -95,8 +92,9 @@ func TestDeadContentHandlerReportsAPartialCensus(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetNZB: %v", err)
 	}
-	if !stored.IsBad {
-		t.Fatal("the NZB was not marked bad")
+	if stored.IsBad || stored.Status == NZBStatusFailed || stored.FailMessage == "" {
+		t.Fatalf("NZB = bad %t, status %q, message %q; one dead episode of three must leave its evidence and nothing else",
+			stored.IsBad, stored.Status, stored.FailMessage)
 	}
 	dead := 0
 	for _, f := range stored.Files {

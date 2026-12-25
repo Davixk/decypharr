@@ -97,10 +97,9 @@ func TestALaterReadDoesNotConfirmTheFirst(t *testing.T) {
 
 // 🛑 PARTIAL SETS SURVIVE, AND THIS IS THE CONTROL THAT MATTERS MOST.
 //
-// The durable NZB record sets IsBad on the FIRST dead file, so an entry with one
-// dead episode carries the identical flag as one with nothing left. Condemning
-// on that flag would delete a thirteen-file pack because one episode expired —
-// destroying twelve good files and buying a full re-search for all of them.
+// Condemning on the first dead file would delete a thirteen-file pack because one
+// episode expired — destroying twelve good files and buying a full re-search for
+// all of them.
 func TestPartiallyDeadPackIsNotPruned(t *testing.T) {
 	m := newDeadArticleManager(t, true)
 	seedNZBEntry(t, m, "one-episode-gone")

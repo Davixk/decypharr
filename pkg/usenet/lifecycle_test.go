@@ -621,7 +621,8 @@ func TestNormalizeNZBFileSizesSerializesWithPermanentFailure(t *testing.T) {
 	if stored.TotalSize != 6 || stored.Files[0].Size != 4 {
 		t.Fatalf("persisted normalized sizes = total %d, file %d; want 6, 4", stored.TotalSize, stored.Files[0].Size)
 	}
-	if !stored.Files[0].IsDeleted || !stored.IsBad || stored.Status != NZBStatusFailed || !strings.Contains(stored.FailMessage, "430 no such article") {
+	// The other file still serves, so the NZB as a whole is not failed.
+	if !stored.Files[0].IsDeleted || stored.IsBad || stored.Status == NZBStatusFailed || !strings.Contains(stored.FailMessage, "430 no such article") {
 		t.Fatalf("concurrent permanent failure was lost: deleted=%v bad=%v status=%q reason=%q", stored.Files[0].IsDeleted, stored.IsBad, stored.Status, stored.FailMessage)
 	}
 	if _, ok := u.preparedSizes.Load(otherKey); ok {

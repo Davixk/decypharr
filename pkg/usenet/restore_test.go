@@ -180,7 +180,7 @@ func TestClearFailureWithdrawsEveryMark(t *testing.T) {
 	const id = "clear-failure"
 	mustAddNZB(t, store, multiFileNZB(id, "S01E01.mkv", "S01E02.mkv", "S01E03.mkv"))
 	u := newTestUsenet(store)
-	for _, name := range []string{"S01E01.mkv", "S01E03.mkv"} {
+	for _, name := range []string{"S01E01.mkv", "S01E02.mkv", "S01E03.mkv"} {
 		_ = u.recordPermanentArticleFailure(id, name, errors.New("430 no such article"))
 	}
 	before, err := store.GetNZB(id)
@@ -189,8 +189,8 @@ func TestClearFailureWithdrawsEveryMark(t *testing.T) {
 	}
 
 	dry, err := u.ClearFailure(id, before.Generation, true)
-	if err != nil || dry == nil || len(dry.Files) != 2 || !dry.Failed {
-		t.Fatalf("dry run = %+v, %v; want two marked files", dry, err)
+	if err != nil || dry == nil || len(dry.Files) != 3 || !dry.Failed {
+		t.Fatalf("dry run = %+v, %v; want three marked files", dry, err)
 	}
 	if after, _ := store.GetNZB(id); !after.IsBad || !after.Files[0].IsDeleted || !after.Files[2].IsDeleted {
 		t.Fatal("a dry run changed the metadata")

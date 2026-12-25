@@ -561,7 +561,7 @@ func decodeHeader(buf []byte) (*storage.NZB, []int, error) {
 			return nil, nil, err
 		}
 	}
-	return nzb, counts, nil
+	return withoutPartialFailure(nzb), counts, nil
 }
 
 // decodeSegments fills nzb.Files[*].Segments from the columnar segMeta and the

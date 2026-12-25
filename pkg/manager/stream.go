@@ -1031,6 +1031,22 @@ func (m *Manager) markUsenetStreamFailuresForGeneration(infohash, generation str
 	}
 	sort.Strings(names)
 
+	// 🛑 A DEAD FILE IS NOT A DEAD ENTRY. The file itself is already refused by
+	// its mark in the NZB metadata. Bad and Error describe the whole entry: they
+	// hide it from the custom folders, stop its import, report the download to the
+	// arr as failed and queue it for a retry, all of which would hit the files
+	// that still play. So they wait until nothing is left to serve.
+	if m.usenet == nil {
+		return fmt.Errorf("usenet client not configured")
+	}
+	nothingLeft, err := m.usenet.NothingServable(infohash, generation, names)
+	if err != nil {
+		return fmt.Errorf("count the entry's surviving files: %w", err)
+	}
+	if !nothingLeft {
+		return nil
+	}
+
 	parts := make([]string, 0, len(names))
 	for _, filename := range names {
 		failure := failures[filename]
@@ -1085,7 +1101,6 @@ func (m *Manager) markUsenetStreamFailuresForGeneration(infohash, generation str
 		}
 		return nil
 	}
-	var err error
 	if m.queue != nil {
 		err = m.queue.withLifecycle(infohash, persist)
 	} else {
@@ -1102,7 +1117,7 @@ func (m *Manager) markUsenetStreamFailuresForGeneration(infohash, generation str
 }
 
 func applyUsenetStreamFailure(entry *storage.Entry, message error) bool {
-	// A durable Usenet content failure is terminal for the whole entry. Do not
+	// The caller has established that no file of the entry is left to serve. Do not
 	// make its identity depend on whether this request observed one failed file
 	// or a collection of them: alternating HEAD/listing requests must not churn
 	// LastError or inflate ErrorCount.

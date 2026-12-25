@@ -1348,6 +1348,31 @@ func (u *Usenet) isFilePermanentlyFailedForGeneration(nzoID, generation, filenam
 	return nil
 }
 
+// NothingServable reports whether every file of an NZB is out of service: marked
+// permanently failed, or named in failing because this request just found it
+// unusable for another permanent reason. It is what allows an entry to be
+// condemned as a whole.
+func (u *Usenet) NothingServable(nzoID, generation string, failing []string) (bool, error) {
+	unlock := u.lockNZBLifecycle(nzoID)
+	defer unlock()
+	nzb, err := u.nzbStorage.GetNZBHeader(nzoID)
+	if err != nil {
+		return false, fmt.Errorf("metadata load failed: %w", err)
+	}
+	if generation != "" {
+		if err := requireNZBGeneration(nzoID, generation, nzb.Generation); err != nil {
+			return false, err
+		}
+	}
+	for _, filename := range failing {
+		if i := nzb.ResolveFile(filename); i >= 0 {
+			nzb.Files[i].IsDeleted = true
+		}
+	}
+	dead, total := countDeadFiles(nzb)
+	return fileDeathCensus{dead: dead, total: total}.allDead(), nil
+}
+
 func segmentDerivedFileSize(file *storage.NZBFile) (int64, error) {
 	if file == nil || len(file.Segments) == 0 {
 		return 0, fmt.Errorf("file has no segments")
