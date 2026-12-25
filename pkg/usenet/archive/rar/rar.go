@@ -44,6 +44,7 @@ const (
 	file5SizeUnknown = 0x08
 	extra5Crypt      = 0x01
 	crypt5PswCheck   = 0x01
+	end5NextVolume   = 0x01
 
 	head4Main = 0x73
 	head4File = 0x74
@@ -58,6 +59,7 @@ const (
 	file4HighSize    = 0x0100
 	file4Unicode     = 0x0200
 	file4Salt        = 0x0400
+	end4NextVolume   = 0x0001
 	end4CRC          = 0x0002
 	end4VolNumber    = 0x0008
 	method4Store     = 0x30
@@ -86,15 +88,16 @@ type volume struct {
 	// always. Without it numbered is false and num is the index in vols.
 	num      int
 	numbered bool
-	parts    []part
+	// more is true when the end record says that another volume follows. The
+	// record is not read behind a RAR5 file that goes on in the next volume.
+	more  bool
+	parts []part
 }
 
 // part is a file header and the data that follows it in one volume.
 type part struct {
 	path   string
 	off, n int64
-	// cut is how much of the data runs past the end of the volume.
-	cut int64
 	// size is the unpacked size, or -1 when the packed size gives it.
 	size                                  int64
 	before, after, dir, stored, encrypted bool
@@ -277,6 +280,25 @@ func merge(vs []*volume) ([]archive.Entry, error) {
 		return cmp.Compare(vs[a].num, vs[b].num)
 	})
 
+	// A set with a hole is only refused at the end: when nothing in it can be
+	// streamed anyway, that is the better answer.
+	var hole error
+	missing := func(format string, args ...any) {
+		if hole == nil {
+			hole = fmt.Errorf("rar: "+format+": %w", append(args, archive.ErrVolumes)...)
+		}
+	}
+	prev := -1
+	for _, i := range order {
+		if vs[i].num > prev+1 {
+			missing("no volume %d", prev+1)
+		}
+		prev = vs[i].num
+	}
+	if vs[order[len(order)-1]].more {
+		missing("no volume %d", prev+1)
+	}
+
 	var entries []archive.Entry
 	// The last part of each entry and the number of its volume.
 	type end struct {
@@ -297,7 +319,7 @@ func merge(vs []*volume) ([]archive.Entry, error) {
 				if j, ok := open[p.path]; ok {
 					// With a hole in the set, all data after it would move up.
 					if vs[i].num != ends[j].num+1 {
-						return nil, fmt.Errorf("rar: %q runs from volume %d to %d: %w", p.path, ends[j].num, vs[i].num, archive.ErrFormat)
+						missing("%q runs from volume %d to %d", p.path, ends[j].num, vs[i].num)
 					}
 					entries[j].Ranges = append(entries[j].Ranges, rg)
 					ends[j] = end{p, vs[i].num}
@@ -307,7 +329,7 @@ func merge(vs []*volume) ([]archive.Entry, error) {
 				continue
 			}
 			if headless[p.path] {
-				return nil, fmt.Errorf("rar: %q goes on before it starts, the volumes are out of order: %w", p.path, archive.ErrFormat)
+				missing("%q goes on before it starts", p.path)
 			}
 			open[p.path] = len(entries)
 			ends = append(ends, end{p, vs[i].num})
@@ -322,22 +344,30 @@ func merge(vs []*volume) ([]archive.Entry, error) {
 		}
 	}
 	for i := range entries {
+		if ends[i].after {
+			missing("%q goes on in volume %d", entries[i].Path, ends[i].num+1)
+		}
 		if e := &entries[i]; e.Size < 0 {
 			e.Size = 0
 			for _, rg := range e.Ranges {
 				e.Size += rg.Length
 			}
-		} else if e.Stored && !ends[i].after {
-			// The end of the file is here, so bytes that lack are a hole before
-			// it. This catches sets without volume numbers.
-			have := ends[i].cut
+		} else if e.Stored {
+			// This catches short volumes, and holes in sets without numbers.
+			var have int64
 			for _, rg := range e.Ranges {
 				have += rg.Length
 			}
 			if have < e.Size {
-				return nil, fmt.Errorf("rar: %q lacks %d bytes before its end, a volume is missing or short: %w", e.Path, e.Size-have, archive.ErrFormat)
+				missing("%q lacks %d bytes", e.Path, e.Size-have)
 			}
 		}
+	}
+	if len(entries) == 0 && len(headless) > 0 {
+		missing("no volume holds the start of a file")
+	}
+	if hole != nil && (len(entries) == 0 || slices.ContainsFunc(entries, archive.Entry.Streamable)) {
+		return nil, hole
 	}
 	return entries, nil
 }
@@ -455,7 +485,6 @@ func (l *lister) volume5(c *cursor) (*volume, error) {
 				path:   strings.ToValidUTF8(string(name), "�"),
 				off:    c.base + end,
 				n:      n,
-				cut:    int64(min(data, math.MaxInt64)) - n,
 				size:   int64(size),
 				before: flags&flag5SplitBefore != 0,
 				after:  flags&flag5SplitAfter != 0,
@@ -501,6 +530,7 @@ func (l *lister) volume5(c *cursor) (*volume, error) {
 				return v, nil
 			}
 		case head5End:
+			v.more = f.uvarint()&end5NextVolume != 0
 			return v, nil
 		}
 		if int64(data) != n {
@@ -590,6 +620,7 @@ func (l *lister) headers4(c *cursor, v *volume) error {
 
 		switch typ {
 		case head4End:
+			v.more = flags&end4NextVolume != 0
 			at := 7
 			if flags&end4CRC != 0 {
 				at += 4
@@ -634,7 +665,6 @@ func (l *lister) headers4(c *cursor, v *volume) error {
 				path:      strings.ReplaceAll(strings.ToValidUTF8(name, "�"), `\`, "/"),
 				off:       c.base + end,
 				n:         int64(min(data, uint64(c.size-end))),
-				cut:       int64(min(data, math.MaxInt64)) - int64(min(data, uint64(c.size-end))),
 				size:      int64(size),
 				before:    flags&file4SplitBefore != 0,
 				after:     flags&file4SplitAfter != 0,

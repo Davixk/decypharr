@@ -23,6 +23,7 @@ const (
 	sigEnd           = 0x06054b50
 	sigEnd64         = 0x06064b50
 	sigEnd64Locator  = 0x07064b50
+	sigSplit         = 0x08074b50
 	lenLocal         = 30
 	lenCentral       = 46
 	lenEnd           = 22
@@ -100,6 +101,11 @@ func List(r io.ReaderAt, vols []archive.Volume, password string) ([]archive.Entr
 		end = fallback
 	}
 	if end < 0 {
+		// The last volume of a split archive has the end record, and the first
+		// one starts with a marker.
+		if b, err := read(0, 4); err == nil && le.Uint32(b) == sigSplit {
+			return nil, fmt.Errorf("zip: split archive without its last volume: %w", archive.ErrVolumes)
+		}
 		return nil, archive.ErrFormat
 	}
 	eocd := tail[end:]
@@ -135,7 +141,10 @@ func List(r io.ReaderAt, vols []archive.Volume, password string) ([]archive.Entr
 		cdOffset = le.Uint64(rec[48:])
 	}
 
-	if cdSize > uint64(cdEnd) || cdDisk >= uint64(len(starts)) || cdOffset > math.MaxInt64-uint64(starts[cdDisk]) {
+	if cdDisk >= uint64(len(starts)) {
+		return nil, fmt.Errorf("zip: central directory in volume %d of %d: %w", cdDisk+1, len(starts), archive.ErrVolumes)
+	}
+	if cdSize > uint64(cdEnd) || cdOffset > math.MaxInt64-uint64(starts[cdDisk]) {
 		return nil, fmt.Errorf("zip: bad central directory: %w", archive.ErrFormat)
 	}
 	cdStart := cdEnd - int64(cdSize)

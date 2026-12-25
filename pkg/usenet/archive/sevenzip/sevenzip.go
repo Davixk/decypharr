@@ -67,8 +67,11 @@ func List(r io.ReaderAt, vols []archive.Volume, password string) ([]archive.Entr
 		return nil, nil
 	}
 	room := uint64(total - startHeaderSize)
-	if offset > room || size > room-offset || size > maxHeaderSize {
-		return nil, fmt.Errorf("7z: header at %d+%d past end: %w", offset, size, archive.ErrFormat)
+	if size > maxHeaderSize {
+		return nil, errCorrupt
+	}
+	if offset > room || size > room-offset {
+		return nil, fmt.Errorf("7z: header at %d+%d past end: %w", offset, size, archive.ErrVolumes)
 	}
 	header := make([]byte, size)
 	if n, err := r.ReadAt(header, startHeaderSize+int64(offset)); n < len(header) {
@@ -236,11 +239,11 @@ func List(r io.ReaderAt, vols []archive.Volume, password string) ([]archive.Entr
 // the header was encrypted.
 func decodeHeader(r io.ReaderAt, total int64, s *streams, k *keys) (data []byte, encrypted bool, err error) {
 	if len(s.folders) != 1 || len(s.packSizes) != 1 || len(s.folders[0].packed) != 1 {
-		return nil, false, errors.New("7z: unsupported encoded header layout")
+		return nil, false, fmt.Errorf("7z: encoded header layout: %w", archive.ErrUnsupported)
 	}
 	f := &s.folders[0]
 	if slices.ContainsFunc(f.coders, func(c coder) bool { return c.numIn != 1 || c.numOut != 1 }) {
-		return nil, false, errors.New("7z: unsupported encoded header coder")
+		return nil, false, fmt.Errorf("7z: encoded header coder: %w", archive.ErrUnsupported)
 	}
 	room := uint64(total - startHeaderSize)
 	pos, size := s.packPos, s.packSizes[0]
@@ -318,7 +321,7 @@ func decodeHeader(r io.ReaderAt, total int64, s *streams, k *keys) (data []byte,
 				return nil, encrypted, err
 			}
 		default:
-			return nil, encrypted, fmt.Errorf("7z: unsupported header method %#x", cd.method)
+			return nil, encrypted, fmt.Errorf("7z: header method %#x: %w", cd.method, archive.ErrUnsupported)
 		}
 		if uint64(len(data)) < want {
 			return nil, encrypted, errCorrupt
@@ -348,7 +351,7 @@ func (k *keys) derive(props []byte) (key, iv []byte, err error) {
 	}
 	cycles := props[0] & 0x3f
 	if cycles > maxKDFCycles {
-		return nil, nil, fmt.Errorf("7z: unsupported AES key cycles %d", cycles)
+		return nil, nil, fmt.Errorf("7z: AES key cycles %d: %w", cycles, archive.ErrUnsupported)
 	}
 	var salt, rawIV []byte
 	if props[0]&0xc0 != 0 {

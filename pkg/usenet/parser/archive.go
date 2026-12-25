@@ -109,11 +109,6 @@ func (p *NZBParser) listArchive(ctx context.Context, kind storage.NZBFileType, l
 			continue
 		}
 
-		size := entry.Size
-		if !entry.Encrypted {
-			// A set with missing volumes can hold less than the header says.
-			size = min(size, packed)
-		}
 		file := &storage.NZBFile{
 			Name:         name,
 			InternalPath: internal,
@@ -121,7 +116,7 @@ func (p *NZBParser) listArchive(ctx context.Context, kind storage.NZBFileType, l
 			Segments:     segments,
 			Password:     password,
 			FileType:     kind,
-			Size:         size,
+			Size:         entry.Size,
 			IsStored:     true,
 			IsEncrypted:  entry.Encrypted,
 		}
