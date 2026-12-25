@@ -65,6 +65,17 @@ func (r *BatchStatResult) AllAvailable() bool {
 	return r.FoundCount == r.TotalCount
 }
 
+// FirstMissing returns the first result every provider definitively answered
+// "not found" for: the article that decided a missing verdict. Nil if none.
+func (r *BatchStatResult) FirstMissing() *StatResult {
+	for i := range r.Results {
+		if !r.Results[i].Available && IsArticleNotFoundError(r.Results[i].Error) {
+			return &r.Results[i]
+		}
+	}
+	return nil
+}
+
 // FirstError returns the first error encountered, or nil if none
 func (r *BatchStatResult) FirstError() error {
 	for _, res := range r.Results {

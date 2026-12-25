@@ -29,6 +29,9 @@ const (
 	ErrorTypeProtocol
 	ErrorTypeYencDecode
 	ErrorTypeNoAvailableConnection
+	// ErrorTypeShortBody: the provider served the article, but it decoded to
+	// fewer bytes than the segment map promises.
+	ErrorTypeShortBody
 )
 
 // Error represents an NNTP-specific error
@@ -110,6 +113,8 @@ func (et ErrorType) String() string {
 		return "YENC_DECODE"
 	case ErrorTypeNoAvailableConnection:
 		return "NO_AVAILABLE_CONNECTION"
+	case ErrorTypeShortBody:
+		return "SHORT_BODY"
 	default:
 		return "UNKNOWN"
 	}
@@ -157,6 +162,17 @@ func NewNoAvailableConnectionError(message string, err error) *Error {
 		Type:    ErrorTypeNoAvailableConnection,
 		Message: message,
 		Err:     err,
+	}
+}
+
+// NewShortBodyError reports an article that decoded to fewer bytes than the
+// segment map promises. The provider HAS the article, so this is never a
+// content-missing verdict: failover asks the remaining providers for a complete
+// copy, and if none delivers one the outcome is indeterminate.
+func NewShortBodyError(got, want int64) *Error {
+	return &Error{
+		Type:    ErrorTypeShortBody,
+		Message: fmt.Sprintf("article body is short after decoding: got %d bytes, expected %d", got, want),
 	}
 }
 
@@ -343,4 +359,97 @@ func IsRetryableError(err error) bool {
 		return nntpErr.IsRetryable()
 	}
 	return false
+}
+
+// ProviderReply is one provider's answer about one article.
+type ProviderReply struct {
+	Host string `json:"host"`
+	// Code is the NNTP status code, 0 when the provider never sent one.
+	Code int `json:"code,omitempty"`
+	// Class names the outcome: article_not_found, no_payload, short_body,
+	// timeout, connection, permission_denied, ... or not_asked.
+	Class string `json:"class"`
+	Error string `json:"error,omitempty"`
+}
+
+// providerReplyNotAsked marks a provider no request reached: it could not be
+// acquired, or it shares a backbone with one that already answered.
+const providerReplyNotAsked = "not_asked"
+
+func newProviderReply(host string, err error) ProviderReply {
+	reply := ProviderReply{Host: host, Class: "unknown"}
+	if err != nil {
+		reply.Error = err.Error()
+	}
+	var nntpErr *Error
+	switch {
+	case IsArticlePayloadMissingError(err):
+		reply.Class = "no_payload"
+	case errors.As(err, &nntpErr):
+		reply.Code = nntpErr.Code
+		reply.Class = strings.ToLower(nntpErr.Type.String())
+	case errors.Is(err, context.Canceled):
+		reply.Class = "canceled"
+	case isTimeoutLike(err):
+		reply.Class = "timeout"
+	}
+	return reply
+}
+
+// appendProviderReply records err as host's answer. A retry that got the same
+// answer again adds nothing to the audit, so it is folded into the first.
+func appendProviderReply(replies []ProviderReply, host string, err error) []ProviderReply {
+	reply := newProviderReply(host, err)
+	for _, seen := range replies {
+		if seen.Host == reply.Host && seen.Class == reply.Class && seen.Code == reply.Code {
+			return replies
+		}
+	}
+	return append(replies, reply)
+}
+
+// providerRepliesError carries the per-provider answers behind err without
+// changing its text or its classification.
+type providerRepliesError struct {
+	err     error
+	replies []ProviderReply
+}
+
+func (e *providerRepliesError) Error() string { return e.err.Error() }
+func (e *providerRepliesError) Unwrap() error { return e.err }
+
+// WithProviderReplies attaches the per-provider answers behind err so whoever
+// acts on the verdict can log them. See ProviderReplies.
+func WithProviderReplies(err error, replies []ProviderReply) error {
+	if err == nil || len(replies) == 0 {
+		return err
+	}
+	return &providerRepliesError{err: err, replies: replies}
+}
+
+// ProviderReplies returns what each provider answered for the article that
+// decided err, or nil when err did not come from an all-provider failover.
+func ProviderReplies(err error) []ProviderReply {
+	var carrier *providerRepliesError
+	if errors.As(err, &carrier) {
+		return carrier.replies
+	}
+	return nil
+}
+
+// FormatProviderReplies renders replies as "host: 430 article_not_found, ...".
+func FormatProviderReplies(replies []ProviderReply) string {
+	var b strings.Builder
+	for i, reply := range replies {
+		if i > 0 {
+			b.WriteString(", ")
+		}
+		b.WriteString(reply.Host)
+		b.WriteString(": ")
+		if reply.Code != 0 {
+			fmt.Fprintf(&b, "%d ", reply.Code)
+		}
+		b.WriteString(reply.Class)
+	}
+	return b.String()
 }

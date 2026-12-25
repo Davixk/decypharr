@@ -158,6 +158,11 @@ func (d *pureGoYencDecoder) fill() error {
 				return nil
 			}
 			if done {
+				if !d.sawBegin {
+					// Terminated article without a yEnc header: the same
+					// no-payload verdict rapidyenc reaches.
+					return ErrNoBinaryData
+				}
 				return io.EOF
 			}
 		}

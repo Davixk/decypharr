@@ -118,6 +118,23 @@ func (c *Connection) copyBodyWithIdleDeadline(dst io.Writer, src io.Reader, idle
 	}
 }
 
+// eofAsUnexpected turns a peer close into io.ErrUnexpectedEOF at the socket.
+//
+// NNTP frames every response itself (CRLF, or the dot terminator for a body), so
+// EOF from the socket is always a truncated exchange. It has to be translated
+// HERE: a yEnc decoder that sees io.EOF treats it as the end of the article, and
+// a connection dropped right after "222" then decodes to "no binary data", a
+// verdict that condemns the content instead of the connection.
+type eofAsUnexpected struct{ io.Reader }
+
+func (r eofAsUnexpected) Read(p []byte) (int, error) {
+	n, err := r.Reader.Read(p)
+	if err == io.EOF {
+		err = io.ErrUnexpectedEOF
+	}
+	return n, err
+}
+
 // nanotimeNow returns the monotonic clock in nanoseconds. Uses time.Now's
 // monotonic reading via Sub(zero): one runtime.nanotime call, no wall-clock
 // overhead, no allocation.
@@ -294,7 +311,7 @@ func (c *Connection) startTLS() error {
 	})
 
 	c.conn = tlsConn
-	c.reader = bufio.NewReaderSize(tlsConn, 256*1024)
+	c.reader = bufio.NewReaderSize(eofAsUnexpected{tlsConn}, 256*1024)
 	c.writer = bufio.NewWriterSize(tlsConn, 256*1024)
 	c.text = textproto.NewReader(c.reader)
 

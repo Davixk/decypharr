@@ -6,8 +6,10 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"net/textproto"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -384,6 +386,8 @@ func (c *Client) ExecuteWithFailover(ctx context.Context, fn func(conn *Connecti
 	// generalised to "no provider has it" when every provider actually answered.
 	// See the downgrade at the end of this function.
 	var unreachable error
+	// replies is the audit trail of a verdict: what each provider answered.
+	var replies []ProviderReply
 
 	for providerAttempts := 0; providerAttempts < len(c.providers); providerAttempts++ {
 		if ctx.Err() != nil {
@@ -447,6 +451,7 @@ func (c *Client) ExecuteWithFailover(ctx context.Context, fn func(conn *Connecti
 					return nil
 				}
 				errorProvider = currentProvider
+				replies = appendProviderReply(replies, errorProvider.Host, execErr)
 
 				var nntpErr *Error
 				if errors.As(execErr, &nntpErr) {
@@ -465,11 +470,17 @@ func (c *Client) ExecuteWithFailover(ctx context.Context, fn func(conn *Connecti
 						// no-progress window before failover gets a chance. If
 						// there is no alternative provider, fall back to retrying
 						// the same one.
-						retryExclusions := providerExclusions{}
+						//
+						// Providers excluded by an EARLIER round stay excluded: they
+						// have already answered. Asking one again returned its 430 as
+						// the terminal error of this round, which erased the fact that
+						// failedProvider never answered and let "one provider says no"
+						// be reported as "no provider has it".
+						retryExclusions := exclusions.clone()
 						retryExclusions.excludeHost(failedProvider.Host)
 						newConn, newProvider, connErr := c.getAnyAvailableConnection(ctx, retryExclusions)
 						if connErr != nil {
-							newConn, newProvider, connErr = c.getAnyAvailableConnection(ctx, providerExclusions{})
+							newConn, newProvider, connErr = c.getAnyAvailableConnection(ctx, exclusions)
 						}
 						if connErr != nil {
 							if newProvider.Host != "" {
@@ -537,6 +548,12 @@ func (c *Client) ExecuteWithFailover(ctx context.Context, fn func(conn *Connecti
 				// no" — it said nothing.
 				unreachable = err
 				exclusions.excludeHost(errorProvider.Host)
+			case ErrorTypeShortBody:
+				// The provider HAS the article but served an incomplete copy. Ask
+				// the others for a complete one; like an unreachable provider, it
+				// can never count towards "every provider says no".
+				unreachable = err
+				exclusions.excludeHost(errorProvider.Host)
 			case ErrorTypeYencDecode:
 				if !IsArticlePayloadMissingError(err) {
 					// Corruption/truncation: keep the historical fail-fast.
@@ -578,16 +595,27 @@ func (c *Client) ExecuteWithFailover(ctx context.Context, fn func(conn *Connecti
 	// With a single provider this cannot trigger: the loop runs once, so either
 	// that provider answered (verdict stands) or it did not (already an
 	// infrastructure error).
-	if IsContentMissingError(lastErr) && unreachable != nil {
-		return NewNoAvailableConnectionError(
+	if IsContentMissingError(lastErr) && (unreachable != nil || c.hasUnexcludedProvider(exclusions)) {
+		return WithProviderReplies(NewNoAvailableConnectionError(
 			"content verdict not established: a provider answered 'article not found' but another could not be reached",
-			unreachable)
+			unreachable), c.completeReplies(replies))
 	}
 
 	if lastErr != nil {
-		return lastErr
+		return WithProviderReplies(lastErr, c.completeReplies(replies))
 	}
 	return NewNoAvailableConnectionError("all providers failed", nil)
+}
+
+// completeReplies names every configured provider that never answered, so an
+// audit of the verdict cannot mistake silence for agreement.
+func (c *Client) completeReplies(replies []ProviderReply) []ProviderReply {
+	for _, provider := range c.providers {
+		if !slices.ContainsFunc(replies, func(r ProviderReply) bool { return r.Host == provider.Host }) {
+			replies = append(replies, ProviderReply{Host: provider.Host, Class: providerReplyNotAsked})
+		}
+	}
+	return replies
 }
 
 // hasUnexcludedProvider reports whether any configured provider has NOT been
@@ -1001,7 +1029,7 @@ func (c *Client) createConnection(ctx context.Context, provider config.UsenetPro
 		}
 	}
 
-	reader := bufio.NewReaderSize(netConn, 512*1024)
+	reader := bufio.NewReaderSize(eofAsUnexpected{netConn}, 512*1024)
 	writer := bufio.NewWriterSize(netConn, 64*1024)
 
 	conn := &Connection{
@@ -1240,11 +1268,16 @@ type batchStatState struct {
 	sawOtherErr bool
 	lastErr     error
 	exclusions  providerExclusions
+	replies     []ProviderReply
 }
 
 type providerExclusions struct {
 	hosts     map[string]struct{}
 	backbones map[string]struct{}
+}
+
+func (e providerExclusions) clone() providerExclusions {
+	return providerExclusions{hosts: maps.Clone(e.hosts), backbones: maps.Clone(e.backbones)}
 }
 
 func (e *providerExclusions) excludeHost(host string) {
@@ -1463,6 +1496,7 @@ func (c *Client) batchStatAcrossProviders(ctx context.Context, messageIDs []stri
 			for _, idx := range queryIdxs {
 				states[idx].sawOtherErr = true
 				states[idx].lastErr = err
+				states[idx].replies = appendProviderReply(states[idx].replies, provider.Host, err)
 			}
 			continue
 		}
@@ -1482,6 +1516,7 @@ func (c *Client) batchStatAcrossProviders(ctx context.Context, messageIDs []stri
 				} else {
 					states[idx].lastErr = NewConnectionError(fmt.Errorf("provider %s returned incomplete batch results", provider.Host))
 				}
+				states[idx].replies = appendProviderReply(states[idx].replies, provider.Host, states[idx].lastErr)
 				nextUnresolved = append(nextUnresolved, idx)
 				continue
 			}
@@ -1496,6 +1531,7 @@ func (c *Client) batchStatAcrossProviders(ctx context.Context, messageIDs []stri
 			var nntpErr *Error
 			if res.Error != nil && errors.As(res.Error, &nntpErr) && nntpErr.Type == ErrorTypeArticleNotFound {
 				states[idx].sawNotFound = true
+				states[idx].replies = appendProviderReply(states[idx].replies, provider.Host, res.Error)
 				excludeForArticleNotFound(&states[idx].exclusions, provider)
 			} else {
 				states[idx].sawOtherErr = true
@@ -1506,6 +1542,7 @@ func (c *Client) batchStatAcrossProviders(ctx context.Context, messageIDs []stri
 				} else {
 					states[idx].lastErr = NewConnectionError(fmt.Errorf("provider %s returned an empty STAT result for %s", provider.Host, res.MessageID))
 				}
+				states[idx].replies = appendProviderReply(states[idx].replies, provider.Host, states[idx].lastErr)
 			}
 			nextUnresolved = append(nextUnresolved, idx)
 		}
@@ -1527,6 +1564,7 @@ func (c *Client) batchStatAcrossProviders(ctx context.Context, messageIDs []stri
 			results[idx].Available = false
 			results[idx].Error = NewConnectionError(fmt.Errorf("segment %s could not be verified on any provider", results[idx].MessageID))
 		}
+		results[idx].Error = WithProviderReplies(results[idx].Error, c.completeReplies(states[idx].replies))
 	}
 
 	return results, nil
