@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"unicode/utf16"
 
@@ -367,14 +368,6 @@ func TestMissingMiddleVolumeIsRefused(t *testing.T) {
 		t.Fatal("a set without its fifth and last volume was imported")
 	}
 	wantVerdict(t, err, nil)
-
-	// Without its last volume the file just ends early.
-	p := newPost("", 700, set[:len(set)-1]...)
-	nzb, err := parsePost(t, p)
-	if err != nil {
-		t.Fatal(err)
-	}
-	checkFile(t, p, nzb, want[:3000*(len(set)-1)])
 }
 
 // The last article of a file is short. When it is the first one found, its size
@@ -450,4 +443,98 @@ func storedInRAR4(t *testing.T, volume []byte) []byte {
 	size := int(binary.LittleEndian.Uint32(volume[at+7:]))
 	at += int(binary.LittleEndian.Uint16(volume[at+5:]))
 	return volume[at : at+size]
+}
+
+// rarFile is a file that fits into one volume.
+type rarFile struct {
+	name       string
+	data       []byte
+	compressed bool
+}
+
+// rar5Volume writes one volume of a set. more says that another one follows.
+func rar5Volume(number int, more bool, files ...rarFile) []byte {
+	main := binary.AppendUvarint(nil, 0x01)
+	if number > 0 {
+		main = binary.AppendUvarint(binary.AppendUvarint(nil, 0x01|0x02), uint64(number))
+	}
+	out := slices.Concat([]byte("Rar!\x1A\x07\x01\x00"), rar5Header(1, 0, nil, 0, main))
+	for _, file := range files {
+		body := binary.AppendUvarint([]byte{0}, uint64(len(file.data)))
+		method := uint64(0)
+		if file.compressed {
+			method = 3 << 7
+		}
+		body = binary.AppendUvarint(append(body, 0), method)
+		body = append(body, 1, byte(len(file.name)))
+		body = append(body, file.name...)
+		out = slices.Concat(out, rar5Header(2, 0, nil, len(file.data), body), file.data)
+	}
+	end := byte(0)
+	if more {
+		end = 1
+	}
+	return append(out, rar5Header(5, 0, nil, 0, []byte{end})...)
+}
+
+// fixtureFiles returns the volumes of a fixture, renamed from movie to base.
+func fixtureFiles(t *testing.T, dir, base string) []posted {
+	t.Helper()
+	names, err := filepath.Glob(filepath.Join("..", "archive", "testdata", dir, "*"))
+	if err != nil || len(names) == 0 {
+		t.Fatalf("no fixture %s (%v)", dir, err)
+	}
+	var files []posted
+	for _, name := range names {
+		data, err := os.ReadFile(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		files = append(files, posted{base + strings.TrimPrefix(filepath.Base(name), "movie"), data})
+	}
+	return files
+}
+
+// Without its last volume a set used to import as a file that ends early.
+func TestMissingLastVolumeIsRefused(t *testing.T) {
+	movie := payload(26000)
+	set := volumes("movie.part%02d.rar", rar5Set("movie.mkv", len(movie), movie, nil, 3000))
+	short := slices.Clone(set)
+	short[len(short)-1].data = short[len(short)-1].data[:1000]
+	rar4 := fixtureFiles(t, "rar4-multi", "movie") // r00 to r15, then rar
+	// The file ends with its volume, so only the end record tells of more. Full
+	// volumes have one size, and the first one has no volume number.
+	atBoundary := []posted{
+		{"movie.part1.rar", rar5Volume(0, true, rarFile{"e01.mkv", payload(901), false})},
+		{"movie.part2.rar", rar5Volume(1, true, rarFile{"e02.mkv", payload(900), false})},
+		{"movie.part3.rar", rar5Volume(2, false, rarFile{"e03.mkv", payload(900), false})},
+	}
+	for name, tc := range map[string]struct {
+		files []posted
+		ok    bool
+	}{
+		"complete":                   {set, true},
+		"RAR5":                       {set[:len(set)-1], false},
+		"RAR5 last volume cut short": {short, false},
+		"RAR4 complete":              {rar4, true},
+		"RAR4":                       {append(slices.Clone(rar4[:15]), rar4[16]), false},
+		"file boundary complete":     {atBoundary, true},
+		"last at a file boundary":    {atBoundary[:2], false},
+		"middle at a file boundary":  {[]posted{atBoundary[0], atBoundary[2]}, false},
+		"first at a file boundary":   {atBoundary[1:], false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, err := parsePost(t, newPost("", 700, tc.files...))
+			if tc.ok {
+				if err != nil {
+					t.Fatal(err)
+				}
+				return
+			}
+			wantVerdict(t, err, nil)
+			if !strings.Contains(err.Error(), "volumes missing") {
+				t.Errorf("error does not say why: %v", err)
+			}
+		})
+	}
 }
