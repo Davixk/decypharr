@@ -2,6 +2,7 @@ package parser
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"errors"
 	"strings"
@@ -160,6 +161,57 @@ func TestHeaderProbeCorruptArticleIsNotMissing(t *testing.T) {
 	post.fail(errGone, partID("x7f3a", 2), partID("x7f3a", 3))
 	_, _, err := post.parser(t).Parse(t.Context(), "movie.nzb", post.nzb)
 	wantVerdict(t, err, ErrProbeInfrastructure)
+}
+
+// A cancelled Parse must not return the groups it had found so far: one of
+// them already proves the post available, so nothing after it would fail.
+func TestParseCancelledIsNoResult(t *testing.T) {
+	post := newPost("", 1000, posted{"x7f3a", media(100)}, posted{"k2b9q", media(100)}, posted{"w8d1z", media(100)})
+	p := post.parser(t)
+	p.maxConcurrent = 1
+	ctx, cancel := context.WithCancel(t.Context())
+	fetched := 0
+	post.onFetch = func(string) {
+		if fetched++; fetched == 2 {
+			cancel()
+		}
+	}
+	nzb, groups, err := p.Parse(ctx, "movie.nzb", post.nzb)
+	if err != context.Canceled || nzb != nil || groups != nil {
+		t.Fatalf("cancelled Parse = %v, %d groups, error %v; want only context.Canceled", nzb, len(groups), err)
+	}
+}
+
+// Cancellation wins over whatever the groups had failed with by then.
+func TestProcessCancelledIsNoVerdict(t *testing.T) {
+	for name, fault := range map[string]error{"missing": errGone, "unreachable": errUnreachable, "corrupt": errCorrupt} {
+		t.Run(name, func(t *testing.T) {
+			post := newPost("", 1000, posted{"a.mkv", media(100)})
+			p := post.parser(t)
+			nzb, groups, err := p.Parse(t.Context(), "movie.nzb", post.nzb)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			source := &cancellingSource{ArticleSource: p.source, cancel: cancel, err: fault}
+			p.source = source
+			if _, err = p.Process(ctx, nzb, groups); err != context.Canceled {
+				t.Fatalf("cancelled Process = %v, want only context.Canceled", err)
+			}
+		})
+	}
+}
+
+// cancellingSource cancels the job, then still answers with err.
+type cancellingSource struct {
+	ArticleSource
+	cancel context.CancelFunc
+	err    error
+}
+
+func (s *cancellingSource) Header(context.Context, string, int) (*nntp.YencMetadata, error) {
+	s.cancel()
+	return nil, s.err
 }
 
 func articleIDs(document []byte) []string {
