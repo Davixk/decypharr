@@ -50,6 +50,9 @@ type articleBackend interface {
 	Stat(context.Context, string) error
 }
 
+// nntpArticleBackend asks the configured providers. Both calls must go through
+// ExecuteWithFailover: it reports a missing article only when every provider
+// said so, and callers condemn a release on that answer.
 type nntpArticleBackend struct {
 	manager *nntp.Client
 }
@@ -59,7 +62,7 @@ func (b nntpArticleBackend) Fetch(ctx context.Context, messageID string) ([]byte
 		body     []byte
 		metadata *nntp.YencMetadata
 	)
-	err := b.manager.ExecuteWithFailover(ctx, nntp.WorkloadDownload, func(conn *nntp.Connection) error {
+	err := b.manager.ExecuteWithFailover(ctx, func(conn *nntp.Connection) error {
 		decoded, observed, fetchErr := conn.GetDecodedBodyWithMetadata(messageID)
 		if fetchErr == nil {
 			body = decoded
@@ -67,11 +70,16 @@ func (b nntpArticleBackend) Fetch(ctx context.Context, messageID string) ([]byte
 		}
 		return fetchErr
 	})
+	// The decoder allocates 750 KB up front. The body cache counts lengths, so
+	// a small article must not keep that much memory alive.
+	if cap(body) > len(body)+len(body)/4 {
+		body = bytes.Clone(body)
+	}
 	return body, metadata, err
 }
 
 func (b nntpArticleBackend) Stat(ctx context.Context, messageID string) error {
-	_, _, err := b.manager.Stat(ctx, nntp.WorkloadDownload, messageID)
+	_, _, err := b.manager.Stat(ctx, messageID)
 	return err
 }
 
