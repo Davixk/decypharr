@@ -209,7 +209,12 @@ func (m *Manager) collectClaimOrigins() (claimOrigin, []localPlacementRow, error
 	}); err != nil {
 		return origins, nil, err
 	}
-	for _, entry := range m.queue.ListFilter("", config.ProtocolAll, "", nil, "", false) {
+	// Without the queue's claims every in-flight download would read as unclaimed.
+	queued, err := m.queue.ListFilter("", config.ProtocolAll, "", nil, "", false)
+	if err != nil {
+		return origins, nil, err
+	}
+	for _, entry := range queued {
 		collect(entry, "queue")
 	}
 	return origins, placements, nil

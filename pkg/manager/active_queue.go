@@ -40,7 +40,11 @@ func (m *Manager) restoreActiveDownloadJobs() {
 	// pass below exactly like a mount-timeout revival.
 	m.reconcileMissingDownloads(ctx, missingDownloadSweepLimit, false)
 
-	entries := m.queue.ListFilter("", config.ProtocolAll, storage.EntryStateDownloading, nil, "", false)
+	entries, err := m.queue.ListFilter("", config.ProtocolAll, storage.EntryStateDownloading, nil, "", false)
+	if err != nil {
+		m.logger.Error().Err(err).Msg("Failed to read the download queue; boot restore did not run and active downloads were not resumed")
+		return
+	}
 	sort.Slice(entries, func(i, j int) bool {
 		return entries[i].AddedOn.Before(entries[j].AddedOn)
 	})

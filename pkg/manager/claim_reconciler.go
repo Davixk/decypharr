@@ -35,7 +35,11 @@ func (m *Manager) reconcileOrphanedClaims() {
 		return
 	}
 	cutoff := time.Now().Add(-orphanedClaimGrace)
-	entries := m.queue.ListFilter("", config.ProtocolAll, storage.EntryStateDownloading, nil, "", false)
+	entries, err := m.queue.ListFilter("", config.ProtocolAll, storage.EntryStateDownloading, nil, "", false)
+	if err != nil {
+		m.logger.Error().Err(err).Msg("Failed to read the download queue; skipping orphaned-claim reconciliation")
+		return
+	}
 	for _, entry := range entries {
 		if entry.Status != debridTypes.TorrentStatusDownloaded || !entry.IsDownloading {
 			continue

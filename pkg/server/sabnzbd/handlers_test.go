@@ -278,7 +278,10 @@ func TestAddFileUnservableReleaseIsRefusedAtAddTime(t *testing.T) {
 		t.Fatalf("refused add wrote %d history slot(s); a refusal the arr never accepted must leave no history: %+v",
 			len(history.Slots), history.Slots)
 	}
-	entries := m.Queue().ListFilter("", "", "", nil, "", false)
+	entries, err := m.Queue().ListFilter("", "", "", nil, "", false)
+	if err != nil {
+		t.Fatalf("ListFilter: %v", err)
+	}
 	if len(entries) != 0 {
 		t.Fatalf("refused add leaked %d queue entrie(s): %+v", len(entries), entries)
 	}
@@ -340,7 +343,7 @@ func TestAddFileMalformedNZBStillRejected(t *testing.T) {
 	if recorder.Code != http.StatusInternalServerError {
 		t.Fatalf("malformed addfile status = %d, want 500; body=%q", recorder.Code, recorder.Body.String())
 	}
-	if entries := m.Queue().ListFilter("", config.ProtocolNZB, "", nil, "", false); len(entries) != 0 {
+	if entries, err := m.Queue().ListFilter("", config.ProtocolNZB, "", nil, "", false); err != nil || len(entries) != 0 {
 		t.Fatalf("malformed NZB left %d queue entries behind", len(entries))
 	}
 	if history := fetchHistory(t, s); len(history.Slots) != 0 {
