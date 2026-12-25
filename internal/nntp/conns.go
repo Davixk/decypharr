@@ -349,6 +349,14 @@ func (c *Connection) sendCommandArg(command, arg string) error {
 	_ = c.conn.SetWriteDeadline(utils.Now().Add(timeouts.HandshakeTimeout))
 	defer func() { _ = c.conn.SetWriteDeadline(time.Time{}) }()
 
+	if err := c.writeCommandArg(command, arg); err != nil {
+		return err
+	}
+	return c.writer.Flush()
+}
+
+// writeCommandArg buffers one command line without flushing it.
+func (c *Connection) writeCommandArg(command, arg string) error {
 	if _, err := c.writer.WriteString(command); err != nil {
 		return err
 	}
@@ -360,10 +368,8 @@ func (c *Connection) sendCommandArg(command, arg string) error {
 			return err
 		}
 	}
-	if _, err := c.writer.WriteString("\r\n"); err != nil {
-		return err
-	}
-	return c.writer.Flush()
+	_, err := c.writer.WriteString("\r\n")
+	return err
 }
 
 // readResponse reads a response from the NNTP server
@@ -783,7 +789,10 @@ func (c *Connection) Stat(messageID string) (articleNumber int, echoedID string,
 	if err != nil {
 		return 0, "", NewConnectionError(fmt.Errorf("failed to read STAT response: %w", err))
 	}
+	return parseStatResponse(resp)
+}
 
+func parseStatResponse(resp Response) (articleNumber int, echoedID string, err error) {
 	if resp.Code != 223 {
 		return 0, "", classifyNNTPError(resp.Code, resp.Message)
 	}
@@ -799,6 +808,63 @@ func (c *Connection) Stat(messageID string) (articleNumber int, echoedID string,
 	echoedID = fields[1]
 
 	return articleNumber, echoedID, nil
+}
+
+// StatBatch pipelines independent STAT commands in one write and consumes the
+// ordered single-line responses. A refusal such as 430 is that row's own result.
+// A transport failure makes the connection unusable and marks every row it left
+// unanswered with a connection error, never with a content verdict.
+func (c *Connection) StatBatch(messageIDs []string) ([]StatResult, error) {
+	results := make([]StatResult, len(messageIDs))
+	if len(messageIDs) == 0 {
+		return results, nil
+	}
+	for i, messageID := range messageIDs {
+		results[i].MessageID = messageID
+	}
+
+	if err := c.writeStatPipeline(messageIDs); err != nil {
+		pipelineErr := NewConnectionError(err)
+		markStatSuffixError(results, 0, pipelineErr)
+		return results, pipelineErr
+	}
+
+	for i := range results {
+		resp, err := c.readResponseWithDeadline(timeouts.StreamBodyTimeout)
+		if err != nil {
+			pipelineErr := NewConnectionError(fmt.Errorf("read STAT pipeline at %d/%d: %w", i+1, len(results), err))
+			markStatSuffixError(results, i, pipelineErr)
+			return results, pipelineErr
+		}
+		if _, _, statErr := parseStatResponse(resp); statErr != nil {
+			results[i].Error = statErr
+			continue
+		}
+		results[i].Available = true
+	}
+	return results, nil
+}
+
+func (c *Connection) writeStatPipeline(messageIDs []string) error {
+	_ = c.conn.SetWriteDeadline(utils.Now().Add(timeouts.HandshakeTimeout))
+	defer func() { _ = c.conn.SetWriteDeadline(time.Time{}) }()
+
+	for i, messageID := range messageIDs {
+		if err := c.writeCommandArg("STAT", FormatMessageID(messageID)); err != nil {
+			return fmt.Errorf("write STAT pipeline at %d/%d: %w", i+1, len(messageIDs), err)
+		}
+	}
+	if err := c.writer.Flush(); err != nil {
+		return fmt.Errorf("flush STAT pipeline: %w", err)
+	}
+	return nil
+}
+
+func markStatSuffixError(results []StatResult, start int, err error) {
+	for i := start; i < len(results); i++ {
+		results[i].Available = false
+		results[i].Error = err
+	}
 }
 
 // SelectGroup selects a newsgroup and returns group information

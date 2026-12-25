@@ -1570,48 +1570,42 @@ func (c *Client) batchStatAcrossProviders(ctx context.Context, messageIDs []stri
 	return results, nil
 }
 
+// statPipelineDepth is how many STATs share one round trip.
+const statPipelineDepth = 16
+
 func (c *Client) batchStatOnProvider(ctx context.Context, provider config.UsenetProvider, messageIDs []string) ([]StatResult, error) {
-	conn, providerCfg, err := c.getConnectionFromProvider(ctx, provider)
-	if err != nil {
-		return nil, err
-	}
+	// The connection goes back to the pool after every shallow pipeline, so a
+	// stream that arrives while all provider slots are busy waits for at most
+	// one of them.
+	results := make([]StatResult, 0, len(messageIDs))
+	for start := 0; start < len(messageIDs); start += statPipelineDepth {
+		if err := ctx.Err(); err != nil {
+			return results, err
+		}
+		end := min(start+statPipelineDepth, len(messageIDs))
+		conn, providerCfg, err := c.getConnectionFromProvider(ctx, provider)
+		if err != nil {
+			return results, err
+		}
 
-	results := make([]StatResult, len(messageIDs))
-	for i, msgID := range messageIDs {
-		results[i].MessageID = msgID
-		if ctx.Err() != nil {
-			results[i].Available = false
-			results[i].Error = ctx.Err()
+		cancelComplete := make(chan struct{})
+		stopCancel := context.AfterFunc(ctx, func() {
+			defer close(cancelComplete)
+			_ = conn.Close()
+		})
+		window, statErr := conn.StatBatch(messageIDs[start:end])
+		if !stopCancel() {
+			// The callback has started. Wait until it has closed the connection
+			// before returnOrReleaseConn can inspect and potentially pool it.
+			<-cancelComplete
+		}
+		results = append(results, window...)
+		if statErr != nil {
 			c.release(conn)
-			return results, ctx.Err()
+			return results, statErr
 		}
-
-		_, _, statErr := conn.Stat(msgID)
-		if statErr == nil {
-			results[i].Available = true
-			continue
-		}
-
-		results[i].Available = false
-		results[i].Error = statErr
-
-		var nntpErr *Error
-		if errors.As(statErr, &nntpErr) && nntpErr.Type != ErrorTypeConnection && nntpErr.Type != ErrorTypeTimeout {
-			continue
-		}
-
-		connErr := NewConnectionError(fmt.Errorf("failed to STAT %s at %d/%d: %w", msgID, i+1, len(messageIDs), statErr))
-		results[i].Error = connErr
-		for j := i + 1; j < len(messageIDs); j++ {
-			results[j].MessageID = messageIDs[j]
-			results[j].Available = false
-			results[j].Error = connErr
-		}
-		c.release(conn)
-		return results, connErr
+		c.returnOrReleaseConn(conn, providerCfg)
 	}
-
-	c.returnOrReleaseConn(conn, providerCfg)
 	return results, nil
 }
 
