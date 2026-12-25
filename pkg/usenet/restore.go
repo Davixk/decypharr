@@ -2,6 +2,8 @@ package usenet
 
 import (
 	"fmt"
+
+	"github.com/sirrobot01/decypharr/pkg/storage"
 )
 
 // RestoreCompleted flips a durably failed NZB's metadata back to
@@ -62,24 +64,121 @@ func (s *NZBStorage) RestoreCompleted(id, generation string) error {
 	if nzb.IsBad {
 		return fmt.Errorf("refusing to restore durably bad NZB %s: %s", id, nzb.FailMessage)
 	}
-	if len(nzb.Files) == 0 {
-		return fmt.Errorf("refusing to restore NZB %s: no parsed files in metadata", id)
-	}
-	var summedSize int64
 	for i := range nzb.Files {
 		if nzb.Files[i].IsDeleted {
 			return fmt.Errorf("refusing to restore NZB %s: file %q permanently failed", id, nzb.Files[i].Name)
 		}
-		if len(nzb.Files[i].Segments) == 0 {
-			return fmt.Errorf("refusing to restore NZB %s: file %q has no segments", id, nzb.Files[i].Name)
-		}
-		summedSize += nzb.Files[i].Size
 	}
-	if nzb.TotalSize <= 0 && summedSize <= 0 {
-		return fmt.Errorf("refusing to restore NZB %s: no positive size in metadata", id)
+	if err := requireStreamableContent(nzb); err != nil {
+		return err
 	}
 
 	nzb.Status = NZBStatusCompleted
 	nzb.FailMessage = ""
 	return s.writeNZBLocked(nzb)
+}
+
+// requireStreamableContent refuses to call an NZB completed when its metadata
+// has nothing to stream.
+func requireStreamableContent(nzb *storage.NZB) error {
+	if len(nzb.Files) == 0 {
+		return fmt.Errorf("refusing to restore NZB %s: no parsed files in metadata", nzb.ID)
+	}
+	var summedSize int64
+	for i := range nzb.Files {
+		if len(nzb.Files[i].Segments) == 0 {
+			return fmt.Errorf("refusing to restore NZB %s: file %q has no segments", nzb.ID, nzb.Files[i].Name)
+		}
+		summedSize += nzb.Files[i].Size
+	}
+	if nzb.TotalSize <= 0 && summedSize <= 0 {
+		return fmt.Errorf("refusing to restore NZB %s: no positive size in metadata", nzb.ID)
+	}
+	return nil
+}
+
+// ClearedFile names one file whose permanent-failure mark an operator clear
+// removes. InternalPath tells apart files that share a name.
+type ClearedFile struct {
+	Name         string `json:"name"`
+	InternalPath string `json:"internal_path,omitempty"`
+}
+
+// ClearedFailure is the durable failure state an operator clear removes from
+// an NZB, or would remove on a dry run.
+type ClearedFailure struct {
+	Files       []ClearedFile `json:"files,omitempty"`
+	Failed      bool          `json:"failed"` // the NZB itself was bad or failed
+	FailMessage string        `json:"fail_message,omitempty"`
+}
+
+// ClearFailure withdraws every durable content verdict on one NZB: each file's
+// permanent-failure mark, IsBad, the failed status and its message, plus the
+// failures and readers cached in memory. RestoreCompleted refuses all of those
+// on purpose. This is the explicit operator override, for a verdict shown to
+// be wrong, and it must never be called automatically.
+//
+// It returns nil when the NZB carries no failure. With dryRun it only reads.
+func (u *Usenet) ClearFailure(nzoID, generation string, dryRun bool) (*ClearedFailure, error) {
+	if nzoID == "" {
+		return nil, fmt.Errorf("NZB ID is required")
+	}
+	unlock := u.lockNZBLifecycle(nzoID)
+	defer unlock()
+
+	cleared, err := u.nzbStorage.clearFailureWithLifecycleHeld(nzoID, generation, dryRun)
+	if err != nil {
+		return nil, err
+	}
+	if !dryRun {
+		// Even with nothing durable to clear: an in-memory failure whose durable
+		// write was lost still refuses every read.
+		u.clearNZBHotCaches(nzoID)
+	}
+	return cleared, nil
+}
+
+func (s *NZBStorage) clearFailureWithLifecycleHeld(id, generation string, dryRun bool) (*ClearedFailure, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	nzb, exists, err := s.readNZBIfPresentLocked(id)
+	if err != nil {
+		return nil, err
+	}
+	if !exists {
+		return nil, fmt.Errorf("%w: %s", ErrNZBNotFound, id)
+	}
+	if generation != "" {
+		if _, err := adoptOrRequireNZBGeneration(nzb, generation); err != nil {
+			return nil, err
+		}
+	}
+
+	failure := &ClearedFailure{
+		Failed:      nzb.IsBad || nzb.Status == NZBStatusFailed,
+		FailMessage: nzb.FailMessage,
+	}
+	for i := range nzb.Files {
+		if nzb.Files[i].IsDeleted {
+			failure.Files = append(failure.Files, ClearedFile{Name: nzb.Files[i].Name, InternalPath: nzb.Files[i].InternalPath})
+			nzb.Files[i].IsDeleted = false
+		}
+	}
+	if !failure.Failed && len(failure.Files) == 0 {
+		return nil, nil
+	}
+	if err := requireStreamableContent(nzb); err != nil {
+		return nil, err
+	}
+	if dryRun {
+		return failure, nil
+	}
+
+	nzb.IsBad = false
+	nzb.FailMessage = ""
+	if nzb.Status == NZBStatusFailed {
+		nzb.Status = NZBStatusCompleted
+	}
+	return failure, s.writeNZBLocked(nzb)
 }

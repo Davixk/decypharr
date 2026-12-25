@@ -4,7 +4,9 @@ import (
 	"errors"
 	"fmt"
 
+	debridTypes "github.com/sirrobot01/decypharr/pkg/debrid/types"
 	"github.com/sirrobot01/decypharr/pkg/storage"
+	"github.com/sirrobot01/decypharr/pkg/usenet"
 )
 
 // Clearing the Bad flag, by explicit operator request.
@@ -32,6 +34,10 @@ import (
 // destructive-eligible on a verdict whose premise was just withdrawn. With no
 // record the next sweep probes the entry fresh, against the provider. It never
 // calls a provider itself, never touches placements, and never calls an arr.
+//
+// A usenet entry's verdict also lives in its NZB metadata, per file, and the
+// read path refuses those files whatever the entry says. So a listed usenet
+// entry has that state cleared too, and it counts as bad on that state alone.
 
 // MaxClearBadBatch bounds one request.
 const MaxClearBadBatch = 5000
@@ -58,8 +64,11 @@ type ClearBadResult struct {
 	MainBad     *bool  `json:"main_bad,omitempty"`
 	QueueBad    *bool  `json:"queue_bad,omitempty"`
 	HealthReset bool   `json:"health_reset,omitempty"`
-	Action      string `json:"action"`
-	Error       string `json:"error,omitempty"`
+	// Usenet is the failure state in the entry's NZB metadata that was cleared,
+	// or would be on a dry run. It lists every file mark.
+	Usenet *usenet.ClearedFailure `json:"usenet,omitempty"`
+	Action string                 `json:"action"`
+	Error  string                 `json:"error,omitempty"`
 }
 
 // ClearBadReport summarises one request.
@@ -145,9 +154,28 @@ func (m *Manager) clearBadOne(hash string, dryRun bool) ClearBadResult {
 			result.Name = queued.Name
 		}
 	}
-	if !(main != nil && main.Bad) && !(queued != nil && queued.Bad) {
+	// The NZB goes first: if it cannot be cleared the entry stays Bad, rather
+	// than looking healthy while every read is still refused.
+	missingNZB := false
+	nzbEntry := main
+	if nzbEntry == nil {
+		nzbEntry = queued
+	}
+	if nzbEntry.IsNZB() && m.usenet != nil {
+		failure, err := m.usenet.ClearFailure(hash, nzbEntry.NZBGeneration, dryRun)
+		if missingNZB = errors.Is(err, usenet.ErrNZBNotFound); err != nil && !missingNZB {
+			result.Action, result.Error = ClearBadError, fmt.Sprintf("clear NZB failure state: %v", err)
+			return result
+		}
+		result.Usenet = failure
+	}
+
+	if !(main != nil && main.Bad) && !(queued != nil && queued.Bad) && result.Usenet == nil {
 		result.Action = ClearBadNotBad
 		return result
+	}
+	if missingNZB {
+		result.Error = "the NZB metadata is missing, so there is no usenet failure state to clear and the entry still cannot be read"
 	}
 	if dryRun {
 		result.Action = ClearBadWouldClear
@@ -159,6 +187,13 @@ func (m *Manager) clearBadOne(hash string, dryRun bool) ClearBadResult {
 			return false, nil
 		}
 		entry.Bad = false
+		// A usenet read failure also stamps a finished download as errored. Left
+		// behind without Bad, that reads as a failed download to retry.
+		if entry.IsNZB() && entry.IsComplete && entry.State == storage.EntryStateError {
+			entry.State = storage.EntryStatePausedUP
+			entry.Status = debridTypes.TorrentStatusDownloaded
+			entry.LastError = ""
+		}
 		return true, nil
 	}
 	if main != nil && main.Bad {
@@ -186,6 +221,7 @@ func (m *Manager) clearBadOne(hash string, dryRun bool) ClearBadResult {
 	}
 	result.Action = ClearBadCleared
 	m.logger.Info().Str("infohash", hash).Str("name", result.Name).Str("folder", result.Folder).
+		Interface("usenet", result.Usenet).
 		Msg("Cleared Bad by operator request; the next sweep re-probes the entry")
 	return result
 }

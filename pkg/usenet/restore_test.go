@@ -172,3 +172,60 @@ func TestRestoreCompletedRefusals(t *testing.T) {
 		})
 	}
 }
+
+// An operator clear withdraws every file mark at once, durable and in memory,
+// and keeps everything needed to stream.
+func TestClearFailureWithdrawsEveryMark(t *testing.T) {
+	store := newTestNZBStorage(t)
+	const id = "clear-failure"
+	mustAddNZB(t, store, multiFileNZB(id, "S01E01.mkv", "S01E02.mkv", "S01E03.mkv"))
+	u := newTestUsenet(store)
+	for _, name := range []string{"S01E01.mkv", "S01E03.mkv"} {
+		_ = u.recordPermanentArticleFailure(id, name, errors.New("430 no such article"))
+	}
+	before, err := store.GetNZB(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	dry, err := u.ClearFailure(id, before.Generation, true)
+	if err != nil || dry == nil || len(dry.Files) != 2 || !dry.Failed {
+		t.Fatalf("dry run = %+v, %v; want two marked files", dry, err)
+	}
+	if after, _ := store.GetNZB(id); !after.IsBad || !after.Files[0].IsDeleted || !after.Files[2].IsDeleted {
+		t.Fatal("a dry run changed the metadata")
+	}
+	if u.IsFilePermanentlyFailed(id, "S01E01.mkv") == nil {
+		t.Fatal("a dry run dropped the in-memory failure")
+	}
+
+	if _, err := u.ClearFailure(id, "some-other-generation", false); !errors.Is(err, ErrStaleNZBGeneration) {
+		t.Fatalf("stale generation error = %v, want ErrStaleNZBGeneration", err)
+	}
+
+	if _, err := u.ClearFailure(id, before.Generation, false); err != nil {
+		t.Fatalf("ClearFailure: %v", err)
+	}
+	after, err := store.GetNZB(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after.IsBad || after.Status != NZBStatusCompleted || after.FailMessage != "" {
+		t.Errorf("NZB still failed: bad=%t status=%q message=%q", after.IsBad, after.Status, after.FailMessage)
+	}
+	for i, f := range after.Files {
+		if f.IsDeleted || len(f.Segments) != len(before.Files[i].Segments) || f.Size != before.Files[i].Size {
+			t.Errorf("file %q after clear = %+v", f.Name, f)
+		}
+		if err := u.IsFilePermanentlyFailed(id, f.Name); err != nil {
+			t.Errorf("file %q is still refused: %v", f.Name, err)
+		}
+	}
+
+	if again, err := u.ClearFailure(id, before.Generation, false); again != nil || err != nil {
+		t.Errorf("clearing a healthy NZB = %+v, %v; want nothing", again, err)
+	}
+	if _, err := u.ClearFailure("no-such-nzb", "", false); !errors.Is(err, ErrNZBNotFound) {
+		t.Errorf("missing NZB error = %v, want ErrNZBNotFound", err)
+	}
+}
