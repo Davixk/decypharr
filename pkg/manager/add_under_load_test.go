@@ -4,15 +4,16 @@ import (
 	"context"
 	"fmt"
 	"net/http"
-	"net/http/httptest"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"errors"
 
 	"github.com/sirrobot01/decypharr/internal/config"
+	"github.com/sirrobot01/decypharr/internal/logger"
 	"github.com/sirrobot01/decypharr/internal/request"
 	"github.com/sirrobot01/decypharr/pkg/arr"
 	debridTypes "github.com/sirrobot01/decypharr/pkg/debrid/types"
@@ -117,7 +118,7 @@ func newLoadFixtureWithCeiling(t *testing.T, ceiling time.Duration) (*Manager, *
 func newLoadFixtureOpts(t *testing.T, ceiling, serverDelay time.Duration) (*Manager, *loadDebridClient) {
 	t.Helper()
 
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	transport := servePipes(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// Instant by default: measured against the live account, RealDebrid
 		// refuses an add in ~0.15s — it is not slow, and every second the add
 		// path spends is ours.
@@ -126,14 +127,13 @@ func newLoadFixtureOpts(t *testing.T, ceiling, serverDelay time.Duration) (*Mana
 		}
 		w.WriteHeader(http.StatusTooManyRequests)
 	}))
-	t.Cleanup(server.Close)
 
 	client := &loadDebridClient{
 		fakeDebridClient: fakeDebridClient{
 			cfg:      config.Debrid{Name: "loadrd", Provider: "realdebrid"},
 			recorder: &fallbackCallRecorder{},
 		},
-		baseURL: server.URL,
+		baseURL: "http://provider.invalid",
 	}
 
 	// The manager fixture is built FIRST because it establishes the config path;
@@ -142,6 +142,7 @@ func newLoadFixtureOpts(t *testing.T, ceiling, serverDelay time.Duration) (*Mana
 	m := newSyncRefusalManager(t, &client.fakeDebridClient)
 
 	client.http = request.New(
+		request.WithTransport(transport),
 		// Arrivals must outrun the bucket, which is the whole condition.
 		request.WithRateLimiter(ratelimit.New(10, ratelimit.Per(time.Second))),
 		request.WithRateWaitCeiling(ceiling),
@@ -233,54 +234,66 @@ func TestAddStaysResponsiveUnderSustainedArrivalPressure(t *testing.T) {
 // doing, and resolution continues in the background. The window here is set
 // SHORTER than the provider can possibly answer, so this exercises the
 // background path specifically rather than happening to be fast.
+//
+// It runs on virtual time, which moves only while every goroutine waits. So the
+// measured time is what the handler chose to wait for, whatever the machine is
+// doing, and the crowd costs nothing on that clock unless the add queues behind it.
 func TestAddAnswersWithinTheSyncWindowUnderLoad(t *testing.T) {
 	originalWindow := addSyncWindow
 	addSyncWindow = 50 * time.Millisecond
 	t.Cleanup(func() { addSyncWindow = originalWindow })
 
-	// The ceiling must exceed the window, or the resolver answers first and this
-	// test proves nothing — the negative control caught exactly that.
-	m, _ := newLoadFixtureOpts(t, 2*time.Second, 400*time.Millisecond)
+	// The shared log file starts a goroutine for the life of the process on its
+	// first write. Write once here, or that goroutine lands inside the bubble.
+	config.SetConfigPath(t.TempDir())
+	log := logger.Default()
+	log.Log().Msg("starting the log writer")
 
-	stop := make(chan struct{})
-	var wg sync.WaitGroup
-	for i := range loadReproConcurrency {
-		wg.Add(1)
-		go func(n int) {
-			defer wg.Done()
-			for seq := 0; ; seq++ {
-				select {
-				case <-stop:
-					return
-				default:
+	synctest.Test(t, func(t *testing.T) {
+		// Runs last: an abandoned token wait sleeps on until its turn comes, and a
+		// bubble may not end before its goroutines do. Virtual, so it costs nothing.
+		t.Cleanup(func() { time.Sleep(time.Hour) })
+
+		// Both the provider and the token ceiling must outlast the window, or the
+		// resolver answers first and this test proves nothing — the negative
+		// control caught exactly that.
+		m, client := newLoadFixtureOpts(t, 2*time.Second, 400*time.Millisecond)
+
+		stop := make(chan struct{})
+		var wg sync.WaitGroup
+		for i := range loadReproConcurrency {
+			wg.Go(func() {
+				for seq := 0; ; seq++ {
+					select {
+					case <-stop:
+						return
+					default:
+					}
+					_ = m.AddNewTorrent(context.Background(), loadRequest(fmt.Sprintf("%040x", 500000+i*100000+seq)))
 				}
-				_ = m.AddNewTorrent(context.Background(), loadRequest(fmt.Sprintf("%040x", 500000+n*100000+seq)))
-			}
-		}(i)
-	}
-	t.Cleanup(func() { close(stop); wg.Wait() })
+			})
+		}
+		t.Cleanup(func() { close(stop); wg.Wait() })
 
-	time.Sleep(1500 * time.Millisecond)
+		time.Sleep(1500 * time.Millisecond)
+		if client.calls.Load() < loadReproConcurrency {
+			t.Fatalf("only %d provider calls so far; there is no load to answer under", client.calls.Load())
+		}
 
-	start := time.Now()
-	err := m.AddNewTorrent(context.Background(), loadRequest("00000000000000000000000000000000cafebabe"))
-	elapsed := time.Since(start)
+		start := time.Now()
+		err := m.AddNewTorrent(context.Background(), loadRequest("00000000000000000000000000000000cafebabe"))
+		elapsed := time.Since(start)
 
-	// Accepted, because no verdict arrived inside the window.
-	if err != nil {
-		t.Fatalf("the add was refused (%v) despite no provider answering within the window; a verdict we did "+
-			"not receive is not a verdict about the release", err)
-	}
-	if limit := 3 * addSyncWindow; elapsed >= limit {
-		t.Fatalf("the add took %v, at or beyond %v. The handler is still waiting on the provider walk, which "+
-			"is the shape that took the write path down three times", elapsed, limit)
-	}
-	// And it is well inside the token ceiling, which is the number the old code
-	// was bounded by and the *arr was still timing out against.
-	if elapsed >= 2*time.Second {
-		t.Fatalf("the add took %v, at or beyond the %v token ceiling; the window is not what is bounding it",
-			elapsed, 2*time.Second)
-	}
+		// Accepted, because no verdict arrived inside the window.
+		if err != nil {
+			t.Fatalf("the add was refused (%v) despite no provider answering within the window; a verdict we did "+
+				"not receive is not a verdict about the release", err)
+		}
+		if elapsed != addSyncWindow {
+			t.Fatalf("the add took %v, want exactly the %v window. The handler is still waiting on the provider walk, "+
+				"which is the shape that took the write path down three times", elapsed, addSyncWindow)
+		}
+	})
 }
 
 // 🛑 A REFUSAL AFTER ACKNOWLEDGEMENT LEAVES A FAILED ROW, NEVER A VANISHED ONE.

@@ -5,11 +5,14 @@ import (
 	"context"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/sirrobot01/decypharr/internal/config"
@@ -227,37 +230,92 @@ func TestStreamHTTPURLStallReturnsSentinel(t *testing.T) {
 // A slow-but-progressing upstream (one byte every 40ms, whole transfer far
 // longer than the 200ms idle deadline) must complete intact. Integration-level
 // proof that a healthy slow read on the hot path is never killed.
+//
+// It runs on virtual time, which moves only while every goroutine waits, so a
+// busy machine cannot stretch the gap between two bytes past the deadline.
 func TestStreamHTTPURLSlowButAliveCompletes(t *testing.T) {
-	source := []byte(strings.Repeat("A", 20))
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Length", strconv.Itoa(len(source)))
-		w.WriteHeader(http.StatusOK)
-		flusher, _ := w.(http.Flusher)
-		for i := 0; i < len(source); i++ {
-			select {
-			case <-r.Context().Done():
-				return
-			case <-time.After(40 * time.Millisecond):
+	synctest.Test(t, func(t *testing.T) {
+		const idle, gap = 200 * time.Millisecond, 40 * time.Millisecond
+		source := []byte(strings.Repeat("A", 20))
+		transport := servePipes(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Length", strconv.Itoa(len(source)))
+			w.WriteHeader(http.StatusOK)
+			for i := range source {
+				select {
+				case <-r.Context().Done():
+					return
+				case <-time.After(gap):
+				}
+				_, _ = w.Write(source[i : i+1])
+				w.(http.Flusher).Flush()
 			}
-			_, _ = w.Write(source[i : i+1])
-			if flusher != nil {
-				flusher.Flush()
-			}
-		}
-	}))
-	t.Cleanup(server.Close)
+		}))
 
-	m := &Manager{streamClient: server.Client(), config: &config.Config{DebridReadTimeout: "200ms"}}
-	file := &storage.File{Name: "video.mkv", Size: int64(len(source))}
-	var body bytes.Buffer
-	err := m.streamHTTPURL(context.Background(), server.URL, "slow-provider", file, file.Name, 0, int64(len(source))-1, false, &body, nil)
-	if err != nil {
-		t.Fatalf("slow-but-alive stream failed: %v (want success)", err)
-	}
-	if body.String() != string(source) {
-		t.Fatalf("body = %q, want %q", body.String(), source)
+		m := &Manager{streamClient: &http.Client{Transport: transport}, config: &config.Config{DebridReadTimeout: idle.String()}}
+		file := &storage.File{Name: "video.mkv", Size: int64(len(source))}
+		var body bytes.Buffer
+		start := time.Now()
+		err := m.streamHTTPURL(context.Background(), "http://upstream.invalid", "slow-provider", file, file.Name, 0, int64(len(source))-1, false, &body, nil)
+		if err != nil {
+			t.Fatalf("slow-but-alive stream failed: %v (want success)", err)
+		}
+		if body.String() != string(source) {
+			t.Fatalf("body = %q, want %q", body.String(), source)
+		}
+		// Exact, and four times the deadline: only the bytes kept it alive.
+		if took, want := time.Since(start), gap*time.Duration(len(source)); took != want {
+			t.Fatalf("the stream took %s of virtual time, want %s", took, want)
+		}
+	})
+}
+
+// servePipes serves handler over in-memory connections and returns a transport
+// that dials it. A goroutine blocked on a socket stops a synctest bubble's clock;
+// one blocked on a pipe does not.
+func servePipes(t *testing.T, handler http.Handler) *http.Transport {
+	t.Helper()
+	listener := &pipeListener{conns: make(chan net.Conn), closed: make(chan struct{})}
+	server := &http.Server{Handler: handler}
+	go func() { _ = server.Serve(listener) }()
+	transport := &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+		client, upstream := net.Pipe()
+		select {
+		case listener.conns <- upstream:
+			return client, nil
+		case <-listener.closed:
+			return nil, net.ErrClosed
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}}
+	t.Cleanup(func() {
+		transport.CloseIdleConnections()
+		_ = server.Close()
+	})
+	return transport
+}
+
+type pipeListener struct {
+	conns  chan net.Conn
+	closed chan struct{}
+	once   sync.Once
+}
+
+func (l *pipeListener) Accept() (net.Conn, error) {
+	select {
+	case conn := <-l.conns:
+		return conn, nil
+	case <-l.closed:
+		return nil, net.ErrClosed
 	}
 }
+
+func (l *pipeListener) Close() error {
+	l.once.Do(func() { close(l.closed) })
+	return nil
+}
+
+func (l *pipeListener) Addr() net.Addr { return &net.UnixAddr{Name: "pipe"} }
 
 // With the deadline disabled ("off"), an upstream that idles well past any short
 // timeout before delivering must still complete (pure passthrough).
