@@ -99,6 +99,16 @@ func (p *NZBParser) Parse(ctx context.Context, filename string, content []byte) 
 		Title:    raw.Metadata["title"],
 		Password: raw.Metadata["password"],
 	}
+	if !utils.IsUsableName(nzb.Name) {
+		// No source (filename, meta Name/title) yielded a usable name. Fall back
+		// to the unique, filesystem-safe NZB ID so the derived DownloadPath()
+		// cannot collapse onto the category directory.
+		p.logger.Warn().
+			Str("nzb_id", nzb.ID).
+			Str("filename", filename).
+			Msg("NZB has no usable name; substituting the NZB ID to keep the download path unique")
+		nzb.Name = nzb.ID
+	}
 	// Group files by base Name and type
 	recording, probes := p.recordProbes()
 	fileGroups, probeFailures := recording.groupFiles(ctx, raw.Files)
@@ -494,13 +504,20 @@ func (p *NZBParser) processMediaFile(group *FileGroup, password string) *storage
 }
 
 func determineNZBName(filename string, meta map[string]string) string {
-	// Prefer filename if it exists
-	if filename != "" {
-		filename = strings.TrimSuffix(filename, filepath.Ext(filename))
-	} else if name := meta["Name"]; name != "" {
-		filename = name
-	} else if title := meta["title"]; title != "" {
-		filename = title
+	// Try each name source in priority order and return the first that survives
+	// invalid-char removal as a usable (non-collapsing) path component. A source
+	// that cleans to nothing — ".nzb", "???.nzb", "***.nzb", "" — must NOT
+	// shadow a usable meta fallback: an empty name makes DownloadPath() collapse
+	// onto the category SavePath, which the deletion path would then wipe. When
+	// no source is usable the caller substitutes the unique NZB ID.
+	for _, candidate := range []string{
+		strings.TrimSuffix(filename, filepath.Ext(filename)),
+		meta["Name"],
+		meta["title"],
+	} {
+		if cleaned := utils.RemoveInvalidChars(candidate); utils.IsUsableName(cleaned) {
+			return cleaned
+		}
 	}
-	return utils.RemoveInvalidChars(filename)
+	return ""
 }
