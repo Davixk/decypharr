@@ -224,11 +224,11 @@ func (pm *Premiumize) UpdateAndReturnTorrent(t *types.Torrent) (*types.Torrent, 
 	}
 	if t.Status == types.TorrentStatusDownloading || t.Status == types.TorrentStatusQueued {
 		if !t.DownloadUncached {
-			return t, fmt.Errorf("torrent: %s not cached", t.Name)
+			return t, fmt.Errorf("torrent: %s: %w", t.Name, customerror.TorrentNotCachedError)
 		}
 		return t, nil
 	}
-	return t, fmt.Errorf("torrent: %s has error status: %s", t.Name, t.Status)
+	return t, fmt.Errorf("torrent: %s has error status: %s: %w", t.Name, t.Status, customerror.TorrentFailedError)
 }
 
 func (pm *Premiumize) GetTorrent(torrentID string) (*types.Torrent, error) {

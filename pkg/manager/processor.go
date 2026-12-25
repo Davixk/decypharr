@@ -710,6 +710,17 @@ func (m *Manager) processQueuedTorrent(entry *storage.Entry) {
 	}
 
 	dbT, err := client.CheckStatus(debridTorrent)
+	if err != nil && !isProviderVerdict(err) {
+		// The check failed, not the torrent. A 429, a 5xx or a timeout used to
+		// fail a download the provider was still working on. The next tick asks
+		// again.
+		m.logger.Warn().Err(err).
+			Str("debrid", entry.ActiveProvider).
+			Str("infohash", entry.InfoHash).
+			Str("name", entry.Name).
+			Msg("Status check failed; keeping the download and asking again on the next tick")
+		return
+	}
 	if err != nil {
 		// THE PROVIDER DROPPED A TRANSFER IT HAD ALREADY ACCEPTED.
 		//
@@ -764,6 +775,12 @@ func (m *Manager) processQueuedTorrent(entry *storage.Entry) {
 		actionEntry := *entry
 		go m.processAction(&actionEntry)
 	}
+}
+
+// isProviderVerdict reports whether a failed status check carries the provider's
+// answer about the torrent: it failed, is not cached, or is not there.
+func isProviderVerdict(err error) bool {
+	return customerror.IsTerminalTorrentError(err) || errors.Is(err, customerror.TorrentNotFoundError)
 }
 
 func (m *Manager) processAction(entry *storage.Entry) {
@@ -1154,6 +1171,30 @@ func (m *Manager) SendToDebrid(ctx context.Context, importRequest *ImportRequest
 			cleanupID := dbt.Id
 			if torrent != nil && torrent.Id != "" {
 				cleanupID = torrent.Id
+			}
+			// The provider accepted the torrent and only the question about it
+			// failed. Deleting it would throw away an accepted add, and trying
+			// the next provider would download it twice. The entry tracks it and
+			// the queue poll finds its real state.
+			//
+			// A full slot list is the exception. It is an answer, and the hold
+			// machinery owns it: it submits again once a slot frees, so a copy
+			// kept here would become a duplicate on RealDebrid.
+			if !isProviderVerdict(err) && !errors.Is(err, customerror.TooManyActiveDownloadsError) {
+				_logger.Warn().Err(err).
+					Str("Provider", providerName).
+					Str("Hash", debridTorrent.InfoHash).
+					Str("id", cleanupID).
+					Msg("Status check failed after the provider accepted the torrent; keeping it")
+				if torrent == nil {
+					torrent = dbt
+				}
+				torrent.Id = cleanupID
+				torrent.Debrid = providerName
+				torrent.InfoHash = debridTorrent.InfoHash
+				torrent.Status = debridTypes.TorrentStatusDownloading
+				torrent.DownloadUncached = downloadUncached
+				return torrent, nil
 			}
 			errs = append(errs, errors.Join(
 				providerStageError(providerName, "status check", err),

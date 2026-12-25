@@ -26,6 +26,32 @@ var TorrentNotFoundError = &Error{
 	Code:       "torrent_not_found",
 }
 
+// TorrentNotCachedError means the provider holds no cached copy and the add was
+// not allowed to start an uncached download.
+var TorrentNotCachedError = &Error{
+	statusCode: 404,
+	err:        errors.New("torrent not cached"),
+	Code:       "torrent_not_cached",
+}
+
+// TorrentFailedError means the provider answered that the torrent itself is in
+// an error state, or can never be used (no file passes the filter).
+//
+// It judges ONE provider transfer, not the content. It must stay outside
+// IsContentPermanentlyGone, which feeds destructive verdicts: hence 422, not 410.
+var TorrentFailedError = (&Error{
+	statusCode: 422,
+	err:        errors.New("torrent failed on provider"),
+	Code:       "torrent_failed",
+}).Permanent()
+
+// IsTerminalTorrentError reports whether err is the provider's own answer about
+// a torrent. Every other error (a 429, a 5xx, a timeout, a dropped connection)
+// says that the QUESTION failed, so an accepted torrent must be kept.
+func IsTerminalTorrentError(err error) bool {
+	return errors.Is(err, TorrentNotCachedError) || errors.Is(err, TorrentFailedError)
+}
+
 var TooManyActiveDownloadsError = (&Error{
 	statusCode: 509,
 	err:        errors.New("too many active downloads"),

@@ -3,6 +3,7 @@ package manager
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"testing"
@@ -11,6 +12,7 @@ import (
 	"github.com/puzpuzpuz/xsync/v4"
 	"github.com/rs/zerolog"
 	"github.com/sirrobot01/decypharr/internal/config"
+	"github.com/sirrobot01/decypharr/internal/customerror"
 	"github.com/sirrobot01/decypharr/internal/utils"
 	"github.com/sirrobot01/decypharr/pkg/arr"
 	"github.com/sirrobot01/decypharr/pkg/debrid/account"
@@ -332,7 +334,7 @@ func TestSendToDebridCleansStatusFailureWithReturnedID(t *testing.T) {
 	primary := &fakeDebridClient{
 		cfg: config.Debrid{Name: "primary", DownloadUncached: boolPointer(true), Priority: 1},
 		checkFn: func(*debridTypes.Torrent) (*debridTypes.Torrent, error) {
-			return &debridTypes.Torrent{Id: "status-id"}, errors.New("status failed")
+			return &debridTypes.Torrent{Id: "status-id"}, fmt.Errorf("status failed: %w", customerror.TorrentFailedError)
 		},
 	}
 	backup := &fakeDebridClient{cfg: config.Debrid{Name: "backup", DownloadUncached: boolPointer(true), Priority: 2}}

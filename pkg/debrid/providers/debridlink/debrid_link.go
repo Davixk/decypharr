@@ -227,6 +227,9 @@ func (dl *DebridLink) UpdateTorrent(t *types.Torrent) error {
 		return err
 	}
 
+	if resp.StatusCode == http.StatusNotFound {
+		return customerror.TorrentNotFoundError
+	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return fmt.Errorf("debridlink API error: Status: %d", resp.StatusCode)
 	}
@@ -234,12 +237,12 @@ func (dl *DebridLink) UpdateTorrent(t *types.Torrent) error {
 		return fmt.Errorf("error getting torrent")
 	}
 	if res.Value == nil {
-		return fmt.Errorf("torrent not found")
+		return customerror.TorrentNotFoundError
 	}
 	dt := *res.Value
 
 	if len(dt) == 0 {
-		return fmt.Errorf("torrent not found")
+		return customerror.TorrentNotFoundError
 	}
 	data := dt[0]
 	status := types.TorrentStatusDownloading
@@ -376,14 +379,14 @@ func (dl *DebridLink) CheckStatus(torrent *types.Torrent) (*types.Torrent, error
 		switch torrent.Status {
 		case types.TorrentStatusDownloading:
 			if !torrent.DownloadUncached {
-				return torrent, fmt.Errorf("torrent: %s not cached", torrent.Name)
+				return torrent, fmt.Errorf("torrent: %s: %w", torrent.Name, customerror.TorrentNotCachedError)
 			}
 			return torrent, nil
 		case types.TorrentStatusDownloaded:
 			dl.logger.Info().Msgf("Torrent: %s downloaded", torrent.Name)
 			return torrent, nil
 		default:
-			return torrent, fmt.Errorf("torrent: %s has error", torrent.Name)
+			return torrent, fmt.Errorf("torrent: %s has error: %w", torrent.Name, customerror.TorrentFailedError)
 		}
 	}
 }
