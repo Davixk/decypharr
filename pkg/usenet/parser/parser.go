@@ -102,6 +102,11 @@ func (p *NZBParser) Parse(ctx context.Context, filename string, content []byte) 
 	// Group files by base Name and type
 	recording, probes := p.recordProbes()
 	fileGroups, probeFailures := recording.groupFiles(ctx, raw.Files)
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		// The probes stopped halfway, so the groups are neither complete nor
+		// evidence of anything.
+		return nil, nil, ctxErr
+	}
 
 	if len(fileGroups) == 0 {
 		// Every candidate file was dropped. If probes failed on the network this
@@ -120,6 +125,9 @@ func (p *NZBParser) Parse(ctx context.Context, filename string, content []byte) 
 
 	err = p.probeContentAvailability(ctx, fileGroups, p.source.Stat)
 	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, nil, ctxErr
+		}
 		return nil, fileGroups, err
 	}
 
@@ -186,6 +194,13 @@ func (p *NZBParser) Process(ctx context.Context, nzb *storage.NZB, groups map[st
 	}()
 
 	files, groupErr := p.processFileGroups(ctx, groups, nzb.Password)
+	if ctxErr := ctx.Err(); ctxErr != nil && len(files) == 0 {
+		// Cancellation (shutdown) or an expired processing deadline is a
+		// workflow interruption, not a verdict about the NZB's content. The
+		// errors it causes must never pass for one: during the 2026-07-19
+		// incident that terminally error-parked 1,891 perfectly good entries.
+		return nil, ctxErr
+	}
 	if groupErr != nil {
 		return nil, groupErr
 	}
