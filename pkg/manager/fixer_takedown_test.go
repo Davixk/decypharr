@@ -232,30 +232,127 @@ func TestTakedownCondemnsOnlyWhenEveryOtherProviderRefused(t *testing.T) {
 		{name: "503 and closed", others: map[string]error{"b": outage, "c": nil}, closed: []string{"c"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			f := newTakedownFixture(t, tc.closed)
-			for _, name := range slices.Sorted(maps.Keys(tc.others)) {
-				f.add(name, func() error { return tc.others[name] })
-				if slices.Contains(tc.absent, name) {
-					f.m.clients.Delete(name)
-				}
-			}
-			f.read(t)
-			f.requireCondemned(t, tc.condemned)
-			for _, name := range tc.closed {
-				if got := f.submits[name]; got != 0 {
-					t.Errorf("closed debrid %s received %d magnets", name, got)
-				}
-			}
-
-			if !tc.condemned && tc.closed == nil && tc.absent == nil {
-				// The question stayed open, so the next read asks again.
-				for name := range tc.others {
-					tc.others[name] = notCached
+			inBubble(t, func(t *testing.T) {
+				f := newTakedownFixture(t, tc.closed)
+				for _, name := range slices.Sorted(maps.Keys(tc.others)) {
+					f.add(name, func() error { return tc.others[name] })
+					if slices.Contains(tc.absent, name) {
+						f.m.clients.Delete(name)
+					}
 				}
 				f.read(t)
-				f.requireCondemned(t, true)
-			}
+				f.requireCondemned(t, tc.condemned)
+				for _, name := range tc.closed {
+					if got := f.submits[name]; got != 0 {
+						t.Errorf("closed debrid %s received %d magnets", name, got)
+					}
+				}
+
+				if !tc.condemned && tc.closed == nil && tc.absent == nil {
+					// The question stayed open, so a read asks again once the
+					// debrids have rested. Until then their last word stands.
+					for name := range tc.others {
+						tc.others[name] = notCached
+					}
+					f.read(t)
+					f.requireCondemned(t, false)
+					time.Sleep(reaskBackoffMin)
+					f.read(t)
+					f.requireCondemned(t, true)
+				}
+			})
 		})
+	}
+}
+
+// 🔴 A HELD ENTRY IS NOT A REQUEST STORM. Every read of it wants an answer from the
+// undecided debrid; only one per window may ask, and the window doubles to 6h.
+func TestHeldTakedownAsksEachDebridOncePerWindow(t *testing.T) {
+	inBubble(t, func(t *testing.T) {
+		f := newTakedownFixture(t, nil)
+		f.add("b", func() error { return errors.New("503") })
+		f.add("c", func() error { return customerror.NewProviderRefusal(errors.New("not cached")) })
+
+		asks := 0
+		readAsks := func(want int) {
+			t.Helper()
+			asks += want
+			f.read(t)
+			f.requireCondemned(t, false)
+			if b, c := f.submits["b"], f.submits["c"]; b != asks || c != asks {
+				t.Fatalf("debrids asked %d and %d times, want %d", b, c, asks)
+			}
+		}
+		readAsks(1)
+		for _, window := range []time.Duration{
+			10 * time.Minute, 20 * time.Minute, 40 * time.Minute, 80 * time.Minute,
+			160 * time.Minute, 320 * time.Minute, 6 * time.Hour, 6 * time.Hour,
+		} {
+			for range 5 {
+				readAsks(0)
+				time.Sleep((window - time.Second) / 5)
+			}
+			readAsks(0)
+			time.Sleep(time.Second + time.Millisecond)
+			readAsks(1)
+		}
+
+		// Another entry has its own window, and a sweep's repair does not wait.
+		other := persistLifecycleEntry(t, f.m, lifecycleEntry(strings.Repeat("e", 40), "a", "a-other"))
+		if err := f.m.ReacquireEntryElsewhere(context.Background(), other, []string{"a"}); err == nil || errors.Is(err, link.ErrRefusedEverywhere) {
+			t.Errorf("ReacquireEntryElsewhere = %v, want an open question", err)
+		}
+		if err := f.m.ReinsertEntry(context.Background(), f.entry(t)); err == nil {
+			t.Error("ReinsertEntry succeeded")
+		}
+		if got := f.submits["b"]; got != asks+2 {
+			t.Errorf("b was asked %d times, want %d", got, asks+2)
+		}
+
+		// Left alone long enough, the entry starts over.
+		time.Sleep(2*reaskBackoffMax + time.Minute)
+		f.read(t)
+		before := f.submits["b"]
+		time.Sleep(reaskBackoffMin)
+		f.read(t)
+		if got := f.submits["b"]; got != before+1 {
+			t.Errorf("b was asked %d times in the first window after a long rest, want 1", got-before)
+		}
+	})
+}
+
+// A debrid that refused has answered, so its refusal stands while it rests: the
+// last file of a taken-down release concludes without asking again.
+func TestRestingDebridsRefusalStands(t *testing.T) {
+	f := newTakedownFixture(t, nil)
+	f.add("b", func() error { return customerror.NewProviderRefusal(errors.New("not cached")) })
+	entry := f.entry(t)
+	file := *entry.Files["Movie.mkv"]
+	file.Name = "Extra.mkv"
+	entry.Files["Extra.mkv"] = &file
+	entry.Providers["a"].Files["Extra.mkv"] = &storage.ProviderFile{Id: "extra", Link: "https://example.invalid/extra"}
+	if err := f.m.storage.AddOrUpdate(entry); err != nil {
+		t.Fatal(err)
+	}
+	f.read(t) // both files
+	f.requireCondemned(t, true)
+	if got := f.submits["b"]; got != 1 {
+		t.Errorf("b was asked %d times, want 1", got)
+	}
+}
+
+// A resting debrid that comes to hold the content serves it at once: activating a
+// copy asks nothing.
+func TestRestingDebridStillServesACopy(t *testing.T) {
+	f := newTakedownFixture(t, nil)
+	f.add("b", func() error { return errors.New("503") })
+	f.read(t)
+	f.hold(t, "b", debridTypes.TorrentStatusDownloaded)
+	if err := f.m.ReacquireEntryElsewhere(context.Background(), f.entry(t), []string{"a"}); err != nil {
+		t.Errorf("ReacquireEntryElsewhere = %v, want the copy activated", err)
+	}
+	if got := f.entry(t).ActiveProvider; got != "b" || f.submits["b"] != 1 {
+		t.Errorf("active on %q after %d asks, want b after 1", got, f.submits["b"])
 	}
 }
 

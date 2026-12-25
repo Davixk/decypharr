@@ -41,6 +41,9 @@ type Fixer struct {
 	inFlightRepairs    *xsync.Map[string, *FixerRequest] // infohash -> repair request
 	providerOrder      []string                          // Order of providers to try (from config)
 	maxReinsertRetries int
+
+	// reasks spaces out what a held takedown asks each debrid.
+	reasks reaskBackoff
 }
 
 // FixerRequest tracks an ongoing repair operation
@@ -82,6 +85,56 @@ var errRepairInProgress = errors.New("a repair is still in progress")
 // repairWaitLimit bounds how long a caller waits on someone else's repair.
 const repairWaitLimit = 5 * time.Minute
 
+// How long a debrid rests between two asks about the same taken-down entry: the
+// first wait, doubled by every further ask, up to the last.
+const (
+	reaskBackoffMin = 10 * time.Minute
+	reaskBackoffMax = 6 * time.Hour
+)
+
+// reaskBackoff keeps a held takedown from turning into a request storm. The entry
+// stays in the library while a debrid owes an answer, so every read of it wants to
+// ask again, and an ask is a magnet submission.
+//
+// It is in memory only: a restart costs one extra ask. The zero value is ready.
+type reaskBackoff struct {
+	mu   sync.Mutex
+	asks map[string]reask // failureMarkerKey -> the last ask
+}
+
+type reask struct {
+	until   time.Time
+	wait    time.Duration
+	refused bool // it answered, with a definitive refusal
+}
+
+// resting reports whether provider was asked about infohash too recently to be
+// asked again, and whether it definitively refused.
+func (b *reaskBackoff) resting(infohash, provider string) (resting, refused bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	last, ok := b.asks[failureMarkerKey(infohash, provider)]
+	return ok && time.Now().Before(last.until), last.refused
+}
+
+// asked records an ask that did not re-acquire the entry.
+func (b *reaskBackoff) asked(infohash, provider string, refused bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	now := time.Now()
+	for key, last := range b.asks {
+		if now.Sub(last.until) > reaskBackoffMax {
+			delete(b.asks, key) // nobody reads it any more
+		}
+	}
+	if b.asks == nil {
+		b.asks = make(map[string]reask)
+	}
+	key := failureMarkerKey(infohash, provider)
+	wait := min(max(2*b.asks[key].wait, reaskBackoffMin), reaskBackoffMax)
+	b.asks[key] = reask{until: now.Add(wait), wait: wait, refused: refused}
+}
+
 // NewFixer creates a new Fixer instance
 func NewFixer(manager *Manager) *Fixer {
 	// GetReader debrid order from config
@@ -106,6 +159,10 @@ func NewFixer(manager *Manager) *Fixer {
 // 2. If fails, cascade through other debrids in config order
 // 3. Skip debrids where torrent already exists (unless they're also broken)
 // 4. Mark as completely failed if all debrids fail
+//
+// skip names the debrids that took the content down. Reads repeat such a repair,
+// so it leaves out a debrid that is still resting from the last ask and lets its
+// last answer stand. A completed copy there costs no request and is always tried.
 func (f *Fixer) FixTorrent(ctx context.Context, entry *storage.Entry, skip ...string) (*FixResult, error) {
 	if entry == nil {
 		return nil, fmt.Errorf("entry is nil")
@@ -172,8 +229,14 @@ func (f *Fixer) FixTorrent(ctx context.Context, entry *storage.Entry, skip ...st
 	attemptOrder := f.buildAttemptOrder(entry, skip)
 
 	refused := make(map[string]bool)
+	var resting []string
 	defer func() {
 		if req.result != nil && !req.result.Success {
+			if len(skip) > 0 {
+				for _, name := range req.AttemptedDebrids {
+					f.reasks.asked(entry.InfoHash, name, refused[name])
+				}
+			}
 			for _, name := range attemptOrder {
 				if !refused[name] && !f.IsFailedToReinsert(entry.InfoHash, name) {
 					req.result.Undecided = append(req.result.Undecided, name)
@@ -202,6 +265,13 @@ func (f *Fixer) FixTorrent(ctx context.Context, entry *storage.Entry, skip ...st
 		// Check if entry has been marked as failed to re-insert
 		if f.IsFailedToReinsert(entry.InfoHash, debridName) {
 			continue
+		}
+		if len(skip) > 0 && !activatableCopy(entry, debridName) {
+			if rests, saidNo := f.reasks.resting(entry.InfoHash, debridName); rests {
+				refused[debridName] = saidNo
+				resting = append(resting, debridName)
+				continue
+			}
 		}
 
 		select {
@@ -317,6 +387,9 @@ func (f *Fixer) FixTorrent(ctx context.Context, entry *storage.Entry, skip ...st
 			Success:       false,
 			Error:         fmt.Errorf("no debrid was available to re-insert %s", entry.InfoHash),
 			AttemptsCount: 0,
+		}
+		if len(resting) > 0 {
+			result.Error = fmt.Errorf("%w (asked recently, resting: %s)", result.Error, strings.Join(resting, ", "))
 		}
 		req.result = result
 		return result, result.Error
