@@ -1,6 +1,7 @@
 package account
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"io"
@@ -300,5 +301,67 @@ func TestOnlyAllDebridRetries503OnDownloadAccounts(t *testing.T) {
 				t.Fatalf("requests = %d, want %d", got, want)
 			}
 		})
+	}
+}
+
+func TestSyncReenablesAnAccountALinkErrorDisabled(t *testing.T) {
+	m := newTestManager("primary", "secondary")
+	primary, _ := m.GetAccount("primary")
+	secondary, _ := m.GetAccount("secondary")
+	m.Disable(primary)
+	m.Disable(secondary)
+
+	m.Sync(func(acc *Account) error {
+		if acc.Token == "secondary" {
+			return errors.New("temporary failure")
+		}
+		return nil
+	})
+
+	if primary.Disabled.Load() {
+		t.Error("an account that syncs again stayed disabled until a restart")
+	}
+	if !secondary.Disabled.Load() {
+		t.Error("an account whose sync failed was re-enabled")
+	}
+	if got := m.Current(); got != primary {
+		t.Errorf("Current() = %v, want the recovered account", got)
+	}
+}
+
+func TestSyncKeepsAnExpiredAccountDisabled(t *testing.T) {
+	m := newTestManager("only")
+	acc, _ := m.GetAccount("only")
+
+	for range 2 {
+		m.Sync(func(acc *Account) error {
+			acc.Expiration = time.Now().Add(-time.Hour)
+			return nil
+		})
+		if !acc.Disabled.Load() {
+			t.Fatal("an expired account was left enabled")
+		}
+	}
+}
+
+func TestNoActiveAccountWarningIsThrottled(t *testing.T) {
+	var logs bytes.Buffer
+	m := newTestManager("only")
+	m.logger = zerolog.New(&logs)
+	acc, _ := m.GetAccount("only")
+	m.Disable(acc)
+
+	for range 10 {
+		_ = m.Current()
+	}
+	if got := strings.Count(logs.String(), "No active accounts"); got != 1 {
+		t.Fatalf("logged the same warning %d times, want 1", got)
+	}
+
+	// A recovery ends the outage, so the next one is reported again.
+	m.Sync(func(*Account) error { return nil })
+	m.Disable(acc)
+	if got := strings.Count(logs.String(), "No active accounts"); got != 2 {
+		t.Fatalf("warnings after a second outage = %d, want 2", got)
 	}
 }
