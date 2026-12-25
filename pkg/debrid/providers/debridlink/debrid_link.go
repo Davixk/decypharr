@@ -566,6 +566,10 @@ func (dl *DebridLink) getTorrents(page, perPage int) ([]*types.Torrent, error) {
 		return torrents, fmt.Errorf("debridlink API error: Status: %d", resp.StatusCode)
 	}
 
+	// Not an empty list: a reply without one says nothing about the account.
+	if !res.Success || res.Value == nil {
+		return torrents, fmt.Errorf("debridlink API error: the torrent listing has no value")
+	}
 	data := *res.Value
 
 	if len(data) == 0 {

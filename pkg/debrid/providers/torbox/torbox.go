@@ -397,7 +397,10 @@ func (tb *Torbox) loadDownloadPresent(ctx context.Context) error {
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 			return fmt.Errorf("torbox API error: Status: %d", resp.StatusCode)
 		}
-		if res.Data == nil || len(*res.Data) == 0 {
+		if !res.Success || res.Data == nil {
+			return fmt.Errorf("torbox API error: %v", res.Error)
+		}
+		if len(*res.Data) == 0 {
 			break
 		}
 		for _, t := range *res.Data {
@@ -591,7 +594,9 @@ func (tb *Torbox) GetTorrents() ([]*types.Torrent, error) {
 	for {
 		torrents, err := tb.getTorrents(offset)
 		if err != nil {
-			break
+			// Return the error, never the partial list. The refresh removes
+			// the placement of every entry that a listing leaves out.
+			return nil, fmt.Errorf("listing torbox torrents at offset %d: %w", offset, err)
 		}
 		if len(torrents) == 0 {
 			break
