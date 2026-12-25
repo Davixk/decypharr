@@ -98,7 +98,7 @@ func TestCheckEnumeratesWholeLibraryViaManaged(t *testing.T) {
 	}
 
 	// CHECK enumeration with no destructive action: whole library via managed.
-	cands, err := r.enumerateCandidates(context.Background(), r.cfg(), repairActions{})
+	cands, _, err := r.enumerateCandidates(context.Background(), r.cfg(), repairActions{})
 	if err != nil {
 		t.Fatalf("enumerateCandidates: %v", err)
 	}
