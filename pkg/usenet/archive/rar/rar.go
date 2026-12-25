@@ -58,6 +58,8 @@ const (
 	file4HighSize    = 0x0100
 	file4Unicode     = 0x0200
 	file4Salt        = 0x0400
+	end4CRC          = 0x0002
+	end4VolNumber    = 0x0008
 	method4Store     = 0x30
 	// Some RAR4 writers mark stored data with method 0x81; it streams as is.
 	method4Raw = 0x81
@@ -80,16 +82,19 @@ var (
 // volume is what one volume's headers say.
 type volume struct {
 	v5 bool
-	// num is the RAR volume number. RAR4 keeps it after the data, which is
-	// not read, so there it is the index in vols.
-	num   int
-	parts []part
+	// num is the RAR volume number. RAR4 keeps it in the end record, and not
+	// always. Without it numbered is false and num is the index in vols.
+	num      int
+	numbered bool
+	parts    []part
 }
 
 // part is a file header and the data that follows it in one volume.
 type part struct {
 	path   string
 	off, n int64
+	// cut is how much of the data runs past the end of the volume.
+	cut int64
 	// size is the unpacked size, or -1 when the packed size gives it.
 	size                                  int64
 	before, after, dir, stored, encrypted bool
@@ -108,8 +113,8 @@ type lister struct {
 }
 
 // List returns the files in the RAR archive held by r, whose volumes are vols
-// laid end to end. Parts are ordered by the volume number in the RAR5
-// headers, and by the order of vols for RAR4.
+// laid end to end. Parts are ordered by volume number. A RAR4 set that does not
+// number all its volumes is taken in the order of vols.
 //
 // For a regular release, where one file runs through equal-sized volumes,
 // only the first, second and last volumes and a few samples are read; the
@@ -181,7 +186,7 @@ func (l *lister) parse(vs []*volume, idx []int) error {
 				vs[i], err = l.volume5(&c)
 			case string(sig[:len(sig4)]) == sig4:
 				vs[i], err = l.volume4(&c)
-				if err == nil {
+				if err == nil && !vs[i].numbered {
 					vs[i].num = i
 				}
 			default:
@@ -255,18 +260,32 @@ func (l *lister) infer(vs []*volume) bool {
 
 func merge(vs []*volume) ([]archive.Entry, error) {
 	order := make([]int, len(vs))
+	numbered := true
 	for i, v := range vs {
 		if v.v5 != vs[0].v5 {
 			return nil, fmt.Errorf("rar: volumes mix RAR4 and RAR5: %w", archive.ErrFormat)
 		}
 		order[i] = i
+		numbered = numbered && (v.v5 || v.numbered)
+	}
+	if !numbered {
+		for i, v := range vs {
+			v.num = i
+		}
 	}
 	slices.SortStableFunc(order, func(a, b int) int {
 		return cmp.Compare(vs[a].num, vs[b].num)
 	})
 
 	var entries []archive.Entry
+	// The last part of each entry and the number of its volume.
+	type end struct {
+		part
+		num int
+	}
+	var ends []end
 	open := map[string]int{}
+	headless := map[string]bool{}
 	for _, i := range order {
 		for _, p := range vs[i].parts {
 			if p.dir {
@@ -276,11 +295,22 @@ func merge(vs []*volume) ([]archive.Entry, error) {
 			if p.before {
 				// A continuation without its first part cannot be streamed.
 				if j, ok := open[p.path]; ok {
+					// With a hole in the set, all data after it would move up.
+					if vs[i].num != ends[j].num+1 {
+						return nil, fmt.Errorf("rar: %q runs from volume %d to %d: %w", p.path, ends[j].num, vs[i].num, archive.ErrFormat)
+					}
 					entries[j].Ranges = append(entries[j].Ranges, rg)
+					ends[j] = end{p, vs[i].num}
+				} else {
+					headless[p.path] = true
 				}
 				continue
 			}
+			if headless[p.path] {
+				return nil, fmt.Errorf("rar: %q goes on before it starts, the volumes are out of order: %w", p.path, archive.ErrFormat)
+			}
 			open[p.path] = len(entries)
+			ends = append(ends, end{p, vs[i].num})
 			entries = append(entries, archive.Entry{
 				Path:      p.path,
 				Size:      p.size,
@@ -296,6 +326,16 @@ func merge(vs []*volume) ([]archive.Entry, error) {
 			e.Size = 0
 			for _, rg := range e.Ranges {
 				e.Size += rg.Length
+			}
+		} else if e.Stored && !ends[i].after {
+			// The end of the file is here, so bytes that lack are a hole before
+			// it. This catches sets without volume numbers.
+			have := ends[i].cut
+			for _, rg := range e.Ranges {
+				have += rg.Length
+			}
+			if have < e.Size {
+				return nil, fmt.Errorf("rar: %q lacks %d bytes before its end, a volume is missing or short: %w", e.Path, e.Size-have, archive.ErrFormat)
 			}
 		}
 	}
@@ -415,6 +455,7 @@ func (l *lister) volume5(c *cursor) (*volume, error) {
 				path:   strings.ToValidUTF8(string(name), "�"),
 				off:    c.base + end,
 				n:      n,
+				cut:    int64(min(data, math.MaxInt64)) - n,
 				size:   int64(size),
 				before: flags&flag5SplitBefore != 0,
 				after:  flags&flag5SplitAfter != 0,
@@ -472,6 +513,19 @@ func (l *lister) volume5(c *cursor) (*volume, error) {
 
 func (l *lister) volume4(c *cursor) (*volume, error) {
 	v := &volume{}
+	err := l.headers4(c, v)
+	// Past a file that continues in the next volume, only the volume number is
+	// of interest. Damage there does not matter, unlike a failed read.
+	if n := len(v.parts); n > 0 && v.parts[n-1].after && (errors.Is(err, archive.ErrFormat) || errors.Is(err, archive.ErrPassword)) {
+		err = nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return v, nil
+}
+
+func (l *lister) headers4(c *cursor, v *volume) error {
 	// With encrypted headers every header after the main one is an 8-byte
 	// salt and the header, AES-CBC encrypted and padded to the block size.
 	var encrypted bool
@@ -481,39 +535,39 @@ func (l *lister) volume4(c *cursor) (*volume, error) {
 		if !encrypted {
 			b, err := c.bytes(pos, 7)
 			if err != nil {
-				return nil, err
+				return err
 			}
 			hsize := int(le.Uint16(b[5:]))
 			if hsize < 7 {
-				return nil, errFormat
+				return errFormat
 			}
 			if h, err = c.bytes(pos, hsize); err != nil {
-				return nil, err
+				return err
 			}
 			end = pos + int64(hsize)
 		} else {
 			b, err := c.bytes(pos, salt4Size+crypto.BlockSize)
 			if err != nil {
-				return nil, err
+				return err
 			}
 			aes := l.derive3([salt4Size]byte(b))
 			first := slices.Clone(b[salt4Size:])
 			if err := crypto.DecryptBlock(first, aes.Key, aes.IV); err != nil {
-				return nil, err
+				return err
 			}
 			hsize := int(le.Uint16(first[5:]))
 			padded := (hsize + crypto.BlockSize - 1) &^ (crypto.BlockSize - 1)
 			// A wrong key decrypts to a random size.
 			if hsize < 7 || pos+salt4Size+int64(padded) > c.size {
-				return nil, archive.ErrPassword
+				return archive.ErrPassword
 			}
 			b, err = c.bytes(pos+salt4Size, padded)
 			if err != nil {
-				return nil, err
+				return err
 			}
 			h = slices.Clone(b)
 			if err := crypto.DecryptBlock(h, aes.Key, aes.IV); err != nil {
-				return nil, err
+				return err
 			}
 			h = h[:hsize]
 			end = pos + salt4Size + int64(padded)
@@ -522,25 +576,32 @@ func (l *lister) volume4(c *cursor) (*volume, error) {
 		var data uint64
 		if flags&flag4LongBlock != 0 {
 			if hsize < 11 {
-				return nil, errFormat
+				return errFormat
 			}
 			data = uint64(le.Uint32(h[7:]))
 		}
 
 		if (encrypted || typ == head4Main || typ == head4File) && uint16(crc32.ChecksumIEEE(h[2:])) != le.Uint16(h) {
 			if encrypted {
-				return nil, archive.ErrPassword
+				return archive.ErrPassword
 			}
-			return nil, fmt.Errorf("header CRC mismatch at %d: %w", pos, archive.ErrFormat)
+			return fmt.Errorf("header CRC mismatch at %d: %w", pos, archive.ErrFormat)
 		}
 
 		switch typ {
 		case head4End:
-			return v, nil
+			at := 7
+			if flags&end4CRC != 0 {
+				at += 4
+			}
+			if flags&end4VolNumber != 0 && hsize >= at+2 {
+				v.num, v.numbered = int(le.Uint16(h[at:])), true
+			}
+			return nil
 		case head4Main:
 			if flags&main4Password != 0 {
 				if l.password == "" {
-					return nil, fmt.Errorf("headers are encrypted: %w", archive.ErrPassword)
+					return fmt.Errorf("headers are encrypted: %w", archive.ErrPassword)
 				}
 				encrypted = true
 			}
@@ -552,7 +613,7 @@ func (l *lister) volume4(c *cursor) (*volume, error) {
 				nameAt = 40
 			}
 			if hsize < nameAt {
-				return nil, errFormat
+				return errFormat
 			}
 			size := uint64(le.Uint32(h[11:]))
 			if nameAt == 40 {
@@ -561,7 +622,7 @@ func (l *lister) volume4(c *cursor) (*volume, error) {
 			}
 			nameLen := int(le.Uint16(h[26:]))
 			if nameAt+nameLen > hsize || size > math.MaxInt64 {
-				return nil, errFormat
+				return errFormat
 			}
 			raw := h[nameAt : nameAt+nameLen]
 			name := string(raw)
@@ -573,6 +634,7 @@ func (l *lister) volume4(c *cursor) (*volume, error) {
 				path:      strings.ReplaceAll(strings.ToValidUTF8(name, "�"), `\`, "/"),
 				off:       c.base + end,
 				n:         int64(min(data, uint64(c.size-end))),
+				cut:       int64(min(data, math.MaxInt64)) - int64(min(data, uint64(c.size-end))),
 				size:      int64(size),
 				before:    flags&file4SplitBefore != 0,
 				after:     flags&file4SplitAfter != 0,
@@ -591,16 +653,13 @@ func (l *lister) volume4(c *cursor) (*volume, error) {
 				p.aes = &aes
 			}
 			v.parts = append(v.parts, p)
-			if p.after {
-				return v, nil
-			}
 		}
 		if data > uint64(c.size-end) {
 			break
 		}
 		pos = end + int64(data)
 	}
-	return v, nil
+	return nil
 }
 
 // unicodeName decodes a RAR4 Unicode file name: the ASCII name, then a
