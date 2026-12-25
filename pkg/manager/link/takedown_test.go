@@ -288,6 +288,44 @@ func TestTakedownReacquiredOnAnotherDebridIsNotCondemned(t *testing.T) {
 	}
 }
 
+// TestTakedownWithACancelledReacquireIsNotCondemned: a cancelled ask of the other
+// debrids is not a "no" from them. The next read, with a live context, asks again.
+func TestTakedownWithACancelledReacquireIsNotCondemned(t *testing.T) {
+	entry := takedownEntry(strings.Repeat("9", 40), "Movie.mkv")
+	client := &countingClient{err: customerror.NewContentTakedownError(nil)}
+	withPrune(t, true)
+	withTakedownThreshold(t, 1)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	pruned := atomic.Int32{}
+	svc := newLinkServiceWith(t, client, nil,
+		func(ctx context.Context, _ *storage.Entry) error {
+			cancel()
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			return fmt.Errorf("no other debrid has it")
+		},
+		func(*storage.Entry) error { return nil },
+		func(*storage.Entry) error { pruned.Add(1); return nil },
+	)
+	svc.resolveCeiling = nil // no ceiling: the resolution runs on the reader's context
+
+	if _, err := svc.GetLink(ctx, entry, "Movie.mkv"); !customerror.IsContentTakedown(err) {
+		t.Fatalf("GetLink error = %v, want the provider's real cause", err)
+	}
+	if entry.Bad || pruned.Load() != 0 {
+		t.Fatalf("a cancelled ask condemned the entry: bad=%t pruned=%d", entry.Bad, pruned.Load())
+	}
+
+	if _, err := svc.GetLink(context.Background(), entry, "Movie.mkv"); err == nil {
+		t.Fatal("a taken-down file resolved successfully")
+	}
+	if !entry.Bad || pruned.Load() != 1 {
+		t.Fatalf("the ask that was answered did not condemn: bad=%t pruned=%d", entry.Bad, pruned.Load())
+	}
+}
+
 // TestTakedownThresholdDemandsCorroboration covers the knob: an operator who
 // distrusts a provider's classification can require more than one refusal.
 func TestTakedownThresholdDemandsCorroboration(t *testing.T) {
