@@ -235,6 +235,9 @@ func (sr *StreamingReader) readAtPlain(ctx context.Context, p []byte, off int64)
 // progressive performance degradation on large files.
 func (sr *StreamingReader) readFromCache(ctx context.Context, p []byte, off int64, startSeg, endSeg int) (int, error) {
 	totalRead := 0
+	// filled is the absolute offset this read has delivered through. Segments
+	// must cover disjoint, ascending ranges; see the overlap check below.
+	filled := off
 
 	for segIdx := startSeg; segIdx <= endSeg; segIdx++ {
 		// Wait for segment to be ready
@@ -251,6 +254,14 @@ func (sr *StreamingReader) readFromCache(ctx context.Context, p []byte, off int6
 
 		if readStart >= readEnd {
 			continue
+		}
+
+		if readStart < filled {
+			// Two segments claim the same bytes. Their copies would land on top
+			// of each other in p while totalRead counted both, so the read would
+			// report more bytes than p can hold. computeOffsets rejects such
+			// tables up front; anything reaching here is a bug.
+			return totalRead, fmt.Errorf("segment %d starts at %d, behind delivered offset %d", segIdx, readStart, filled)
 		}
 
 		outOffset := readStart - off
@@ -284,6 +295,7 @@ func (sr *StreamingReader) readFromCache(ctx context.Context, p []byte, off int6
 			return totalRead, fmt.Errorf("segment %d holds %d of %d bytes mapped at offset %d: %w",
 				segIdx, n, copyLen, readStart, io.ErrUnexpectedEOF)
 		}
+		filled = readEnd
 	}
 
 	return totalRead, nil
