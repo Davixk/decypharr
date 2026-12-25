@@ -21,7 +21,9 @@ var (
 	sampleRegex = regexp.MustCompile(sampleMatch)
 )
 
-func isSample(path string) bool {
+// IsSample reports whether the file is named like a sample, a trailer or an
+// extra.
+func IsSample(path string) bool {
 	filename := filepath.Base(path)
 	if strings.HasSuffix(strings.ToLower(filename), "sample.mkv") {
 		return true
@@ -31,7 +33,7 @@ func isSample(path string) bool {
 
 func (c *Config) IsFileAllowed(filename string, filesize int64) error {
 	// Skip samples if configured
-	if !c.AllowSamples && isSample(filename) {
+	if !c.AllowSamples && IsSample(filename) {
 		// Skip sample files
 		return ErrFileIsSample
 	}
