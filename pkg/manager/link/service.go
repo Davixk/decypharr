@@ -113,8 +113,9 @@ func BadMarker(fn func(entry *storage.Entry) error) EntryBadMarker {
 type EntryLinkPersister func(entry *storage.Entry, provider, filename string) error
 
 // ErrRefusedEverywhere is the re-acquire hook's one verdict: no debrid is left
-// that has not definitively refused the content. Any other error means at least
-// one of them was never heard, and the entry must be left alone.
+// that could take the content and has not definitively refused it. Any other
+// error means at least one of them was never heard, and the entry must be left
+// alone.
 var ErrRefusedEverywhere = errors.New("every debrid refused this content")
 
 // EntryReacquirer re-inserts an entry on providers OTHER than those in refusedBy,
@@ -594,9 +595,9 @@ func (s *Service) handleTakedown(ctx context.Context, err error, entry *storage.
 		return s.fetchAndValidate(ctx, entry, filename, attempt+1)
 	}
 	if !errors.Is(reacquireErr, ErrRefusedEverywhere) {
-		// 🛑 UNREACHABLE IS NOT "NO". An outage, a timeout, a closed debrid or a
-		// cancelled ask leaves the question open: this read fails, nothing is
-		// condemned, and the next read asks again.
+		// 🛑 UNREACHABLE IS NOT "NO". An outage, a timeout or a cancelled ask
+		// leaves the question open: this read fails, nothing is condemned, and a
+		// later read asks again.
 		s.logger.Warn().Err(reacquireErr).
 			Str("infohash", entry.InfoHash).
 			Str("name", entry.Name).

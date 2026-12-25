@@ -975,7 +975,8 @@ func (m *Manager) ReinsertEntry(ctx context.Context, entry *storage.Entry) error
 //
 // Only link.ErrRefusedEverywhere lets the caller condemn. It means no debrid is
 // left that could still serve the content: each one answered with a definitive
-// refusal, or there is no other. Every other error is an ask without an answer.
+// refusal, or cannot take it (closed to new placements, no completed copy), or
+// there is no other. Every other error is an ask without an answer.
 func (m *Manager) ReacquireEntryElsewhere(ctx context.Context, entry *storage.Entry, refusedBy []string) error {
 	if m.fixer == nil {
 		return fmt.Errorf("fixer not initialized")

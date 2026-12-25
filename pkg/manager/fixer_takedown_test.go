@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"maps"
 	"net/http"
+	"net/http/httptest"
 	"slices"
 	"strings"
 	"testing"
@@ -222,11 +223,13 @@ func TestTakedownCondemnsOnlyWhenEveryOtherProviderRefused(t *testing.T) {
 		{name: "refusal and 503", others: map[string]error{"b": notCached, "c": outage}},
 		{name: "timeout and refusal", others: map[string]error{"b": timeout, "c": notCached}},
 		{name: "rate limit and refusal", others: map[string]error{"b": customerror.RateLimitedError, "c": notCached}},
-		{name: "refusal and closed", others: map[string]error{"b": notCached, "c": notCached}, closed: []string{"c"}},
 		{name: "refusal and absent", others: map[string]error{"b": notCached, "c": notCached}, absent: []string{"c"}},
 		{name: "two refusals", others: map[string]error{"b": notCached, "c": notCached}, condemned: true},
 		{name: "gone and refusal", others: map[string]error{"b": gone, "c": notCached}, condemned: true},
 		{name: "no other debrid", condemned: true},
+		{name: "refusal and closed", others: map[string]error{"b": notCached, "c": nil}, closed: []string{"c"}, condemned: true},
+		{name: "only a closed debrid", others: map[string]error{"b": nil}, closed: []string{"b"}, condemned: true},
+		{name: "503 and closed", others: map[string]error{"b": outage, "c": nil}, closed: []string{"c"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newTakedownFixture(t, tc.closed)
@@ -238,6 +241,11 @@ func TestTakedownCondemnsOnlyWhenEveryOtherProviderRefused(t *testing.T) {
 			}
 			f.read(t)
 			f.requireCondemned(t, tc.condemned)
+			for _, name := range tc.closed {
+				if got := f.submits[name]; got != 0 {
+					t.Errorf("closed debrid %s received %d magnets", name, got)
+				}
+			}
 
 			if !tc.condemned && tc.closed == nil && tc.absent == nil {
 				// The question stayed open, so the next read asks again.
@@ -246,6 +254,53 @@ func TestTakedownCondemnsOnlyWhenEveryOtherProviderRefused(t *testing.T) {
 				}
 				f.read(t)
 				f.requireCondemned(t, true)
+			}
+		})
+	}
+}
+
+// A closed debrid that already holds the content serves it: the copy is activated
+// with no new placement. Until that copy is known to be unusable the entry lives.
+func TestTakedownActivatesTheCopyOnAClosedDebrid(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		status    debridTypes.TorrentStatus
+		linkErr   error
+		absent    bool
+		serves    bool
+		condemned bool
+	}{
+		{name: "downloaded copy", status: debridTypes.TorrentStatusDownloaded, serves: true},
+		{name: "copy is taken down too", status: debridTypes.TorrentStatusDownloaded, linkErr: customerror.NewContentTakedownError(nil), condemned: true},
+		{name: "copy still downloading", status: debridTypes.TorrentStatusDownloading, condemned: true},
+		{name: "client never started", status: debridTypes.TorrentStatusDownloaded, absent: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newTakedownFixture(t, []string{"c"})
+			f.add("b", func() error { return customerror.NewProviderRefusal(errors.New("not cached")) })
+			f.add("c", func() error { return nil })
+			f.linkErr["c"] = tc.linkErr
+			cdn := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+			t.Cleanup(cdn.Close)
+			f.cdn = cdn.URL
+			f.hold(t, "c", tc.status)
+			if tc.absent {
+				f.m.clients.Delete("c")
+			}
+
+			entry := f.entry(t)
+			for name := range entry.Files {
+				got, err := f.m.linkService.GetLink(context.Background(), entry, name)
+				if served := err == nil && !got.Empty(); served != tc.serves {
+					t.Errorf("GetLink = (%+v, %v), want served = %t", got, err, tc.serves)
+				}
+			}
+			f.requireCondemned(t, tc.condemned)
+			if active := f.entry(t).ActiveProvider; tc.serves && active != "c" {
+				t.Errorf("active provider = %q, want the closed debrid's copy", active)
+			}
+			if got := f.submits["c"]; got != 0 {
+				t.Errorf("closed debrid received %d magnets", got)
 			}
 		})
 	}
@@ -280,11 +335,14 @@ func TestTakedownOnEveryDebridConcludes(t *testing.T) {
 }
 
 // takedownFixture is one entry active on debrid "a" behind the production link
-// service and fixer. Every debrid answers 451 when asked for a link.
+// service and fixer. Every debrid answers 451 when asked for a link, unless
+// linkErr says otherwise.
 type takedownFixture struct {
 	m       *Manager
 	hash    string
 	submits map[string]int
+	linkErr map[string]error
+	cdn     string // where a served link points
 	pruned  int
 }
 
@@ -301,7 +359,7 @@ func newTakedownFixture(t *testing.T, closed []string) *takedownFixture {
 	cfg.Repair.Prune, cfg.DebridTakedownThreshold = true, 1
 	t.Cleanup(func() { cfg.Repair.Prune, cfg.DebridTakedownThreshold = prune, threshold })
 
-	f := &takedownFixture{m: m, hash: strings.Repeat("f", 40), submits: map[string]int{}}
+	f := &takedownFixture{m: m, hash: strings.Repeat("f", 40), submits: map[string]int{}, linkErr: map[string]error{}}
 	m.fixer.providerOrder = nil
 	f.add("a", func() error { return errors.New("already took it down") })
 	persistLifecycleEntry(t, m, lifecycleEntry(f.hash, "a", "a-old"))
@@ -325,18 +383,39 @@ func (f *takedownFixture) add(name string, submitErr func() error) {
 			return completedRemote(f.hash, name, name+"-new"), nil
 		},
 		getLink: func(string, *debridTypes.File) (debridTypes.DownloadLink, error) {
+			if err, ok := f.linkErr[name]; ok && err == nil {
+				return debridTypes.DownloadLink{Debrid: name, Token: "token", Filename: "file.mkv", Link: f.cdn, DownloadLink: f.cdn}, nil
+			}
 			return debridTypes.DownloadLink{}, customerror.NewContentTakedownError(nil)
 		},
 	})
 }
 
-// read opens the entry's file the way the mount does.
-func (f *takedownFixture) read(t *testing.T) {
+// hold gives the entry a second placement, on a provider it is not active on.
+func (f *takedownFixture) hold(t *testing.T, provider string, status debridTypes.TorrentStatus) {
+	t.Helper()
+	entry := f.entry(t)
+	placement := *entry.Providers[entry.ActiveProvider]
+	placement.Provider, placement.ID, placement.Status = provider, provider+"-held", status
+	entry.Providers[provider] = &placement
+	if err := f.m.storage.AddOrUpdate(entry); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func (f *takedownFixture) entry(t *testing.T) *storage.Entry {
 	t.Helper()
 	entry, err := f.m.storage.Get(f.hash)
 	if err != nil {
 		t.Fatal(err)
 	}
+	return entry
+}
+
+// read opens the entry's file the way the mount does.
+func (f *takedownFixture) read(t *testing.T) {
+	t.Helper()
+	entry := f.entry(t)
 	for name := range entry.Files {
 		if _, err := f.m.linkService.GetLink(context.Background(), entry, name); !customerror.IsContentTakedown(err) {
 			t.Fatalf("GetLink = %v, want the takedown", err)
@@ -346,10 +425,7 @@ func (f *takedownFixture) read(t *testing.T) {
 
 func (f *takedownFixture) requireCondemned(t *testing.T, want bool) {
 	t.Helper()
-	entry, err := f.m.storage.Get(f.hash)
-	if err != nil {
-		t.Fatal(err)
-	}
+	entry := f.entry(t)
 	if got := f.pruned == 1; entry.Bad != want || got != want || f.pruned > 1 {
 		t.Fatalf("bad = %t, pruned = %d; want condemned = %t", entry.Bad, f.pruned, want)
 	}

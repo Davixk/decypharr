@@ -66,9 +66,10 @@ type FixResult struct {
 	NewDebrid     string
 	Error         error
 	AttemptsCount int
-	// AllRefused: every provider this repair was not told to skip has
-	// definitively refused the content, in this run or an earlier one. One that
-	// was closed, unreachable, throttled or undecided makes it false.
+	// AllRefused: every provider this repair could use has definitively refused
+	// the content, in this run or an earlier one. One that was unreachable,
+	// throttled or undecided makes it false. A provider closed to new placements
+	// can only be used through a completed copy it already holds.
 	AllRefused bool
 }
 
@@ -171,8 +172,8 @@ func (f *Fixer) FixTorrent(ctx context.Context, entry *storage.Entry, skip ...st
 	refused := make(map[string]bool)
 	defer func() {
 		if req.result != nil && !req.result.Success {
-			req.result.AllRefused = !slices.ContainsFunc(f.providerOrder, func(name string) bool {
-				return !slices.Contains(skip, name) && !refused[name] && !f.IsFailedToReinsert(entry.InfoHash, name)
+			req.result.AllRefused = !slices.ContainsFunc(attemptOrder, func(name string) bool {
+				return !refused[name] && !f.IsFailedToReinsert(entry.InfoHash, name)
 			})
 		}
 	}()
