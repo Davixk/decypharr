@@ -302,7 +302,11 @@ func (s *Storage) ClearRepairRuns() error {
 //	                  entries that served an EMPTY directory over WebDAV — the
 //	                  serve path already answering 410 Gone for every child —
 //	                  recorded `unknown` with file_count 1 and sat un-actioned.
-const RepairProbeVersion = 2
+//	3               — usenet: only a typed content-missing answer from the NNTP
+//	                  layer condemns a file. A read that came up empty or short
+//	                  without one is inconclusive; version 2 called it a missing
+//	                  article, and PRUNE / ARR-DELETE acted on it.
+const RepairProbeVersion = 3
 
 // HealthStatus is the rolled-up state of an entry as seen by the repair system.
 type HealthStatus string

@@ -1658,7 +1658,9 @@ func torrentProbeFile(placementFile *storage.ProviderFile, file *storage.File) *
 //	bytes transferred            -> healthy
 //	definitive dead-content      -> broken
 //	zero bytes without an error  -> broken (a "successful" empty body is the
-//	                                exact shape of the bug this exists to catch)
+//	                                exact shape of the bug this exists to catch).
+//	                                Usenet never gets here: CheckFileReadable
+//	                                reports an empty read as indeterminate
 //	anything else (transport,    -> unknown; NEVER healthy, and never actionable
 //	timeout, cancellation, auth)
 func (r *Repair) verifyPayload(ctx context.Context, res fileResult, kind string, read func(context.Context) (int64, error)) fileResult {

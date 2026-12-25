@@ -903,7 +903,8 @@ func (u *Usenet) CheckFileAvailability(ctx context.Context, file *storage.NZBFil
 //
 // A failed read is returned as a *ReadProbeError that wraps the reader's error,
 // so the caller can classify it: a definitive content-missing verdict means
-// dead, anything else means indeterminate.
+// dead, anything else means indeterminate. Only a typed error from the NNTP layer
+// is such a verdict; a read that comes up empty or short is not one.
 func (u *Usenet) CheckFileReadable(ctx context.Context, nzoID, filename string, window int64, points int) (int64, error) {
 	if window <= 0 {
 		window = readableProbeBytes
@@ -987,17 +988,29 @@ func (u *Usenet) probeReadable(ctx context.Context, readerAt probeReader, filena
 		if readErr != nil && !errors.Is(readErr, io.EOF) {
 			return total, failure
 		}
-		if n <= 0 {
-			// A read that "succeeds" with no bytes is the exact shape of a dead
-			// region: the segment map promises data the article cannot deliver.
-			failure.Err = customerror.NewArticleNotFoundError(
-				fmt.Errorf("file %q decoded to zero bytes at offset %d", filename, off))
+		if int64(n) < window {
+			// Every window lies inside the size the reader itself reported, so a
+			// short or empty one means our size, our reader or the transport is
+			// wrong. No provider said the articles are gone: a missing article
+			// arrives as a typed error above. It used to be reported as
+			// article-not-found, which deletes.
+			if readErr == nil {
+				readErr = io.ErrNoProgress
+			}
+			failure.Err = fmt.Errorf("%w for %q: reader delivered fewer bytes than its own size promises: %v",
+				ErrAvailabilityIndeterminate, filename, readErr)
+			u.logger.Warn().
+				Err(readErr).
+				Str("file", filename).
+				Int64("offset", off).
+				Int64("window", window).
+				Int("read", n).
+				Int64("reader_size", size).
+				Int64("segment_bytes", segmentBytes).
+				Msg("Read probe came up short without a provider verdict; reporting indeterminate")
 			return total, failure
 		}
 		total += int64(n)
-	}
-	if total <= 0 {
-		return 0, customerror.NewArticleNotFoundError(fmt.Errorf("file %q decoded to zero bytes", filename))
 	}
 	return total, nil
 }
