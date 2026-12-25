@@ -134,7 +134,7 @@ func (p *NZBParser) Parse(ctx context.Context, filename string, content []byte) 
 		}
 		return nil, nil, fmt.Errorf("no valid file groups found in NZB")
 	}
-	if outage := probes.outage(); outage != nil {
+	if outage := cmp.Or(probes.outage(), probeFailures.unread); outage != nil {
 		// Some posted file could not be identified. It may be a volume of one of
 		// the groups, or the content itself, so the groups are not known to be
 		// complete. Going on would import a wrong file or blame the release.

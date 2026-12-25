@@ -43,6 +43,7 @@ const (
 	file5CRC         = 0x04
 	file5SizeUnknown = 0x08
 	extra5Crypt      = 0x01
+	extra5Redirect   = 0x05
 	crypt5PswCheck   = 0x01
 	end5NextVolume   = 0x01
 
@@ -500,7 +501,15 @@ func (l *lister) volume5(c *cursor) (*volume, error) {
 				if e.bad {
 					return nil, errFormat
 				}
-				if rec.uvarint() != extra5Crypt {
+				switch rec.uvarint() {
+				case extra5Crypt:
+				case extra5Redirect:
+					// A link to another file, or a copy of one, declares the
+					// size of its target but has no data. Like a directory, it
+					// holds nothing to stream.
+					p.dir = p.dir || n == 0
+					continue
+				default:
 					continue
 				}
 				ver, cflags := rec.uvarint(), rec.uvarint()

@@ -29,11 +29,11 @@ var ErrArticlesUnavailable = errors.New("articles missing on provider")
 var ErrProbeInfrastructure = errors.New("availability probe failed: provider connectivity problem")
 
 // classifyProbeError wraps a segment-probe failure in the sentinel matching
-// its verdict: a genuine provider article-not-found answer (430/423) becomes
-// ErrArticlesUnavailable, everything else (infrastructure and unknown errors)
-// becomes ErrProbeInfrastructure.
+// its verdict: a genuine provider answer that the content is gone (430/423, or
+// an article without payload) becomes ErrArticlesUnavailable, everything else
+// (infrastructure and unknown errors) becomes ErrProbeInfrastructure.
 func classifyProbeError(err error) error {
-	if nntp.IsArticleNotFoundError(err) {
+	if nntp.IsContentMissingError(err) {
 		return ErrArticlesUnavailable
 	}
 	return ErrProbeInfrastructure
@@ -43,11 +43,15 @@ func classifyProbeError(err error) error {
 // counted one by one, before errors.Join: errors.As finds only the first match
 // in a joined error, so a 430 would hide an unreachable provider behind it.
 type probeFailureCounts struct {
-	// articlesMissing counts probes a provider genuinely answered 430/423 for.
+	// articlesMissing counts probes a provider genuinely answered with 430/423
+	// or with an article without payload.
 	articlesMissing int
 	// infrastructure counts probes that failed without any article verdict
 	// (connection/timeout/auth/acquire failures and unknown errors).
 	infrastructure int
+	// unread is the first failure that left a file unidentified although no
+	// provider said that its content is gone.
+	unread error
 }
 
 func (c probeFailureCounts) total() int {
@@ -55,8 +59,8 @@ func (c probeFailureCounts) total() int {
 }
 
 // verdict returns the sentinel the counted failures justify, or nil when none
-// of them came from the network. Only failures that are all genuine 430s say
-// that the articles are missing.
+// of them came from the network. Only when every failure is a provider's word
+// that the content is gone are the articles missing.
 func (c probeFailureCounts) verdict() error {
 	switch {
 	case c.infrastructure > 0:
@@ -68,19 +72,19 @@ func (c probeFailureCounts) verdict() error {
 }
 
 // countGroupFailure classifies a file-group processing failure into the
-// probe-failure tally. Only failures that demonstrably came from the NNTP
-// substrate (or carry a genuine article-not-found verdict) are counted;
-// cancellation/deadline errors count as infrastructure because they leave no
-// verdict either. Unknown errors (corrupt archives, unsupported types,
+// probe-failure tally. Only failures that demonstrably came from an article
+// request are counted. Content is missing only when the providers said so: any
+// other reply, a corrupt article and cancellation/deadline errors leave no
+// verdict. Unknown errors (corrupt archives, unsupported types,
 // inconsistent segment numbering) represent real content problems and are
 // deliberately NOT counted, so a genuinely unusable NZB keeps its terminal
 // outcome.
 func countGroupFailure(counts *probeFailureCounts, err error) {
 	switch {
 	case err == nil:
-	case errors.Is(err, ErrArticlesUnavailable) || nntp.IsArticleNotFoundError(err):
+	case errors.Is(err, ErrArticlesUnavailable) || nntp.IsContentMissingError(err):
 		counts.articlesMissing++
-	case errors.Is(err, ErrProbeInfrastructure) || isUnanswered(err):
+	case errors.Is(err, ErrProbeInfrastructure) || isUnanswered(err) || nntp.IsYencDecodeError(err):
 		counts.infrastructure++
 	}
 }
@@ -108,10 +112,14 @@ func isStructural(err error) bool {
 }
 
 // isUnanswered reports whether a request ended without any provider saying
-// something about the article.
+// something about the article. A reply that is neither the article nor a word
+// that it is gone, like an unknown status code, says nothing about it.
 func isUnanswered(err error) bool {
-	return nntp.IsInfrastructureError(err) ||
-		errors.Is(err, context.Canceled) ||
+	var nntpErr *nntp.Error
+	if errors.As(err, &nntpErr) {
+		return !nntp.IsContentMissingError(err) && !nntp.IsYencDecodeError(err)
+	}
+	return errors.Is(err, context.Canceled) ||
 		errors.Is(err, context.DeadlineExceeded)
 }
 
