@@ -51,8 +51,8 @@ type fakeStatServer struct {
 	wg        sync.WaitGroup
 }
 
-// articleFault replaces an article by a status line once it was fetched after
-// times.
+// articleFault replaces an article by a reply once it was fetched after times.
+// Without a reply the server drops the connection.
 type articleFault struct {
 	after   int32
 	reply   string
@@ -131,6 +131,9 @@ func (s *fakeStatServer) serveConnection(conn net.Conn) {
 		body := s.body
 		if command == "BODY" && s.articles != nil && len(fields) == 2 {
 			body = s.article(strings.Trim(fields[1], "<>"))
+			if body == "" {
+				return
+			}
 		}
 		if command == "BODY" && body == "" {
 			command = ""
@@ -162,6 +165,9 @@ func (s *fakeStatServer) serveConnection(conn net.Conn) {
 func (s *fakeStatServer) article(id string) string {
 	if fault, ok := s.faults.Load(id); ok {
 		if f := fault.(*articleFault); f.fetches.Add(1) > f.after {
+			if f.reply == "" {
+				return ""
+			}
 			return f.reply + "\r\n"
 		}
 	}

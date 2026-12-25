@@ -19,6 +19,9 @@ import (
 const (
 	replyTooManyConnections = "502 too many connections"
 	replyMissing            = "430 no such article"
+	replyConnectionLost     = ""
+	replyUnreadable         = "599 utterly unexpected condition"
+	replyWithoutPayload     = "222 0 <stub>\r\nremoved\r\n."
 )
 
 // posted is one file of a post. Name appears in the subject and in the yEnc
@@ -276,7 +279,7 @@ func TestUnreadableRARVolumeFailsTheParse(t *testing.T) {
 			"end of the last volume":    {partID("movie.part06.rar", 2), 0},
 			"first volume, second read": {partID("movie.part01.rar", 1), 1},
 		} {
-			for reply, verdict := range map[string]error{replyTooManyConnections: ErrProbeInfrastructure, replyMissing: ErrArticlesUnavailable} {
+			for reply, verdict := range map[string]error{replyTooManyConnections: ErrProbeInfrastructure, replyMissing: ErrArticlesUnavailable, replyWithoutPayload: ErrArticlesUnavailable} {
 				t.Run(format+" "+name+" "+reply[:3], func(t *testing.T) {
 					p := newPost(t, articleSize, set...)
 					p.failAfter(tc.after, reply, tc.id)
@@ -339,16 +342,73 @@ func TestUnansweredVolumeOutweighsMissingOne(t *testing.T) {
 // them before the archive is even looked at.
 func TestUnidentifiedFileFailsTheParse(t *testing.T) {
 	set := rarSet("%08x", rar5Volume, "movie.mkv", payload(5500), 1000)
-	p := newPost(t, 300, set...)
-	p.fail(replyTooManyConnections, partID(set[2].name, 1))
-	nzb, err := importPost(t, p)
-	wantRefused(t, nzb, err, ErrProbeInfrastructure)
+	for _, reply := range []string{replyTooManyConnections, replyUnreadable} {
+		p := newPost(t, 300, set...)
+		p.fail(reply, partID(set[2].name, 1))
+		nzb, err := importPost(t, p)
+		wantRefused(t, nzb, err, ErrProbeInfrastructure)
+	}
 
-	p = newPost(t, 300, set...)
-	if nzb, err = importPost(t, p); err != nil {
+	// A file that is not yEnc encoded can be posted along.
+	p := newPost(t, 300, append(slices.Clone(set), posted{"0a1b2c", payload(20)})...)
+	p.fail(replyWithoutPayload, partID("0a1b2c", 1))
+	nzb, err := importPost(t, p)
+	if err != nil {
 		t.Fatal(err)
 	}
 	wantFile(t, p, nzb, payload(5500))
+}
+
+// A season pack must not lose an episode because its provider did not answer at
+// that moment. Only an answer about the article itself may cost the file.
+func TestUnansweredLooseFileFailsTheParse(t *testing.T) {
+	season := []posted{{"show.s01e01.mkv", payload(700)}, {"show.s01e02.mkv", payload(800)}, {"show.s01e03.mkv", payload(900)}}
+	for name, tc := range map[string]struct {
+		reply   string
+		refused bool
+	}{
+		"connection lost":      {replyConnectionLost, true},
+		"too many connections": {replyTooManyConnections, true},
+		"unreadable answer":    {replyUnreadable, true},
+		"missing":              {replyMissing, false},
+		"without payload":      {replyWithoutPayload, false},
+	} {
+		for i, episode := range season {
+			t.Run(fmt.Sprintf("%s, file %d", name, i+1), func(t *testing.T) {
+				p := newPost(t, 300, season...)
+				p.fail(tc.reply, partID(episode.name, 1))
+				nzb, err := importPost(t, p)
+				if tc.refused {
+					wantRefused(t, nzb, err, ErrProbeInfrastructure)
+					return
+				}
+				if err != nil || len(nzb.Files) != 2 {
+					t.Fatalf("import = %+v, %v; want the other two files", nzb, err)
+				}
+			})
+		}
+	}
+}
+
+// PAR2 files are not part of the release. An obfuscated one is recognized by the
+// name in its article, which is read again later.
+func TestUnansweredPAR2FileDoesNotRefuse(t *testing.T) {
+	want := payload(700)
+	p := newPost(t, 300, posted{"movie.mkv", want}, posted{"recovery.par2", payload(200)})
+	subject := []byte("&#34;recovery.par2&#34;")
+	if !bytes.Contains(p.nzb, subject) {
+		t.Fatal("subject not found")
+	}
+	p.nzb = bytes.Replace(p.nzb, subject, []byte("&#34;0a1b2c&#34;"), 1)
+	p.failAfter(1, replyTooManyConnections, partID("recovery.par2", 1))
+	nzb, err := importPost(t, p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantFile(t, p, nzb, want)
+	if fault, _ := p.server.faults.Load(partID("recovery.par2", 1)); fault.(*articleFault).fetches.Load() < 2 {
+		t.Fatal("the PAR2 file did not fail")
+	}
 }
 
 // A file that declares more bytes than its volumes carry used to be cut to size.
@@ -545,7 +605,7 @@ func TestSevenZip(t *testing.T) {
 	// The dropped connection must not pass for the end of the archive.
 	t.Run("connection lost", func(t *testing.T) {
 		p := newPost(t, 300, stored...)
-		p.fail("", partID(stored[len(stored)-1].name, 2))
+		p.fail(replyConnectionLost, partID(stored[len(stored)-1].name, 2))
 		nzb, err := importPost(t, p)
 		wantRefused(t, nzb, err, ErrProbeInfrastructure)
 	})

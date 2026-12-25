@@ -303,7 +303,7 @@ func (p *RARParser) parseVolumes(volumes []rarVolume, password string) (*RARArch
 	for i, result := range results {
 		if result.err != nil {
 			failed++
-			failure = worseFailure(failure, classifyArchiveFailure(fmt.Errorf("volume %q: %w", volumes[i].name, result.err)))
+			failure = worseFailure(failure, classifyFetchFailure(fmt.Errorf("volume %q: %w", volumes[i].name, result.err)))
 		}
 	}
 	if failure != nil {

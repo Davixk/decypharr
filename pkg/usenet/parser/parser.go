@@ -64,14 +64,19 @@ func isUnanswered(err error) bool {
 		errors.Is(err, context.DeadlineExceeded)
 }
 
-// classifyArchiveFailure adds the verdict of a failed article fetch to an
-// error met while reading an archive. Other errors are about the archive itself.
-func classifyArchiveFailure(err error) error {
+// classifyFetchFailure adds the verdict of a failed article fetch to an error
+// met while reading a file. Other errors are about the file itself. Content is
+// only missing when every provider said so; any other reply is no verdict.
+func classifyFetchFailure(err error) error {
 	var nntpErr *nntp.Error
 	if err == nil || isArchiveRefusal(err) || !errors.As(err, &nntpErr) && !isUnanswered(err) {
 		return err
 	}
-	return fmt.Errorf("%w: %w", classifyProbeError(err), err)
+	verdict := ErrProbeInfrastructure
+	if nntp.IsContentMissingError(err) {
+		verdict = ErrArticlesUnavailable
+	}
+	return fmt.Errorf("%w: %w", verdict, err)
 }
 
 // isArchiveRefusal reports whether an archive failure fails the whole NZB. The
@@ -596,7 +601,7 @@ func (p *NZBParser) batchDetectContentTypes(ctx context.Context, unknownFiles []
 			probeFailures.articlesMissing++
 		} else if errors.Is(r.err, ErrProbeInfrastructure) {
 			probeFailures.infrastructure++
-			if isUnanswered(r.err) {
+			if !nntp.IsContentMissingError(r.err) {
 				probeFailures.refusal = worseFailure(probeFailures.refusal, r.err)
 			}
 		}
@@ -819,10 +824,12 @@ func (p *NZBParser) processFileGroups(ctx context.Context, groups map[string]*Fi
 	var groupFailures probeFailureCounts
 	var files []storage.NZBFile
 	for i, result := range results {
-		if isArchive(fileGroups[i].Type) {
-			result.err = classifyArchiveFailure(result.err)
-			if isArchiveRefusal(result.err) {
-				groupFailures.refusal = worseFailure(groupFailures.refusal, fmt.Errorf("archive %q: %w", fileGroups[i].BaseName, result.err))
+		if group := &fileGroups[i]; group.Type != storage.NZBFileTypePar2 { // no part of the release
+			result.err = classifyFetchFailure(result.err)
+			// A file without an answer may well be there, so going on would drop
+			// it for nothing. An archive also fails the NZB for lost volumes.
+			if errors.Is(result.err, ErrProbeInfrastructure) || isArchive(group.Type) && isArchiveRefusal(result.err) {
+				groupFailures.refusal = worseFailure(groupFailures.refusal, fmt.Errorf("file group %q: %w", group.BaseName, result.err))
 			}
 		}
 		countGroupFailure(&groupFailures, result.err)
@@ -1036,7 +1043,7 @@ func (p *NZBParser) measureOddVolumes(ctx context.Context, group *FileGroup, seg
 			return e
 		})
 		if err != nil {
-			return measured{err: classifyArchiveFailure(err)}
+			return measured{err: classifyFetchFailure(err)}
 		}
 		return measured{size: measuredSize(data)}
 	})
