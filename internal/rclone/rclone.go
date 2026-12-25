@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -83,8 +84,9 @@ func (r *Client) Do(ctx context.Context, req Request, res any) error {
 		return fmt.Errorf("rclone error: %s - %s", response.Status, string(respBody))
 	}
 
+	// An empty body is accepted and leaves res untouched. A truncated one is not.
 	if res != nil {
-		if err := json.ConfigDefault.NewDecoder(response.Body).Decode(res); err != nil && err != io.EOF {
+		if err := request.DecodeJSON(response, res); err != nil && !errors.Is(err, io.EOF) {
 			return err
 		}
 	}
