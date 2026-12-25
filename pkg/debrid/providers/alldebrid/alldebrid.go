@@ -48,6 +48,7 @@ type AllDebrid struct {
 	Profile               *types.Profile `json:"profile"`
 	logger                zerolog.Logger
 	config                config.Debrid
+	linkWaits             []time.Duration // delays between link checks, defaultLinkWaits when nil
 }
 
 func New(dc config.Debrid, ratelimits map[string]ratelimit.Limiter) (*AllDebrid, error) {
@@ -563,29 +564,30 @@ func (ad *AllDebrid) GetTorrent(torrentId string) (*types.Torrent, error) {
 }
 
 func (ad *AllDebrid) UpdateTorrent(t *types.Torrent) error {
-	_, err := ad.refreshMagnet(t)
+	_, err := ad.updateMagnet(t)
 	return err
 }
 
-// refreshMagnet updates t and returns AllDebrid's own status code, which the
-// normalized t.Status cannot express.
-func (ad *AllDebrid) refreshMagnet(t *types.Torrent) (int, error) {
+// updateMagnet refreshes t and returns the raw answer it was built from. The
+// answer carries AllDebrid's own status code, which the normalized t.Status
+// cannot express and refusedByAlldebrid needs.
+func (ad *AllDebrid) updateMagnet(t *types.Torrent) (magnetInfo, error) {
 	if t == nil {
-		return 0, fmt.Errorf("alldebrid magnet status: cannot update a nil torrent")
+		return magnetInfo{}, fmt.Errorf("alldebrid magnet status: cannot update a nil torrent")
 	}
 	var res MagnetStatusResponse
 
 	_, err := ad.doRequest(allDebridMagnetStatusEndpoint, map[string]string{"id": t.Id}, &res)
 	if err != nil {
-		return 0, err
+		return magnetInfo{}, err
 	}
 
 	data, err := magnetForID(&res, t.Id)
 	if err != nil {
-		return 0, err
+		return magnetInfo{}, err
 	}
 	ad.applyMagnetInfo(t, data)
-	return data.StatusCode, nil
+	return data, nil
 }
 
 // refusedByAlldebrid marks err when the status code says AllDebrid lacks the
@@ -600,26 +602,74 @@ func refusedByAlldebrid(statusCode int, err error) error {
 	return err
 }
 
-func (ad *AllDebrid) CheckStatus(torrent *types.Torrent) (*types.Torrent, error) {
-	for {
-		statusCode, err := ad.refreshMagnet(torrent)
+// defaultLinkWaits is how long CheckStatus waits for the links of a ready
+// magnet. It stays short because an add can be waiting on the answer.
+var defaultLinkWaits = []time.Duration{500 * time.Millisecond, time.Second, 2 * time.Second}
 
+// magnetLinksReady reports whether a ready magnet can be used: it lists at least
+// one file, and every file we would serve has a link. A file the config filters
+// out cannot hold the others back.
+//
+// Only for a per-ID answer. Rows of the list endpoint never carry files, so
+// asking this about them would call the whole library unfinished.
+func magnetLinksReady(files []MagnetFile) bool {
+	cfg := config.Get()
+	leaves := 0
+	var ready func([]MagnetFile) bool
+	ready = func(files []MagnetFile) bool {
+		for _, f := range files {
+			if f.Elements != nil {
+				if !ready(f.Elements) {
+					return false
+				}
+				continue
+			}
+			leaves++
+			if f.Link == "" && cfg.IsFileAllowed(f.Name, f.Size) == nil {
+				return false
+			}
+		}
+		return true
+	}
+	return ready(files) && leaves > 0
+}
+
+func (ad *AllDebrid) CheckStatus(torrent *types.Torrent) (*types.Torrent, error) {
+	waits := ad.linkWaits
+	if waits == nil {
+		waits = defaultLinkWaits
+	}
+	for attempt := 0; ; attempt++ {
+		data, err := ad.updateMagnet(torrent)
 		if err != nil || torrent == nil {
 			return torrent, err
 		}
 		switch torrent.Status {
 		case types.TorrentStatusDownloaded:
+			// AllDebrid reports an uncached magnet ready shortly before it
+			// publishes the file links. Accepting it then completes a download
+			// that has no files.
+			if !magnetLinksReady(data.Files) {
+				if attempt < len(waits) {
+					time.Sleep(waits[attempt])
+					continue
+				}
+				torrent.Status = types.TorrentStatusDownloading
+				// Transient on purpose: the caller keeps the magnet and asks again.
+				return torrent, customerror.NewBackendTimeoutError(fmt.Errorf(
+					"alldebrid magnet %s is ready but its file links are not published yet", torrent.Id))
+			}
 			ad.logger.Info().Msgf("Torrent: %s downloaded", torrent.Name)
 			return torrent, nil
 		case types.TorrentStatusDownloading:
 			if !torrent.DownloadUncached {
-				return torrent, refusedByAlldebrid(statusCode, fmt.Errorf("torrent: %s: %w", torrent.Name, customerror.TorrentNotCachedError))
+				return torrent, refusedByAlldebrid(data.StatusCode, fmt.Errorf("torrent: %s: %w", torrent.Name, customerror.TorrentNotCachedError))
 			}
 			return torrent, nil
 		case types.TorrentStatusError:
-			return torrent, refusedByAlldebrid(statusCode, fmt.Errorf("torrent: %s has error: %w", torrent.Name, customerror.TorrentFailedError))
+			return torrent, refusedByAlldebrid(data.StatusCode, fmt.Errorf("torrent: %s has error: %w", torrent.Name, customerror.TorrentFailedError))
 		default:
-			return torrent, refusedByAlldebrid(statusCode, fmt.Errorf("torrent: %s has error: %w", torrent.Name, customerror.TorrentFailedError))
+			return torrent, refusedByAlldebrid(data.StatusCode, fmt.Errorf("torrent: %s has error: %w", torrent.Name, customerror.TorrentFailedError))
 		}
 	}
 }
