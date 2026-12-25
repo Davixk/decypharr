@@ -222,6 +222,11 @@ type RepairConfig struct {
 	AutoRepair    bool `json:"auto_repair,omitempty"`
 	SkipNZBRepair bool `json:"skip_nzb_repair,omitempty"`
 
+	// VerifyContent makes CHECK read the start of every media file of an NZB and
+	// report the ones that are no media file, although all their articles exist. It
+	// costs one article per file.
+	VerifyContent bool `json:"verify_content,omitempty"`
+
 	// The repair feature is split into four independent, named components:
 	//
 	//   CHECK    — always runs when Enabled. Enumerates the whole hosted library
@@ -387,7 +392,7 @@ type RepairConfig struct {
 func (r RepairConfig) IsZero() bool {
 	return !r.Enabled && r.Source == "" && r.Schedule == "" && r.Workers == 0 &&
 		r.NNTPConnectionPercent == 0 && r.Strategy == "" && r.RecheckInterval == "" && r.ReconfirmInterval == "" && len(r.Arrs) == 0 &&
-		!r.AutoRepair && !r.SkipNZBRepair && r.StopSchedule == "" && r.MaxDeletionsPerRun == 0 &&
+		!r.AutoRepair && !r.SkipNZBRepair && !r.VerifyContent && r.StopSchedule == "" && r.MaxDeletionsPerRun == 0 &&
 		r.MaxLivePrunesPerHour == 0 && r.LivePrunePercent == 0 &&
 		r.Repair == nil && !r.Prune && r.ArrDelete == nil && r.Regrab == nil &&
 		!r.ArrSearch && !r.ArrBlocklist

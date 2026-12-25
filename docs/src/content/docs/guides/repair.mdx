@@ -58,6 +58,7 @@ You can force a recheck on any one entry from the Browse UI or the API. This wor
     "regrab": false,
     "max_deletions_per_run": 100,
     "skip_nzb_repair": false,
+    "verify_content": false,
     "notify_on_complete": false,
     "nntp_connection_percent": 20,
     "stop_schedule": "06:00"
@@ -85,6 +86,7 @@ You can force a recheck on any one entry from the Browse UI or the API. This wor
 | `max_live_prunes_per_hour`| Explicit absolute ceiling on the PRUNEs that happen on a **read** instead of inside a run — a confirmed debrid takedown. (A usenet read that finds an article missing stops the entry serving but never deletes it; that waits for a sweep, see `reconfirm_interval`.) Overrides `live_prune_percent` when set. `0`/unset derives the bound proportionally (below); negative → unlimited. | derived |
 | `live_prune_percent`      | The proportional bound: what share of the library may be live-pruned per rolling hour, as `max(250, percent × entries)`. Sized so a genuine takedown wave of hundreds passes untouched while a mass-deletion runaway trips it. Over budget the entry is still condemned and still stops serving; only the deletion is deferred to the next sweep. `0`/unset → `10`; negative → floor only. | `10` |
 | `skip_nzb_repair`         | Skip NZB / Usenet entries during scheduled sweeps.                                      | `false` |
+| `verify_content`          | CHECK also reads the start of every media file of an NZB, the way a player gets it, and looks for a known media signature. A file that has none, although all its articles exist, is `broken` with reason `payload_signature_invalid:<class>`. The class is `zeros` (a garbage post), `archive_signature` (an archive under a video name) or `no_container` (nothing known: still encrypted or wrongly assembled). The log adds the first 16 bytes. A read that fails is inconclusive. The verdict waits for `reconfirm_interval` like any other, so leave this on until the second sweep: a sweep without it finds the file healthy again. Downloads one article per file. | `false` |
 | `notify_on_complete`      | Send a notification when a sweep finishes.                                               | `false`     |
 | `nntp_connection_percent` | Percentage of NNTP connections the probe is allowed to use. Avoids starving downloads.   | `20`        |
 | `stop_schedule`           | Optional cron expression, clock time, or interval. If a repair sweep is still running when this fires, it's stopped early. Leave empty to always run to completion. | — |

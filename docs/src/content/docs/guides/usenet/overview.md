@@ -190,6 +190,9 @@ An Arr that is adding the NZB sees the refusal right away and tries its next can
 If the check takes more than 10 seconds, the NZB is accepted and fails in the history
 instead. A read that fails is no verdict: the NZB stays queued and is tried again.
 
+To check NZBs that are already imported, enable
+[`verify_content`](/guides/repair/) for repair sweeps.
+
 ## Disk Buffer
 
 ```json

@@ -173,6 +173,7 @@ class ConfigManager {
         if ($('repair.strategy')) $('repair.strategy').value = repair.strategy || 'per_entry';
         if ($('repair.stop_schedule')) $('repair.stop_schedule').value = repair.stop_schedule || '';
         if ($('repair.skip_nzb_repair')) $('repair.skip_nzb_repair').checked = !!repair.skip_nzb_repair;
+        if ($('repair.verify_content')) $('repair.verify_content').checked = !!repair.verify_content;
         // Repair-action component knobs. REPAIR defaults to ON when unset (null/
         // undefined) — matching the backend's *bool default — so a config from
         // before the split still re-acquires by default. PRUNE/ARR-DELETE default OFF.
@@ -243,6 +244,7 @@ class ConfigManager {
             strategy: $('repair.strategy')?.value || 'per_entry',
             stop_schedule: $('repair.stop_schedule')?.value.trim() || '',
             skip_nzb_repair: $('repair.skip_nzb_repair')?.checked || false,
+            verify_content: $('repair.verify_content')?.checked || false,
             // Repair-action component knobs — each drives its component directly
             // (no master gate). REPAIR = re-acquire (default on); PRUNE =
             // decypharr-side delete only (never calls the arr); ARR-DELETE = delete

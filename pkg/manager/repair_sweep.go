@@ -318,6 +318,10 @@ func (r *Repair) condemn(res fileResult, kind, reason string, err error) fileRes
 			event = event.Int64("segment_bytes", probe.SegmentBytes)
 		}
 	}
+	var invalid *usenet.InvalidPayloadError
+	if errors.As(err, &invalid) {
+		event = event.Str("payload_class", string(invalid.Class)).Str("head", invalid.HeadHex())
+	}
 	event.Msg("CHECK: file is broken")
 	return res
 }
@@ -1485,13 +1489,46 @@ func (r *Repair) probeNZBFile(ctx context.Context, entry *storage.Entry, name st
 		return res
 	}
 
-	if !payloadProbe {
-		res.healthy = true
-		return res
+	if payloadProbe {
+		res = r.verifyPayload(ctx, res, "usenet", func(probeCtx context.Context) (int64, error) {
+			return r.manager.usenet.CheckFileReadable(probeCtx, entry.InfoHash, name, repairProbeReadBytes, repairProbeSamplePoints)
+		})
+		if !res.healthy {
+			return res
+		}
 	}
-	return r.verifyPayload(ctx, res, "usenet", func(probeCtx context.Context) (int64, error) {
-		return r.manager.usenet.CheckFileReadable(probeCtx, entry.InfoHash, name, repairProbeReadBytes, repairProbeSamplePoints)
-	})
+	if r.cfg().VerifyContent {
+		return r.verifySignature(ctx, entry, name, res)
+	}
+	res.healthy = true
+	return res
+}
+
+// reasonPayloadSignatureInvalid: every article answered, but the file does not
+// start like a media file. The usenet.PayloadClass follows after a colon. Opt-in,
+// see RepairConfig.VerifyContent.
+const reasonPayloadSignatureInvalid = "payload_signature_invalid"
+
+// verifySignature runs the import check on a file that is already in the library.
+// It covers every file, not one per infohash: the files of an archive are scrambled
+// or intact on their own.
+func (r *Repair) verifySignature(ctx context.Context, entry *storage.Entry, name string, res fileResult) fileResult {
+	probeCtx, cancel := context.WithTimeout(ctx, repairProbeReadTimeout)
+	defer cancel()
+
+	err := r.manager.usenet.CheckFilePayload(probeCtx, entry.InfoHash, name)
+	res.healthy = err == nil
+	var invalid *usenet.InvalidPayloadError
+	switch {
+	case err == nil:
+	case errors.As(err, &invalid):
+		return r.condemn(res, "usenet", reasonPayloadSignatureInvalid+":"+string(invalid.Class), err)
+	case isDeadContentVerdict(err):
+		return r.condemn(res, "usenet", "usenet_payload_missing", err)
+	default:
+		res.reason = "usenet_payload_indeterminate"
+	}
+	return res
 }
 
 // recheckMarkedFile probes a file whose durable metadata already says it is

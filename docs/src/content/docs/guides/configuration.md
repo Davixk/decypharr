@@ -308,6 +308,7 @@ Connect to an existing Rclone instance's RC API.
 | `arrs`                    | Optional Arr filter when `source=arr`. Empty = all eligible                | `[]`        |
 | `auto_repair`             | When `true`, brokens are repaired in-sweep. When `false`, detect-only      | `false`     |
 | `skip_nzb_repair`         | Skip NZB / Usenet entries during scheduled repair sweeps                   | `false`     |
+| `verify_content`          | Also check that NZB media files start like media (one article per file)     | `false`     |
 | `nntp_connection_percent` | Share of NNTP connections probes may use, to avoid starving downloads      | `20`        |
 
 See the [Health Checker & Repair guide](/guides/repair/) for the full model, API, and Browse-page integration.

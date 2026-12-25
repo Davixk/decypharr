@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -28,6 +29,9 @@ type fakeNewsServer struct {
 	onCommand func()
 	// missingID is the one article answered with a 430 while newsAlive.
 	missingID string
+	// head, when set, gives the first bytes of the article a BODY command names.
+	// The rest is zeros.
+	head func(command string) string
 }
 
 const (
@@ -87,11 +91,21 @@ func (s *fakeNewsServer) serve(conn net.Conn) {
 		case command == "STAT":
 			reply = "223 0 <a@b>\r\n"
 		default:
-			// 4096 zero bytes, yEnc encoded ('*' is 0+42).
+			payload := make([]byte, 4096)
+			if s.head != nil {
+				copy(payload, s.head(scanner.Text()))
+			}
 			var body bytes.Buffer
 			body.WriteString("222 0 <a@b>\r\n=ybegin line=128 size=4096 name=movie.mkv\r\n")
-			for range 4096 / 128 {
-				body.WriteString(strings.Repeat("*", 128) + "\r\n")
+			for line := range slices.Chunk(payload, 128) {
+				for _, b := range line {
+					if b += 42; b == 0 || b == '\n' || b == '\r' || b == '=' || b == '.' {
+						body.WriteByte('=')
+						b += 64
+					}
+					body.WriteByte(b)
+				}
+				body.WriteString("\r\n")
 			}
 			body.WriteString("=yend size=4096\r\n.\r\n")
 			reply = body.String()
