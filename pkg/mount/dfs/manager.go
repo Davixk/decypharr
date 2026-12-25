@@ -136,6 +136,15 @@ func (m *Manager) ForgetPath(path string) error {
 	return nil
 }
 
+// DropEntryCache forgets the cached file contents of one entry folder and returns
+// how many of its files are open.
+func (m *Manager) DropEntryCache(folder string) int {
+	if m.vfs == nil {
+		return 0
+	}
+	return m.vfs.DropEntryCache(folder)
+}
+
 // Stats returns unified statistics across all DFS mounts
 func (m *Manager) Stats() map[string]any {
 	// Aggregate stats from all mounts

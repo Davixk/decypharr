@@ -173,7 +173,7 @@ func (c *Cache) GetItem(entryName, filename string, fileSize int64) (*CacheItem,
 	key := buildCacheKey(entryName, filename)
 
 	// Fast path: already exists and isn't being torn down by the janitor.
-	if item, ok := c.items.Load(key); ok && !item.isClaimed() {
+	if item, ok := c.items.Load(key); ok && !item.isClaimed() && !c.dropStale(item) {
 		item.touch()
 		return item, nil
 	}
@@ -188,7 +188,7 @@ func (c *Cache) GetItem(entryName, filename string, fileSize int64) (*CacheItem,
 			if !ok {
 				break
 			}
-			if !item.isClaimed() {
+			if !item.isClaimed() && !c.dropStale(item) {
 				item.touch()
 				return item, nil
 			}
@@ -588,6 +588,10 @@ func (c *Cache) cleanupItems(now time.Time, forceZeroOpen bool) int {
 		lastAccess := item.info.ATime
 		item.metaMu.RUnlock()
 
+		if c.dropStale(item) {
+			evicted++
+			return true
+		}
 		if !forceZeroOpen && now.Sub(lastAccess) <= itemIdleTimeout {
 			return true
 		}
@@ -610,6 +614,67 @@ func (c *Cache) cleanupItems(now time.Time, forceZeroOpen bool) int {
 	})
 
 	return evicted
+}
+
+// DropEntry forgets the cached contents of every file in one entry folder, in
+// memory and on disk. Nothing in a cached file says which version of the source it
+// came from, so this is the only way to replace bytes under a name that stays. It
+// returns how many files are open: those keep serving what they have, and are
+// forgotten before anyone can open them again.
+func (c *Cache) DropEntry(entryName string) (open int) {
+	c.cleanupMu.Lock()
+	defer c.cleanupMu.Unlock()
+	prefix := buildCacheKey(entryName, "")
+	inUse := map[string]bool{} // paths that dropStale removes later
+	dropItems := func() (busy int) {
+		c.items.Range(func(key string, item *CacheItem) bool {
+			if !strings.HasPrefix(key, prefix) {
+				return true
+			}
+			item.stale.Store(true)
+			if !c.dropStale(item) {
+				busy++
+				inUse[filepath.Base(item.metaPath)] = true
+				inUse[strings.TrimSuffix(filepath.Base(item.metaPath), ".json")] = true
+			}
+			return true
+		})
+		return busy
+	}
+	dropItems()
+
+	// The rest is only on disk.
+	dir := filepath.Join(c.config.CacheDir, entryName)
+	if files, err := os.ReadDir(dir); err == nil {
+		for _, file := range files {
+			if file.IsDir() || inUse[file.Name()] {
+				continue
+			}
+			if err := os.Remove(filepath.Join(dir, file.Name())); err != nil && !os.IsNotExist(err) {
+				c.logger.Warn().Err(err).Str("path", filepath.Join(dir, file.Name())).Msg("failed to drop a cached file whose contents changed")
+			}
+		}
+	}
+	// A file opened in between can have started from what was still on disk.
+	return dropItems()
+}
+
+// dropStale removes an item that DropEntry marked, unless it is open.
+func (c *Cache) dropStale(item *CacheItem) bool {
+	if !item.stale.Load() || !item.claimForClose() {
+		return false
+	}
+	// The files go before the item leaves the map: whoever waits for that creates
+	// them anew.
+	_ = item.Close()
+	for _, path := range []string{item.metaPath, strings.TrimSuffix(item.metaPath, ".json")} {
+		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+			c.logger.Warn().Err(err).Str("path", path).Msg("failed to drop a cached file whose contents changed")
+		}
+	}
+	c.items.Delete(item.key)
+	c.itemCount.Add(-1)
+	return true
 }
 
 func combineDiskScanResults(first, second diskScanResult) diskScanResult {
@@ -961,6 +1026,7 @@ type CacheItem struct {
 	info ItemInfo
 
 	opens       atomic.Int32 // Number of open handles (prevents eviction)
+	stale       atomic.Bool  // The source has other contents now, see DropEntry
 	logger      *logger.RateLimitedEvent
 	downloaders *Downloaders // Download coordinator
 
