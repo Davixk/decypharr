@@ -113,6 +113,7 @@ func main() {
 	metaDir := flag.String("meta-dir", "", "decypharr's usenet/meta directory, read-only (optional)")
 	maxConns := flag.Int("max-conns", 8, "hard cap on NNTP connections across ALL providers")
 	timeout := flag.Duration("timeout", 5*time.Minute, "per-NZB parse+process timeout")
+	dumpDir := flag.String("dump", "", "directory to write a full per-segment table for each NZB (parser + stored), for diffing a mismatch")
 	flag.Parse()
 	if *configDir == "" || flag.NArg() == 0 {
 		fmt.Fprintln(os.Stderr, "usage: parser-compare -config <dir-with-config-copy> [-meta-dir <usenet/meta>] [-max-conns 8] <nzb>...")
@@ -171,6 +172,7 @@ func main() {
 				res.Parser = &nzbFingerprint{Error: parseErr.Error()}
 			} else {
 				res.Parser = fingerprint(nzb)
+				dumpSegments(*dumpDir, id+".parser.tsv", nzb)
 			}
 		}
 		res.TookMS = time.Since(start).Milliseconds()
@@ -187,6 +189,7 @@ func main() {
 					res.Stored = &nzbFingerprint{Error: "decode: " + decErr.Error()}
 				} else {
 					res.Stored = fingerprint(stored)
+					dumpSegments(*dumpDir, id+".stored.tsv", stored)
 				}
 			}
 			if sameFiles(res.Parser, res.Stored) {
@@ -197,6 +200,33 @@ func main() {
 		}
 		if err := enc.Encode(res); err != nil {
 			fmt.Fprintf(os.Stderr, "encode: %v\n", err)
+		}
+	}
+}
+
+// dumpSegments writes one line per segment (file, index, bytes, start, end,
+// data-start, message-id) so two maps can be diffed field by field.
+func dumpSegments(dir, name string, nzb *storage.NZB) {
+	if dir == "" {
+		return
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		fmt.Fprintf(os.Stderr, "dump: %v\n", err)
+		return
+	}
+	f, err := os.Create(filepath.Join(dir, name))
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "dump: %v\n", err)
+		return
+	}
+	defer f.Close()
+	fmt.Fprintln(f, "file\tinternal\tidx\tbytes\tstart\tend\tdata_start\tmessage_id")
+	for _, file := range nzb.Files {
+		if file.IsDeleted {
+			continue
+		}
+		for i, s := range file.Segments {
+			fmt.Fprintf(f, "%s\t%s\t%d\t%d\t%d\t%d\t%d\t%s\n", file.Name, file.InternalPath, i, s.Bytes, s.StartOffset, s.EndOffset, s.SegmentDataStart, s.MessageID)
 		}
 	}
 }
