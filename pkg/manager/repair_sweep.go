@@ -526,7 +526,7 @@ func (r *Repair) executeSweep(ctx context.Context, run *storage.RepairRun, opts 
 		Msg("Sweep: selecting candidates (CHECK: whole managed library)")
 	// CHECK always enumerates the whole hosted library via the managed path.
 	// ARR-DELETE targeting (arr linkage) is merged in only when regrab is enabled.
-	candidates, err := r.enumerateCandidates(ctx, cfg, actions)
+	candidates, arrErr, err := r.enumerateCandidates(ctx, cfg, actions)
 	if err != nil {
 		if errors.Is(err, context.Canceled) {
 			r.finishCancelledRepairSweep(ctx, run, stopState, actions, "context cancelled during selection", nil, budget)
@@ -539,6 +539,13 @@ func (r *Repair) executeSweep(ctx context.Context, run *storage.RepairRun, opts 
 	if ctx.Err() != nil {
 		r.finishCancelledRepairSweep(ctx, run, stopState, actions, "context cancelled after selection", nil, budget)
 		return
+	}
+
+	if arrErr != nil {
+		// Recorded on the run, not failed: CHECK, REPAIR and PRUNE need no arr.
+		// Left to the log alone, a sweep that could arr-delete nothing would
+		// read as a clean one in the run history.
+		run.Error = "ARR-DELETE had no targets: " + arrErr.Error()
 	}
 
 	due, skipped := r.filterDueCandidates(candidates, opts.IgnoreLastChecked)
@@ -2723,25 +2730,28 @@ func (r *Repair) repairArrFiles(ctx context.Context, run *storage.RepairRun, sta
 // are still CHECK'd/REPAIR'd/PRUNE'd, they just can't be ARR-DELETE'd. The
 // configured cfg.Source no longer switches detection — it is retained for
 // backward compat only.
-func (r *Repair) enumerateCandidates(ctx context.Context, cfg config.RepairConfig, actions repairActions) (map[string]*candidate, error) {
-	out, err := r.enumerateManagedCandidates(ctx)
+//
+// arrErr reports an arr enumeration that produced no targets because it failed.
+// The candidate set is complete and usable regardless.
+func (r *Repair) enumerateCandidates(ctx context.Context, cfg config.RepairConfig, actions repairActions) (out map[string]*candidate, arrErr, err error) {
+	out, err = r.enumerateManagedCandidates(ctx)
 	if err != nil {
-		return out, err
+		return out, nil, err
 	}
 	if !actions.arrDelete {
-		return out, nil
+		return out, nil, nil
 	}
 
 	arrCands, arrErr := r.enumerateArrCandidates(ctx, cfg)
 	if arrErr != nil {
 		if errors.Is(arrErr, context.Canceled) {
-			return out, arrErr
+			return out, nil, arrErr
 		}
 		r.logger.Warn().Err(arrErr).Msg("Sweep: arr enumeration for ARR-DELETE targeting failed; dead items without an arr link can't be arr-deleted this run")
-		return out, nil
+		return out, arrErr, nil
 	}
 	mergeArrContext(out, arrCands)
-	return out, nil
+	return out, nil, nil
 }
 
 // mergeArrContext folds ARR-DELETE arr targeting (arrName/arrKind/contentMap) from
@@ -2847,9 +2857,13 @@ func (r *Repair) enumerateManagedCandidates(ctx context.Context) (map[string]*ca
 	return out, nil
 }
 
+// enumerateArrCandidates maps every eligible arr's library onto our entries.
+// An arr that fails is skipped, but when nothing mapped and any arr failed the
+// result is an error: an unreachable arr must not read as an empty library.
 func (r *Repair) enumerateArrCandidates(ctx context.Context, cfg config.RepairConfig) (map[string]*candidate, error) {
 	out := make(map[string]*candidate)
 	var mu sync.Mutex
+	var failures []error
 
 	arrs := r.eligibleArrs(cfg.Arrs)
 	if len(arrs) == 0 {
@@ -2864,7 +2878,10 @@ func (r *Repair) enumerateArrCandidates(ctx context.Context, cfg config.RepairCo
 				if errors.Is(err, context.Canceled) {
 					return err
 				}
-				r.logger.Warn().Err(err).Str("arr", a.Name).Msg("Sweep: GetMedia failed; skipping arr")
+				r.logger.Warn().Err(err).Str("arr", a.Name).Msg("Sweep: arr library could not be mapped; skipping arr")
+				mu.Lock()
+				failures = append(failures, fmt.Errorf("arr %s: %w", a.Name, err))
+				mu.Unlock()
 				return nil
 			}
 			mu.Lock()
@@ -2876,11 +2893,17 @@ func (r *Repair) enumerateArrCandidates(ctx context.Context, cfg config.RepairCo
 	if err := g.Wait(); err != nil {
 		return nil, err
 	}
+	if len(out) == 0 && len(failures) > 0 {
+		return nil, errors.Join(failures...)
+	}
 	return out, nil
 }
 
 // collectArrMediaCandidates resolves an Arr's media (or a specific media-id
-// within that Arr) to entry-keyed candidates.
+// within that Arr) to entry-keyed candidates. An arr that reports files of
+// which none belong to an entry of ours is an error, since that is what an
+// unmounted library looks like. Only a symlink target maps a file: guessing by
+// size would feed ARR-DELETE a heuristic match.
 func (r *Repair) collectArrMediaCandidates(ctx context.Context, a *arr.Arr, mediaID string) (map[string]*candidate, error) {
 	out := make(map[string]*candidate)
 	media, err := a.GetMedia(ctx, mediaID)
@@ -2888,13 +2911,16 @@ func (r *Repair) collectArrMediaCandidates(ctx context.Context, a *arr.Arr, medi
 		return nil, err
 	}
 	kind := arrKindFromType(a.Type)
+	total, symlinks := 0, 0
 	for _, content := range media {
 		select {
 		case <-ctx.Done():
 			return out, ctx.Err()
 		default:
 		}
+		total += len(content.Files)
 		for entryPath, files := range collectArrFiles(content) {
+			symlinks += len(files)
 			name := filepath.Clean(filepath.Base(entryPath))
 			item, err := r.manager.GetEntryItem(name)
 			if err != nil || item == nil {
@@ -2920,6 +2946,10 @@ func (r *Repair) collectArrMediaCandidates(ctx context.Context, a *arr.Arr, medi
 				c.contentMap[f.TargetPath] = f
 			}
 		}
+	}
+	if len(out) == 0 && total > 0 {
+		return nil, fmt.Errorf("arr returned %d media files but none mapped to a managed entry "+
+			"(%d readable as symlinks here); check that the arr's library paths are mounted in decypharr", total, symlinks)
 	}
 	return out, nil
 }

@@ -54,6 +54,8 @@ func (a *Arr) GetMedia(ctx context.Context, mediaId string) ([]Content, error) {
 	}
 	// GetReader series files
 	contents := make([]Content, 0)
+	var failed int
+	var lastErr error
 	for _, d := range data {
 		if ctx != nil && ctx.Err() != nil {
 			return contents, ctx.Err()
@@ -61,10 +63,11 @@ func (a *Arr) GetMedia(ctx context.Context, mediaId string) ([]Content, error) {
 		// Fresh per series: a series whose listing fails must not inherit the
 		// previous one's files, since ARR-DELETE acts on these file ids.
 		var seriesFiles []seriesFile
-		_, err = getArray(ctx, a, fmt.Sprintf("api/v3/episodefile?seriesId=%d", d.Id), func(file seriesFile) {
+		resp, err = getArray(ctx, a, fmt.Sprintf("api/v3/episodefile?seriesId=%d", d.Id), func(file seriesFile) {
 			seriesFiles = append(seriesFiles, file)
 		})
-		if err != nil {
+		if err = listingError(resp, err); err != nil {
+			failed, lastErr = failed+1, err
 			continue
 		}
 		var ct Content
@@ -74,10 +77,11 @@ func (a *Arr) GetMedia(ctx context.Context, mediaId string) ([]Content, error) {
 			Title: d.Title,
 			Id:    d.Id,
 		}
-		_, err = getArray(ctx, a, fmt.Sprintf("api/v3/episode?seriesId=%d", d.Id), func(e episode) {
+		resp, err = getArray(ctx, a, fmt.Sprintf("api/v3/episode?seriesId=%d", d.Id), func(e episode) {
 			episodeFileIDMap[e.EpisodeFileID] = e.Id
 		})
-		if err != nil {
+		if err = listingError(resp, err); err != nil {
+			failed, lastErr = failed+1, err
 			continue
 		}
 		files := make([]ContentFile, 0)
@@ -106,7 +110,26 @@ func (a *Arr) GetMedia(ctx context.Context, mediaId string) ([]Content, error) {
 		ct.Files = files
 		contents = append(contents, ct)
 	}
+	if len(contents) == 0 && failed > 0 {
+		if ctx != nil && ctx.Err() != nil {
+			return contents, ctx.Err()
+		}
+		return nil, fmt.Errorf("failed to list files of %d of %d series: %w", failed, len(data), lastErr)
+	}
 	return contents, nil
+}
+
+// listingError turns a refused listing into an error. RequestCtx reports only
+// transport and decode failures, so without this an arr answering 401 reads as
+// an arr with an empty library.
+func listingError(resp *http.Response, err error) error {
+	if err != nil {
+		return err
+	}
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("arr returned %s", resp.Status)
+	}
+	return nil
 }
 
 func (a *Arr) GetMovies(ctx context.Context, tvId string) ([]Content, error) {
@@ -130,8 +153,8 @@ func (a *Arr) GetMovies(ctx context.Context, tvId string) ([]Content, error) {
 	if err != nil {
 		return nil, err
 	}
-	if resp.StatusCode == http.StatusNotFound {
-		// This is likely Lidarr or Readarr
+	if resp.StatusCode != http.StatusOK {
+		// A 404 is likely Lidarr or Readarr
 		return nil, fmt.Errorf("failed to get movies: %s", resp.Status)
 	}
 	a.Type = Radarr
