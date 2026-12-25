@@ -634,6 +634,7 @@ func (u *Usenet) parseWithGeneration(ctx context.Context, id, generation, name s
 	if len(content) == 0 {
 		return nil, nil, fmt.Errorf("NZB content is empty")
 	}
+	started := time.Now()
 	var unlockLifecycle func()
 	if !replace && id != "" {
 		// Keep this per-ID lock through validation, network parsing, source write,
@@ -715,6 +716,7 @@ func (u *Usenet) parseWithGeneration(ctx context.Context, id, generation, name s
 		Str("nzb_id", nzb.ID).
 		Str("name", nzb.Name).
 		Int("groups", len(groups)).
+		Dur("took", time.Since(started)).
 		Msg("Successfully parsed NZB file")
 	return nzb, groups, nil
 }
@@ -731,6 +733,7 @@ func (u *Usenet) Process(ctx context.Context, nzb *storage.NZB, groups map[strin
 		Str("nzb_id", nzb.ID).
 		Str("name", nzb.Name).
 		Msg("Processing archive files in NZB")
+	started := time.Now()
 
 	// Create parser with the manager
 	prs := parser.NewParser(u.nntp, u.processingMaxConnections, u.logger.With().Str("component", "parser").Logger())
@@ -785,6 +788,7 @@ func (u *Usenet) Process(ctx context.Context, nzb *storage.NZB, groups map[strin
 		Str("nzb_id", updatedNZB.ID).
 		Str("name", updatedNZB.Name).
 		Int("files", len(updatedNZB.Files)).
+		Dur("took", time.Since(started)).
 		Msg("Successfully processed NZB archives (full parse)")
 	return updatedNZB, nil
 }
