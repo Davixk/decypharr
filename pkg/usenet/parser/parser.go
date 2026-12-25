@@ -100,10 +100,22 @@ func (p *NZBParser) Parse(ctx context.Context, filename string, content []byte) 
 		Password: raw.Metadata["password"],
 	}
 	// Group files by base Name and type
-	fileGroups := p.groupFiles(ctx, raw.Files)
+	recording, probes := p.recordProbes()
+	fileGroups, probeFailures := recording.groupFiles(ctx, raw.Files)
 
 	if len(fileGroups) == 0 {
+		// Every candidate file was dropped. If probes failed on the network this
+		// is an availability problem, not a malformed NZB.
+		if verdict := probeFailures.verdict(); verdict != nil {
+			return nil, nil, fmt.Errorf("%w: no valid file groups found in NZB after %d segment header probe failure(s)", verdict, probeFailures.total())
+		}
 		return nil, nil, fmt.Errorf("no valid file groups found in NZB")
+	}
+	if outage := probes.outage(); outage != nil {
+		// Some posted file could not be identified. It may be a volume of one of
+		// the groups, or the content itself, so the groups are not known to be
+		// complete. Going on would import a wrong file or blame the release.
+		return nil, nil, fmt.Errorf("%w: could not identify every file in NZB: %w", ErrProbeInfrastructure, outage)
 	}
 
 	err = p.probeContentAvailability(ctx, fileGroups, p.source.Stat)
@@ -152,7 +164,7 @@ func (p *NZBParser) probeContentAvailability(
 				missing = append(missing, detail)
 				continue
 			}
-			return detail
+			return fmt.Errorf("%w: %w", ErrProbeInfrastructure, detail)
 		}
 		return nil
 	}
@@ -160,7 +172,7 @@ func (p *NZBParser) probeContentAvailability(
 	if probed == 0 {
 		return fmt.Errorf("no segments available to stat in NZB")
 	}
-	return fmt.Errorf("%w: no sampled content article is available: %w", customerror.UsenetSegmentMissingError, errors.Join(missing...))
+	return fmt.Errorf("%w: %w (%w)", ErrArticlesUnavailable, errors.Join(missing...), customerror.UsenetSegmentMissingError)
 }
 
 func (p *NZBParser) Process(ctx context.Context, nzb *storage.NZB, groups map[string]*FileGroup) (result *storage.NZB, err error) {
@@ -234,21 +246,33 @@ func (p *NZBParser) processFileGroups(ctx context.Context, groups map[string]*Fi
 	// Network reads are bounded per NZB by the article broker's slots, so
 	// this is the only level of fan-out.
 	type groupResult struct {
-		files []*storage.NZBFile
-		err   error
+		files  []*storage.NZBFile
+		err    error
+		outage error
 	}
 	mapper := iter.Mapper[*FileGroup, groupResult]{MaxGoroutines: p.maxConcurrent}
 	results := mapper.Map(fileGroups, func(g **FileGroup) groupResult {
-		files, err := p.processFileGroup(ctx, *g, password)
-		return groupResult{files: files, err: err}
+		recording, probes := p.recordProbes()
+		files, err := recording.processFileGroup(ctx, *g, password)
+		return groupResult{files: files, err: err, outage: probes.outage()}
 	})
 
 	// Never silently omit a supported group: an invalid volume map or missing
 	// archive input must remain visible to the caller (and later repair path).
 	var files []storage.NZBFile
 	var groupErrors []error
+	var groupFailures probeFailureCounts
 	for _, result := range results {
 		if result.err != nil {
+			// Each group gets its verdict here, while its error is still its own.
+			if result.outage != nil {
+				groupFailures.infrastructure++
+				if !isUnanswered(result.err) {
+					result.err = fmt.Errorf("%w (after an unanswered request: %w)", result.err, result.outage)
+				}
+			} else {
+				countGroupFailure(&groupFailures, result.err)
+			}
 			groupErrors = append(groupErrors, result.err)
 			continue
 		}
@@ -267,7 +291,11 @@ func (p *NZBParser) processFileGroups(ctx context.Context, groups map[string]*Fi
 				causes = append(causes, err)
 			}
 		}
-		return nil, fmt.Errorf("%d of %d file groups failed: %w", len(groupErrors), len(fileGroups), errors.Join(causes...))
+		err := fmt.Errorf("%d of %d file groups failed: %w", len(groupErrors), len(fileGroups), errors.Join(causes...))
+		if verdict := groupFailures.verdict(); verdict != nil {
+			err = fmt.Errorf("%w: %w", verdict, err)
+		}
+		return nil, err
 	}
 	return files, nil
 }

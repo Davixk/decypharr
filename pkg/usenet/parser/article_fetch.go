@@ -69,10 +69,15 @@ func fetchFileHeaderPrefix(ctx context.Context, source ArticleSource, file manif
 			return metadata, nil
 		}
 
-		lastErr = err
 		if nntp.IsArticleNotFoundError(err) {
+			// A provider did serve another article of this file, so "missing" is
+			// not the answer for the file.
+			if corruptProbes == 0 {
+				lastErr = err
+			}
 			continue
 		}
+		lastErr = err
 		if !nntp.IsYencDecodeError(err) {
 			return nil, err
 		}
