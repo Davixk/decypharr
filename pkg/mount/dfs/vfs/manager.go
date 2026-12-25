@@ -197,6 +197,15 @@ func (m *Manager) GetStats() map[string]any {
 	return stats
 }
 
+// DropEntryCache forgets the cached contents of one entry folder, see
+// Cache.DropEntry.
+func (m *Manager) DropEntryCache(folder string) int {
+	if m.cache == nil {
+		return 0
+	}
+	return m.cache.DropEntry(folder)
+}
+
 func (m *Manager) CleanupCache() map[string]any {
 	if m.cache == nil {
 		return map[string]any{
