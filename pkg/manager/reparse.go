@@ -56,6 +56,7 @@ var (
 	ErrReparseTooMany = fmt.Errorf("at most %d nzo_ids per request", MaxReparseBatch)
 	// ErrReparseRunning refuses a second concurrent reparse or restore.
 	ErrReparseRunning = errors.New("a reparse or a restore is already running")
+	ErrReparseSource  = errors.New("invalid source")
 )
 
 // Outcomes besides those of usenet.Reparse and usenet.RestoreReparsed.
@@ -86,6 +87,8 @@ type ReparseOverride struct {
 	Force bool `json:"force"`
 	// AllowDifferentPost writes a result made of other articles.
 	AllowDifferentPost bool `json:"allow_different_post"`
+	// Source is ReparseRequest.Source for this entry alone.
+	Source string `json:"source"`
 }
 
 // ReparseRequest lists the entries to parse again.
@@ -96,6 +99,31 @@ type ReparseRequest struct {
 	Uploads   map[string]func() ([]byte, error)
 	Overrides map[string]ReparseOverride
 	DryRun    bool
+	// Source is empty, or usenet.ReparseSourceStored to build the maps again from the
+	// stored ones, without any NZB. An entry with an upload cannot have that.
+	Source string
+}
+
+func (r *ReparseRequest) fromStored(id string) bool {
+	return r.Source == usenet.ReparseSourceStored || r.Overrides[id].Source == usenet.ReparseSourceStored
+}
+
+func (r *ReparseRequest) checkSources() error {
+	sources := []string{r.Source}
+	for _, override := range r.Overrides {
+		sources = append(sources, override.Source)
+	}
+	for _, source := range sources {
+		if source != "" && source != usenet.ReparseSourceStored {
+			return fmt.Errorf("%w %q: only %q can be chosen", ErrReparseSource, source, usenet.ReparseSourceStored)
+		}
+	}
+	for id := range r.Uploads {
+		if r.fromStored(id) {
+			return fmt.Errorf("%w: %q has an NZB and the source %q", ErrReparseSource, id, usenet.ReparseSourceStored)
+		}
+	}
+	return nil
 }
 
 // ReparseResult is one entry's outcome.
@@ -256,6 +284,9 @@ func (m *Manager) ReparseNZBs(ctx context.Context, req ReparseRequest) (*Reparse
 	case len(ids) > MaxReparseBatch:
 		return nil, ErrReparseTooMany
 	}
+	if err := req.checkSources(); err != nil {
+		return nil, err
+	}
 	if !m.reparseMu.TryLock() {
 		return nil, ErrReparseRunning
 	}
@@ -266,7 +297,7 @@ func (m *Manager) ReparseNZBs(ctx context.Context, req ReparseRequest) (*Reparse
 	results := mapper.Map(ids, func(id *string) ReparseResult {
 		result := m.reparseOne(ctx, *id, req, journal)
 		m.logger.Info().Str("nzo_id", result.NZOID).Str("name", result.Name).Bool("dry_run", req.DryRun).
-			Str("action", result.Action).Strs("reasons", result.Reasons).Str("error", result.Error).
+			Str("source", result.Source).Str("action", result.Action).Strs("reasons", result.Reasons).Str("error", result.Error).
 			Msg("Parsed an NZB again by operator request")
 		return result
 	})
@@ -330,6 +361,7 @@ func (m *Manager) reparseOne(ctx context.Context, id string, req ReparseRequest,
 		DryRun:             req.DryRun,
 		Force:              override.Force,
 		AllowDifferentPost: override.AllowDifferentPost,
+		Stored:             req.fromStored(id),
 		Commit: func(commit usenet.ReparseCommit) error {
 			// Parsing took a while, so what counts is the entry as it is now.
 			var err error

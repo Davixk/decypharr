@@ -920,3 +920,73 @@ func TestQueueUpdatesKeepTheModificationTime(t *testing.T) {
 		}
 	}
 }
+
+// A repair from the stored map is only made on request, and is written, journaled and
+// undone like any other.
+func TestReparseNZBsFromTheStoredMap(t *testing.T) {
+	for name, choose := range map[string]func(*ReparseRequest, string){
+		"batch": func(req *ReparseRequest, _ string) { req.Source = usenet.ReparseSourceStored },
+		"entry": func(req *ReparseRequest, id string) {
+			req.Overrides = map[string]ReparseOverride{id: {Source: usenet.ReparseSourceStored}}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			m, entry, document, _ := newReparseFixture(t)
+			id := entry.InfoHash
+			oldMeta := metaBytes(t, id)
+			run := func(req ReparseRequest, want string) *ReparseReport {
+				t.Helper()
+				req.IDs = []string{id}
+				report, err := m.ReparseNZBs(t.Context(), req)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if report.Counts[want] != 1 {
+					t.Fatalf("report %+v, want %s", report, want)
+				}
+				return report
+			}
+			run(ReparseRequest{}, usenet.ReparseNoSource)
+
+			req := ReparseRequest{DryRun: true}
+			choose(&req, id)
+			dry := run(req, usenet.ReparseWouldRepair)
+			if dry.Journal != "" || !bytes.Equal(metaBytes(t, id), oldMeta) {
+				t.Fatal("the dry run wrote something")
+			}
+			req.DryRun = false
+			report := run(req, usenet.ReparseRepaired)
+			projected(t, dry, report)
+			if report.Journal == "" || report.Results[0].Source != usenet.ReparseSourceStored {
+				t.Errorf("journal %q, source %q", report.Journal, report.Results[0].Source)
+			}
+			stored := metaBytes(t, id)
+			if got := entryRow(t, m, id); got.Size != reparsedSize || got.Bad || !got.Files["Release.mkv"].ModTime().After(entry.AddedOn) {
+				t.Errorf("the entry does not follow the repair: %+v", got)
+			}
+
+			undone, err := m.RestoreReparsedNZBs(RestoreReparsedRequest{Journal: report.Journal})
+			if err != nil || undone.Counts[RestoreRestored] != 1 || !bytes.Equal(metaBytes(t, id), oldMeta) {
+				t.Fatalf("restore: %+v, %v", undone, err)
+			}
+			// The NZB leads to the same map.
+			run(ReparseRequest{Uploads: map[string]func() ([]byte, error){id: uploadOf(document)}}, usenet.ReparseRepaired)
+			if !bytes.Equal(metaBytes(t, id), stored) {
+				t.Error("the repair from the NZB stored something else")
+			}
+
+			req.Uploads = map[string]func() ([]byte, error){id: uploadOf(document)}
+			req.IDs = []string{id}
+			if _, err := m.ReparseNZBs(t.Context(), req); !errors.Is(err, ErrReparseSource) {
+				t.Errorf("two sources: %v", err)
+			}
+		})
+	}
+	m, _, _, _ := newReparseFixture(t)
+	for _, req := range []ReparseRequest{{Source: "nzb"}, {Overrides: map[string]ReparseOverride{"x": {Source: "Stored"}}}} {
+		req.IDs = []string{"x"}
+		if _, err := m.ReparseNZBs(t.Context(), req); !errors.Is(err, ErrReparseSource) {
+			t.Errorf("unknown source: %v", err)
+		}
+	}
+}

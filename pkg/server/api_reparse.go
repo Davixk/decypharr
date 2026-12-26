@@ -34,6 +34,8 @@ type reparseRequest struct {
 	// DryRun defaults to TRUE: only an explicit false writes.
 	DryRun    *bool                              `json:"dry_run"`
 	Overrides map[string]manager.ReparseOverride `json:"overrides"`
+	// Source is "stored" for a repair without NZBs, or empty.
+	Source string `json:"source"`
 }
 
 // handleReparseNZB serves POST /api/maintenance/reparse-nzb. It parses the NZBs of
@@ -44,6 +46,11 @@ type reparseRequest struct {
 // The NZBs come as a multipart form with one file <nzo_id>.nzb per entry and the
 // options as JSON in the field "request", or as "nzbs" in a JSON body. An entry
 // listed in nzo_ids without an NZB uses a source that is still on disk.
+//
+// "source": "stored" builds the maps again from the articles that the stored ones
+// list, for the whole request or in the overrides of one entry. That repairs wrong
+// sizes, but it cannot bring back missing volumes: such an entry stays as it is, and
+// the size_check of its files says short. It is never used unasked.
 func (s *Server) handleReparseNZB(w http.ResponseWriter, r *http.Request) {
 	req, cleanup, err := readReparseRequest(w, r)
 	defer cleanup()
@@ -117,6 +124,7 @@ func readReparseRequest(w http.ResponseWriter, r *http.Request) (req manager.Rep
 
 	req.IDs = append(req.IDs, body.NZOIDs...)
 	req.Overrides = body.Overrides
+	req.Source = body.Source
 	req.DryRun = body.DryRun == nil || *body.DryRun
 	return req, cleanup, nil
 }
@@ -178,7 +186,8 @@ func writeReparseReport(w http.ResponseWriter, report any, partial bool, err err
 	switch {
 	case err == nil:
 		utils.JSONResponse(w, report, http.StatusOK)
-	case errors.Is(err, manager.ErrReparseEmpty), errors.Is(err, manager.ErrReparseTooMany), errors.Is(err, usenet.ErrInvalidReparseJournal):
+	case errors.Is(err, manager.ErrReparseEmpty), errors.Is(err, manager.ErrReparseTooMany),
+		errors.Is(err, manager.ErrReparseSource), errors.Is(err, usenet.ErrInvalidReparseJournal):
 		http.Error(w, err.Error(), http.StatusBadRequest)
 	case errors.Is(err, manager.ErrReparseRunning):
 		http.Error(w, err.Error(), http.StatusConflict)

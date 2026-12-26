@@ -84,6 +84,16 @@ func TestReparseRequestForms(t *testing.T) {
 			}
 		})
 	}
+	for name, request := range map[string]*http.Request{
+		"JSON":  reparseJSON(`{"nzo_ids":["a","b"],"source":"stored","overrides":{"b":{"source":"stored"}}}`),
+		"files": reparseForm(t, formPart{"request", "", `{"nzo_ids":["a","b"],"source":"stored","overrides":{"b":{"source":"stored"}}}`}),
+	} {
+		req, cleanup, err := readReparseRequest(httptest.NewRecorder(), request)
+		defer cleanup()
+		if err != nil || !req.DryRun || req.Source != usenet.ReparseSourceStored || req.Overrides["b"].Source != usenet.ReparseSourceStored || req.Overrides["a"].Source != "" {
+			t.Errorf("%s: %+v, %v", name, req, err)
+		}
+	}
 	// Nothing but files is a dry run too.
 	req, cleanup, err := readReparseRequest(httptest.NewRecorder(), reparseForm(t, formPart{"nzb", "a.nzb", "A"}))
 	defer cleanup()
@@ -167,6 +177,7 @@ func TestReparseReportStatus(t *testing.T) {
 		{manager.ErrReparseEmpty, false, http.StatusBadRequest},
 		{manager.ErrReparseTooMany, false, http.StatusBadRequest},
 		{fmt.Errorf("%w: x", usenet.ErrInvalidReparseJournal), false, http.StatusBadRequest},
+		{fmt.Errorf("%w: x", manager.ErrReparseSource), false, http.StatusBadRequest},
 		{manager.ErrReparseRunning, false, http.StatusConflict},
 		{fmt.Errorf("journal: %w", os.ErrNotExist), false, http.StatusNotFound},
 		{errors.New("disk full"), false, http.StatusInternalServerError},
