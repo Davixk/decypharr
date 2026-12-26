@@ -252,7 +252,72 @@ func encodeHeader(nzb *storage.NZB) []byte {
 	// readable: older blobs end here, while older binaries simply ignore the
 	// trailing bytes written by newer versions.
 	w.str(nzb.Generation)
+	encodeFailedArticles(w, nzb.Files)
 	return w.buf
+}
+
+// encodeFailedArticles appends the evidence behind the files' permanent-failure
+// marks: the number of files that have any, then per file its index and its
+// articles. Without evidence it writes nothing, so a field added after this one
+// must write the zero count first.
+//
+// An older binary ignores the trailer and drops it when it rewrites the NZB.
+// That is the safe outcome: it may have cleared the mark and set it again over
+// another article, and evidence that outlived that would speak for the wrong mark.
+func encodeFailedArticles(w *byteWriter, files []storage.NZBFile) {
+	marked := 0
+	for i := range files {
+		if len(files[i].FailedArticles) > 0 {
+			marked++
+		}
+	}
+	if marked == 0 {
+		return
+	}
+	w.uvarint(uint64(marked))
+	for i := range files {
+		if len(files[i].FailedArticles) == 0 {
+			continue
+		}
+		w.uvarint(uint64(i))
+		w.uvarint(uint64(len(files[i].FailedArticles)))
+		for _, article := range files[i].FailedArticles {
+			w.uvarint(uint64(article.Segment))
+			w.str(article.MessageID)
+		}
+	}
+}
+
+func decodeFailedArticles(r *byteReader, files []storage.NZBFile) error {
+	marked, err := r.uvarint()
+	if err != nil {
+		return err
+	}
+	for range marked {
+		index, err := r.uvarint()
+		if err != nil {
+			return err
+		}
+		if index >= uint64(len(files)) {
+			return fmt.Errorf("nzbcodec: failed articles of file %d out of range", index)
+		}
+		count, err := r.uvarint()
+		if err != nil {
+			return err
+		}
+		for range count {
+			segment, err := r.uvarint()
+			if err != nil {
+				return err
+			}
+			messageID, err := r.strCopy()
+			if err != nil {
+				return err
+			}
+			files[index].FailedArticles = append(files[index].FailedArticles, storage.NZBFailedArticle{MessageID: messageID, Segment: int(segment)})
+		}
+	}
+	return nil
 }
 
 // encodeSegments produces two buffers: segMeta (columnar numeric + group data
@@ -558,6 +623,11 @@ func decodeHeader(buf []byte) (*storage.NZB, []int, error) {
 	// lifecycle fence has no trailer and is adopted on its next guarded write.
 	if r.pos < len(r.buf) {
 		if !get(&nzb.Generation, false) {
+			return nil, nil, err
+		}
+	}
+	if r.pos < len(r.buf) {
+		if err := decodeFailedArticles(r, nzb.Files); err != nil {
 			return nil, nil, err
 		}
 	}

@@ -5,16 +5,21 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/rs/zerolog"
 	"github.com/sirrobot01/decypharr/internal/config"
 	"github.com/sirrobot01/decypharr/internal/customerror"
 	"github.com/sirrobot01/decypharr/pkg/arr"
 	debrid "github.com/sirrobot01/decypharr/pkg/debrid/common"
 	debridTypes "github.com/sirrobot01/decypharr/pkg/debrid/types"
 	"github.com/sirrobot01/decypharr/pkg/storage"
+	"github.com/sirrobot01/decypharr/pkg/usenet"
 )
 
 // ONE SIGHTING NEVER DELETES. These tests run the sweep's real per-entry pipeline
@@ -360,7 +365,8 @@ func TestMarkedFileRecheckFindsASegmentOutsideTheSample(t *testing.T) {
 		t.Fatalf("AddNZB: %v", err)
 	}
 	recheck := func() error {
-		return f.m.usenet.RecheckFailedFile(context.Background(), "one-dead", "movie.mkv", 4096, 5, time.Minute)
+		_, err := f.m.usenet.RecheckFailedFile(context.Background(), "one-dead", "movie.mkv", 4096, 5, time.Minute)
+		return err
 	}
 
 	if err := recheck(); err != nil {
@@ -369,6 +375,154 @@ func TestMarkedFileRecheckFindsASegmentOutsideTheSample(t *testing.T) {
 	f.server.missingID = "part-037@seg"
 	if err := recheck(); !errors.Is(err, customerror.UsenetSegmentMissingError) {
 		t.Fatalf("recheck = %v, want the missing segment found", err)
+	}
+}
+
+// The shape measured in production: 586 articles, and the body of number 438 is
+// gone while STAT still answers 223 for it. The recheck samples five windows of
+// 64 articles, and 438 lies just outside the fourth.
+const (
+	statLiarSegments = 586
+	statLiarDead     = 438
+)
+
+var statLiarArticle = storage.NZBFailedArticle{MessageID: "part-438@seg", Segment: statLiarDead}
+
+func newStatLiarFixture(t *testing.T, name string) (*reconfirmFixture, *syncBuffer) {
+	t.Helper()
+	f := newReconfirmFixture(t, name)
+	logs := &syncBuffer{}
+	f.r.logger = zerolog.New(logs)
+	file := storage.NZBFile{Name: "movie.mkv", Size: statLiarSegments * 4096}
+	for i := range int64(statLiarSegments) {
+		file.Segments = append(file.Segments, storage.NZBSegment{Number: int(i + 1), MessageID: fmt.Sprintf("part-%03d@seg", i),
+			Bytes: 4096, StartOffset: i * 4096, EndOffset: (i+1)*4096 - 1})
+	}
+	if err := f.m.usenet.NZBStorage().AddNZB(&storage.NZB{ID: f.hash, TotalSize: file.Size, Files: []storage.NZBFile{file}}); err != nil {
+		t.Fatalf("AddNZB: %v", err)
+	}
+	f.m.usenet.SetDeadContentHandler(f.m.onUsenetDeadContent)
+	f.server.bodyFault.Store(&bodyFault{id: statLiarArticle.MessageID})
+	return f, logs
+}
+
+// playDead reads the dead article the way a player does, which marks the file.
+func (f *reconfirmFixture) playDead(t *testing.T) {
+	t.Helper()
+	if err := f.m.usenet.Stream(context.Background(), f.hash, "movie.mkv", statLiarDead*4096, (statLiarDead+1)*4096-1, io.Discard); err == nil {
+		t.Fatal("the stream of an article without a body succeeded")
+	}
+}
+
+func (f *reconfirmFixture) recorded(t *testing.T) []storage.NZBFailedArticle {
+	t.Helper()
+	nzb, err := f.m.usenet.NZBStorage().GetNZB(f.hash)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !nzb.Files[0].IsDeleted {
+		t.Fatal("the file is not marked permanently failed")
+	}
+	return nzb.Files[0].FailedArticles
+}
+
+// STAT 223 does not contradict a mark. What decides is the body of the article
+// that caused it.
+func TestMarkIsRecheckedByTheBodyOfTheArticleThatFailed(t *testing.T) {
+	t.Run("body still gone", func(t *testing.T) {
+		f, logs := newStatLiarFixture(t, "StillGone")
+		f.playDead(t)
+		if got := f.recorded(t); !slices.Equal(got, []storage.NZBFailedArticle{statLiarArticle}) {
+			t.Fatalf("recorded evidence = %+v, want %+v", got, statLiarArticle)
+		}
+		h := probeByName(t, f.m, f.r, f.name)
+		if h.Status != storage.HealthBroken || len(h.DeadObservations) != 1 {
+			t.Fatalf("health = %s/%s, observations = %+v; want the mark confirmed as a sighting", h.Status, h.FailureReason, h.DeadObservations)
+		}
+		lines := brokenVerdictLines(t, logs)
+		if len(lines) != 1 {
+			t.Fatalf("%d verdict lines, want 1: %s", len(lines), logs.String())
+		}
+		requireFields(t, lines[0], map[string]any{"provider_replies": "127.0.0.1: 430 article_not_found"})
+		if text := fmt.Sprint(lines[0]["error"]); !strings.Contains(text, statLiarArticle.MessageID) {
+			t.Errorf("error %q does not name the article", text)
+		}
+	})
+	t.Run("body is back", func(t *testing.T) {
+		f, _ := newStatLiarFixture(t, "BackAgain")
+		f.playDead(t)
+		f.server.bodyFault.Store(nil)
+		if h := probeByName(t, f.m, f.r, f.name); h.Status != storage.HealthUnknown || h.FailureReason != reasonUsenetMarkContradicted {
+			t.Fatalf("health = %s/%s, want unknown/%s", h.Status, h.FailureReason, reasonUsenetMarkContradicted)
+		}
+		if got := f.recorded(t); len(got) != 1 {
+			t.Fatalf("evidence after the recheck = %+v, want it left alone with the mark", got)
+		}
+	})
+	t.Run("no answer about the body", func(t *testing.T) {
+		f, _ := newStatLiarFixture(t, "NoAnswer")
+		f.playDead(t)
+		f.server.bodyFault.Store(&bodyFault{id: statLiarArticle.MessageID, drop: true})
+		_, err := f.m.usenet.RecheckFailedFile(context.Background(), f.hash, "movie.mkv", repairProbeReadBytes, repairProbeSamplePoints, repairProbeReadTimeout)
+		if !errors.Is(err, usenet.ErrAvailabilityIndeterminate) || isDeadContentVerdict(err) {
+			t.Fatalf("recheck = %v, want indeterminate and no content verdict", err)
+		}
+		if h := probeByName(t, f.m, f.r, f.name); h.Status != storage.HealthBroken || len(h.DeadObservations) != 0 {
+			t.Fatalf("health = %s/%s, observations = %+v; want broken on the earlier record alone", h.Status, h.FailureReason, h.DeadObservations)
+		}
+	})
+	t.Run("mark without recorded articles", func(t *testing.T) {
+		f, logs := newStatLiarFixture(t, "LegacyMark")
+		f.playDead(t)
+		nzb, err := f.m.usenet.NZBStorage().GetNZB(f.hash)
+		if err != nil {
+			t.Fatal(err)
+		}
+		nzb.Files[0].FailedArticles = nil
+		if err := f.m.usenet.NZBStorage().AddNZB(nzb); err != nil {
+			t.Fatal(err)
+		}
+		h := probeByName(t, f.m, f.r, f.name)
+		if h.Status != storage.HealthUnknown || h.FailureReason != reasonUsenetMarkContradictedUnverified {
+			t.Fatalf("health = %s/%s, want unknown/%s", h.Status, h.FailureReason, reasonUsenetMarkContradictedUnverified)
+		}
+		if !strings.Contains(logs.String(), `"reason":"usenet_mark_contradicted_unverified"`) {
+			t.Fatalf("the log does not say that the verdict is weak: %s", logs.String())
+		}
+	})
+}
+
+func TestFailedArticleEvidenceSurvivesARestart(t *testing.T) {
+	f, _ := newStatLiarFixture(t, "Restart")
+	f.playDead(t)
+	if err := f.m.usenet.Close(); err != nil {
+		t.Fatal(err)
+	}
+	restarted, err := usenet.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = restarted.Close() })
+	f.m.usenet = restarted
+	if got := f.recorded(t); !slices.Equal(got, []storage.NZBFailedArticle{statLiarArticle}) {
+		t.Fatalf("evidence after a restart = %+v, want %+v", got, statLiarArticle)
+	}
+	if h := probeByName(t, f.m, f.r, f.name); h.Status != storage.HealthBroken || len(h.DeadObservations) != 1 {
+		t.Fatalf("health = %s/%s, want the mark confirmed", h.Status, h.FailureReason)
+	}
+}
+
+func TestDownloadRecordsTheArticleThatFailed(t *testing.T) {
+	f, _ := newStatLiarFixture(t, "Download")
+	nzb, err := f.m.usenet.NZBStorage().GetNZB(f.hash)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.m.usenet.DownloadForGeneration(context.Background(), f.hash, nzb.Generation, "movie.mkv", io.Discard, nil); err == nil {
+		t.Fatal("the download of a file with a dead article succeeded")
+	}
+	if got := f.recorded(t); !slices.Equal(got, []storage.NZBFailedArticle{statLiarArticle}) {
+		t.Fatalf("recorded evidence = %+v, want %+v", got, statLiarArticle)
 	}
 }
 

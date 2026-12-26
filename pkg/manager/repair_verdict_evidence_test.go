@@ -29,9 +29,16 @@ type fakeNewsServer struct {
 	onCommand func()
 	// missingID is the one article answered with a 430 while newsAlive.
 	missingID string
+	// bodyFault is the one article whose BODY fails although STAT answers 223.
+	bodyFault atomic.Pointer[bodyFault]
 	// head, when set, gives the first bytes of the article a BODY command names.
 	// The rest is zeros.
 	head func(command string) string
+}
+
+type bodyFault struct {
+	id   string
+	drop bool // drop the connection instead of answering 430
 }
 
 const (
@@ -83,9 +90,14 @@ func (s *fakeNewsServer) serve(conn net.Conn) {
 		}
 		command, _, _ := strings.Cut(strings.ToUpper(scanner.Text()), " ")
 		reply := "111 20260718000000\r\n"
+		fault := s.bodyFault.Load()
+		faulty := fault != nil && command == "BODY" && strings.Contains(scanner.Text(), fault.id)
+		if faulty && fault.drop {
+			return
+		}
 		switch {
 		case command != "STAT" && command != "BODY":
-		case mode == newsStatMissing, mode == newsBodyMissing && command == "BODY",
+		case mode == newsStatMissing, mode == newsBodyMissing && command == "BODY", faulty,
 			s.missingID != "" && strings.Contains(scanner.Text(), s.missingID):
 			reply = "430 No Such Article\r\n"
 		case command == "STAT":

@@ -385,6 +385,7 @@ func (sf *SegmentFetcher) doFetch(ctx context.Context, segIdx int) error {
 			sf.cache.ReleaseFetching(segIdx)
 			return err
 		}
+		err = nntp.WithArticle(err, messageID)
 		sf.cache.MarkFailed(segIdx, err)
 		return err
 	}

@@ -1,9 +1,15 @@
 package usenet
 
 import (
+	"bytes"
+	"errors"
+	"fmt"
 	"os"
+	"slices"
 	"testing"
 
+	"github.com/sirrobot01/decypharr/internal/nntp"
+	"github.com/sirrobot01/decypharr/pkg/storage"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -86,5 +92,82 @@ func TestNothingServableCountsMarksAndTheCallersFailures(t *testing.T) {
 	}
 	if _, err := u.NothingServable("no-such-nzb", "", []string{"a.mkv"}); err == nil {
 		t.Error("missing metadata must not count as nothing left")
+	}
+}
+
+// The evidence of a mark is a trailer that builds from before it never reach:
+// what they read is byte for byte the header they wrote themselves. If such a
+// build rewrites the NZB the evidence is gone, and the mark counts as unverified.
+func TestFailedArticlesAreInvisibleToOlderBuilds(t *testing.T) {
+	store := newTestNZBStorage(t)
+	const id = "evidence"
+	mustAddNZB(t, store, multiFileNZB(id, "a.mkv", "b.mkv", "c.mkv"))
+	u := newTestUsenet(store)
+	before, err := store.GetNZB(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dead := before.Files[1].Segments[0].MessageID
+	_ = u.recordPermanentArticleFailure(id, "b.mkv", nntp.WithArticle(errors.New("430 no such article"), dead))
+
+	want := []storage.NZBFailedArticle{{MessageID: dead, Segment: 0}}
+	for name, load := range map[string]func(string) (*storage.NZB, error){"full": store.GetNZB, "header": store.GetNZBHeader} {
+		nzb, err := load(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(nzb.Files[0].FailedArticles)+len(nzb.Files[2].FailedArticles) != 0 || !slices.Equal(nzb.Files[1].FailedArticles, want) {
+			t.Fatalf("%s decode: evidence = %+v, want only b.mkv to have %+v", name, nzb.Files, want)
+		}
+	}
+
+	marked, err := store.GetNZB(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	full := encodeHeader(marked)
+	marked.Files[1].FailedArticles = nil
+	older := encodeHeader(marked)
+	if len(full) == len(older) || !bytes.HasPrefix(full, older) {
+		t.Fatal("the evidence is not a pure trailer, so an older build misreads the metadata")
+	}
+	if decoded, _, err := decodeHeader(older); err != nil || !decoded.Files[1].IsDeleted || decoded.Files[1].FailedArticles != nil {
+		t.Fatalf("mark written by an older build = %+v, %v; want it valid without evidence", decoded, err)
+	}
+	for cut := len(older) + 1; cut < len(full); cut++ {
+		if _, _, err := decodeHeader(full[:cut]); err == nil {
+			t.Fatalf("a header cut to %d of %d bytes decoded without an error", cut, len(full))
+		}
+	}
+
+	if _, err := u.ClearFailure(id, "", false); err != nil {
+		t.Fatal(err)
+	}
+	if cleared, err := store.GetNZB(id); err != nil || cleared.Files[1].FailedArticles != nil {
+		t.Fatalf("evidence after clearing the mark = %+v, %v; want none", cleared.Files[1].FailedArticles, err)
+	}
+}
+
+func TestFailedArticlesAreCappedAndUnique(t *testing.T) {
+	file := &storage.NZBFile{}
+	for i := range 2 * maxFailedArticles {
+		file.Segments = append(file.Segments, storage.NZBSegment{MessageID: fmt.Sprintf("article-%d", i)})
+	}
+	recordFailedArticle(file, "")
+	recordFailedArticle(file, "not-in-this-file")
+	if len(file.FailedArticles) != 0 {
+		t.Fatalf("recorded %+v, want nothing that names no article of the file", file.FailedArticles)
+	}
+	for i := range file.Segments {
+		recordFailedArticle(file, file.Segments[i].MessageID)
+		recordFailedArticle(file, file.Segments[i].MessageID)
+	}
+	if len(file.FailedArticles) != maxFailedArticles {
+		t.Fatalf("recorded %d articles, want %d", len(file.FailedArticles), maxFailedArticles)
+	}
+	for i, article := range file.FailedArticles {
+		if article.Segment != i || article.MessageID != file.Segments[i].MessageID {
+			t.Fatalf("article %d = %+v, want the first ones in order, once each", i, article)
+		}
 	}
 }

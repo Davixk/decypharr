@@ -393,7 +393,7 @@ func (m *Manager) reparseOne(ctx context.Context, id string, req ReparseRequest,
 		return result
 	case errors.Is(err, errReparseDeferred):
 		result.ReparseResult = *reparsed
-		result.Action, result.FailedMarks, result.Document = ReparseDeferred, nil, nil
+		result.Action, result.FailedMarks, result.Marks, result.Document = ReparseDeferred, nil, nil, nil
 		result.Reasons = append(result.Reasons, err.Error())
 		return result
 	case err != nil:
@@ -484,8 +484,9 @@ func (m *Manager) reparseEntry(id string) (*storage.Entry, *reparseEntryState, e
 }
 
 // applyReparsedNZB gives an entry the sizes of its repaired files, dates the
-// changed ones, and withdraws the failure of the entry. Names, placements and
-// everything else stay.
+// changed ones, and withdraws the failure of the entry, unless every file of the
+// new map still has its permanent-failure mark. Names, placements and everything
+// else stay.
 func applyReparsedNZB(entry *storage.Entry, result *usenet.ReparseResult, at time.Time) {
 	if result.Renamed {
 		rebuildNZBCompletionFiles(entry, result.NZB)
@@ -502,7 +503,9 @@ func applyReparsedNZB(entry *storage.Entry, result *usenet.ReparseResult, at tim
 		}
 	}
 	setNZBEntrySize(entry)
-	unmarkBad(entry)
+	if !result.NZB.IsBad {
+		unmarkBad(entry)
+	}
 }
 
 // markContentsReplaced dates new contents. Times have whole seconds in the store
