@@ -902,42 +902,87 @@ func (u *Usenet) CheckFile(ctx context.Context, nzoID, filename string) error {
 // mark alone, which only repeats the first observation; a probe that is about to
 // confirm a deletion needs an independent one.
 //
-// The availability sample runs first because it settles a truly dead file in a
+// The articles that caused the mark are fetched first, as real bodies. STAT cannot
+// stand in for that: providers keep the index entry of an article after its body
+// is gone, so STAT answers 223 where BODY answers 430.
+//
+// The availability sample runs next because it settles a truly dead file in a
 // few commands. A clean sample proves little against a mark that may stem from
 // any segment, so every segment is then checked, and finally real bytes are
-// read, for at most readTimeout. nil means the providers contradict the mark;
-// errors classify like those of CheckFile and CheckFileReadable.
-func (u *Usenet) RecheckFailedFile(ctx context.Context, nzoID, filename string, window int64, points int, readTimeout time.Duration) error {
+// read. Each of the two reading steps takes at most readTimeout.
+//
+// A nil error means the providers contradict the mark; errors classify like those
+// of CheckFile and CheckFileReadable. refetched is how many recorded articles
+// were fetched again. At 0 the mark does not say what failed, and a nil error
+// rests on STAT and samples alone, which can miss the dead article.
+func (u *Usenet) RecheckFailedFile(ctx context.Context, nzoID, filename string, window int64, points int, readTimeout time.Duration) (refetched int, err error) {
+	nzb, err := u.nzbStorage.GetNZB(nzoID)
+	if err != nil {
+		return 0, fmt.Errorf("metadata load failed: %w", err)
+	}
+	index := nzb.ResolveFile(filename)
+	if index < 0 {
+		return 0, fmt.Errorf("file %q not found in NZB %s", filename, nzoID)
+	}
+	file := &nzb.Files[index]
+	refetched = len(file.FailedArticles)
+	if err := u.refetchFailedArticles(ctx, file, readTimeout); err != nil {
+		return refetched, err
+	}
+
 	checked := 0
 	for _, percent := range []int{config.Get().Usenet.AvailabilitySamplePercent, 100} {
 		messageIDs, err := u.nzbStorage.sampleFileMessageIDs(nzoID, filename, percent, true)
 		if err != nil {
-			return fmt.Errorf("failed to sample file segments: %w", err)
+			return refetched, fmt.Errorf("failed to sample file segments: %w", err)
 		}
 		if len(messageIDs) == 0 {
-			return fmt.Errorf("file has no Segments: %s", filename)
+			return refetched, fmt.Errorf("file has no Segments: %s", filename)
 		}
 		if len(messageIDs) == checked {
 			break // the sample already covered every segment
 		}
 		if err := u.checkAvailability(ctx, filename, messageIDs); err != nil {
-			return err
+			return refetched, err
 		}
 		checked = len(messageIDs)
 	}
 
-	nzb, err := u.nzbStorage.GetNZB(nzoID)
-	if err != nil {
-		return fmt.Errorf("metadata load failed: %w", err)
-	}
-	index := nzb.ResolveFile(filename)
-	if index < 0 {
-		return fmt.Errorf("file %q not found in NZB %s", filename, nzoID)
-	}
 	readCtx, cancel := context.WithTimeout(ctx, readTimeout)
 	defer cancel()
-	_, err = u.readFileSample(readCtx, &nzb.Files[index], window, points)
-	return err
+	_, err = u.readFileSample(readCtx, file, window, points)
+	return refetched, err
+}
+
+// refetchFailedArticles downloads the articles recorded with a file's mark, with
+// the normal failover across every provider. It returns nil when all of them
+// decode in full, a content-missing error when one is still gone everywhere, and
+// ErrAvailabilityIndeterminate when one got no such answer.
+func (u *Usenet) refetchFailedArticles(ctx context.Context, file *storage.NZBFile, timeout time.Duration) error {
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	var undecided error
+	for _, article := range file.FailedArticles {
+		var want int64
+		if article.Segment < len(file.Segments) && file.Segments[article.Segment].MessageID == article.MessageID {
+			want = file.Segments[article.Segment].SegmentDataStart + file.Segments[article.Segment].Bytes
+		}
+		err := u.nntp.ExecuteWithFailover(ctx, func(conn *nntp.Connection) error {
+			data, err := conn.GetDecodedBody(article.MessageID)
+			if err == nil && int64(len(data)) < want {
+				err = nntp.NewShortBodyError(int64(len(data)), want)
+			}
+			return err
+		})
+		switch {
+		case nntp.IsContentMissingError(err):
+			return fmt.Errorf("article %s (segment %d) that caused the mark is still missing: %w", article.MessageID, article.Segment, err)
+		case err != nil && undecided == nil:
+			undecided = fmt.Errorf("%w for %q: article %s (segment %d) that caused the mark: %v",
+				ErrAvailabilityIndeterminate, file.Name, article.MessageID, article.Segment, err)
+		}
+	}
+	return undecided
 }
 
 func (u *Usenet) CheckFileAvailability(ctx context.Context, file *storage.NZBFile, samplePercent int) error {

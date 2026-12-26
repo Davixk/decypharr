@@ -466,10 +466,15 @@ const (
 	reasonAwaitingReconfirmation = "awaiting_reconfirmation"
 
 	// reasonUsenetMarkContradicted: the file is marked permanently failed, so
-	// reads of it are refused, yet every provider check and read now succeeds. Not
-	// broken, because nothing proves it dead, and not healthy, because it is not
-	// served. The mark is left for the operator (clear-bad).
+	// reads of it are refused, yet the articles that caused the mark can be
+	// downloaded again and every other check and read succeeds. Not broken, because
+	// nothing proves it dead, and not healthy, because it is not served. The mark
+	// is left for the operator (clear-bad).
 	reasonUsenetMarkContradicted = "usenet_mark_contradicted"
+	// reasonUsenetMarkContradictedUnverified: the same, but the mark does not say
+	// which article failed. The verdict rests on STAT and a few sampled reads, and
+	// STAT also answers for articles whose body is gone.
+	reasonUsenetMarkContradictedUnverified = "usenet_mark_contradicted_unverified"
 
 	// reasonEntryHasNoFiles is a STRUCTURAL verdict: the entry-item exists but
 	// lists no probeable file (empty, or every file soft-deleted). Nothing can
@@ -1537,17 +1542,26 @@ func (r *Repair) verifySignature(ctx context.Context, entry *storage.Entry, name
 // only a fresh answer may count as the second one.
 func (r *Repair) recheckMarkedFile(ctx context.Context, entry *storage.Entry, name string, res fileResult, mark error) fileResult {
 	reason := deadContentReason(mark, "usenet_content_missing")
-	err := r.manager.usenet.RecheckFailedFile(ctx, entry.InfoHash, name, repairProbeReadBytes, repairProbeSamplePoints, repairProbeReadTimeout)
+	refetched, err := r.manager.usenet.RecheckFailedFile(ctx, entry.InfoHash, name, repairProbeReadBytes, repairProbeSamplePoints, repairProbeReadTimeout)
 	switch {
 	case err == nil:
+		res.reason = reasonUsenetMarkContradicted
+		message := "CHECK: file is marked permanently failed, but the articles that caused the mark can be downloaded again, " +
+			"every segment is present and the sampled reads succeed; leaving the mark for the operator, who can clear it with clear-bad"
+		if refetched == 0 {
+			res.reason = reasonUsenetMarkContradictedUnverified
+			message = "CHECK: file is marked permanently failed, and STAT finds every segment and the sampled reads succeed, but the " +
+				"mark does not say which article failed and STAT cannot prove that a body still exists; leaving the mark. " +
+				"Download the whole file before clearing it with clear-bad"
+		}
 		r.logger.Warn().
 			Str("component", "CHECK").
 			Str("entry", res.entryName).
 			Str("file", name).
 			Str("infohash", entry.InfoHash).
-			Msg("CHECK: file is marked permanently failed, but every segment is present and it reads fine; " +
-				"leaving the mark for the operator, who can clear it with clear-bad")
-		res.reason = reasonUsenetMarkContradicted
+			Str("reason", res.reason).
+			Int("refetched_articles", refetched).
+			Msg(message)
 		return res
 	case !errors.Is(err, usenet.ErrAvailabilityIndeterminate) && isDeadContentVerdict(err):
 		return r.condemn(res, "usenet", reason, err)

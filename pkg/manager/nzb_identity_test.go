@@ -204,7 +204,8 @@ func TestRecheckAsksAboutTheMarkedFile(t *testing.T) {
 		t.Fatal(err)
 	}
 	recheck := func(key string) error {
-		return u.RecheckFailedFile(context.Background(), hash, key, repairProbeReadBytes, repairProbeSamplePoints, repairProbeReadTimeout)
+		_, err := u.RecheckFailedFile(context.Background(), hash, key, repairProbeReadBytes, repairProbeSamplePoints, repairProbeReadTimeout)
+		return err
 	}
 	if err := recheck(twoDiscKeys[0]); err == nil || !isDeadContentVerdict(err) {
 		t.Errorf("recheck of the dead file = %v, want a dead verdict", err)
