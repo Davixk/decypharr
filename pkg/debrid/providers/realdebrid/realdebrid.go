@@ -32,6 +32,9 @@ const (
 	// after a refresh failed.
 	profileRetryInterval = 1 * time.Minute
 
+	// torrentsPageSize is how many rows one /torrents request asks for.
+	torrentsPageSize = 1000
+
 	// statusPollInterval is the gap between two /torrents/info polls while a
 	// freshly submitted magnet is still being accepted. Unchanged from the
 	// original loop — only the number of times it may repeat is now bounded.
@@ -66,7 +69,9 @@ type profileCache struct {
 	expiresAt time.Time
 }
 
-func New(dc config.Debrid, ratelimits map[string]ratelimit.Limiter) (*RealDebrid, error) {
+// New builds a client for one RealDebrid account. clientOptions apply to the
+// main and the repair client, after the defaults.
+func New(dc config.Debrid, ratelimits map[string]ratelimit.Limiter, clientOptions ...request.ClientOption) (*RealDebrid, error) {
 	headers := map[string]string{
 		"Authorization": fmt.Sprintf("Bearer %s", dc.APIKey),
 	}
@@ -137,8 +142,8 @@ func New(dc config.Debrid, ratelimits map[string]ratelimit.Limiter) (*RealDebrid
 		APIKey:                dc.APIKey,
 		accountsManager:       accounts,
 		autoExpiresLinksAfter: autoExpiresLinksAfter,
-		client:                request.New(opts...),
-		repairClient:          request.New(repairOpts...),
+		client:                request.New(append(opts, clientOptions...)...),
+		repairClient:          request.New(append(repairOpts, clientOptions...)...),
 		logger:                logger.New(dc.Name),
 		rarSemaphore:          make(chan struct{}, 2),
 		config:                dc,
@@ -1355,6 +1360,8 @@ func (r *RealDebrid) getTorrents(offset int, limit int, downloadedOnly bool) (in
 			Name:             row.Filename,
 			Bytes:            row.Bytes,
 			Progress:         row.Progress,
+			Speed:            row.Speed,
+			Seeders:          row.Seeders,
 			Status:           getStatus(row.Status),
 			ProviderStatus:   row.Status,
 			ProviderDead:     isDeadRealDebridStatus(row.Status),
@@ -1394,7 +1401,7 @@ func (r *RealDebrid) GetTorrents() ([]*types.Torrent, error) {
 }
 
 func (r *RealDebrid) listTorrents(downloadedOnly bool) ([]*types.Torrent, error) {
-	limit := 1000
+	limit := torrentsPageSize
 	if r.config.Limit != 0 {
 		limit = r.config.Limit
 	}
@@ -1422,6 +1429,36 @@ func (r *RealDebrid) listTorrents(downloadedOnly bool) ([]*types.Torrent, error)
 	}
 
 	return allTorrents, nil
+}
+
+// ListStatuses reads the state of the given torrents from the listing. It pages
+// until it has seen every id or the listing ends.
+//
+// config.Limit is not applied: it cuts a listing short, which is fine for a
+// library view and wrong here.
+func (r *RealDebrid) ListStatuses(ids []string) (map[string]*types.Torrent, error) {
+	missing := make(map[string]struct{}, len(ids))
+	for _, id := range ids {
+		missing[id] = struct{}{}
+	}
+	found := make(map[string]*types.Torrent, len(ids))
+	for offset := 0; len(missing) > 0; {
+		fetched, torrents, err := r.getTorrents(offset, torrentsPageSize, false)
+		if err != nil {
+			return nil, err
+		}
+		if fetched == 0 {
+			break
+		}
+		for _, torrent := range torrents {
+			if _, wanted := missing[torrent.Id]; wanted {
+				found[torrent.Id] = torrent
+				delete(missing, torrent.Id)
+			}
+		}
+		offset += fetched
+	}
+	return found, nil
 }
 
 func (r *RealDebrid) RefreshDownloadLinks() error {

@@ -120,6 +120,8 @@ type TorrentsResponse struct {
 	Added    time.Time `json:"added"`
 	Links    []string  `json:"links"`
 	Ended    time.Time `json:"ended"`
+	Speed    int64     `json:"speed"`   // only while downloading, compressing or uploading
+	Seeders  int       `json:"seeders"` // only while downloading or converting the magnet
 }
 
 type DownloadsResponse struct {

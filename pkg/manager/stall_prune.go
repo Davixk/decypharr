@@ -221,6 +221,23 @@ func (m *Manager) pruneStalledDownloads(ctx context.Context, settings stallPrune
 				"untouched rather than failed while still holding it. Their slots stay occupied and they will " +
 				"be retried next sweep. If this repeats, the placement needs deleting on the provider directly.")
 	}()
+	// A torrent that did not move is polled less often, so its row can be minutes
+	// old. Bring those up to date first: the verdict must rest on the same
+	// evidence, at the same sweep, as if they had been polled on every tick.
+	var backedOff []*storage.Entry
+	for _, entry := range entries {
+		if prunableReason(entry, settings, now) != "" && m.statusBackoff.backedOff(entry) {
+			backedOff = append(backedOff, entry)
+		}
+	}
+	unanswered := m.refreshBackedOff(backedOff)
+	if len(unanswered) > 0 {
+		m.logger.Warn().
+			Int("unanswered", len(unanswered)).
+			Msg("Stall prune: these torrents look stalled, but the provider did not confirm it just now. " +
+				"Leaving them alone; the next sweep asks again")
+	}
+
 	for _, entry := range entries {
 		if err := ctx.Err(); err != nil {
 			return pruned
@@ -232,6 +249,11 @@ func (m *Manager) pruneStalledDownloads(ctx context.Context, settings stallPrune
 			return pruned
 		}
 		if prunableReason(entry, settings, now) == "" {
+			continue
+		}
+		if _, unknown := unanswered[entry.InfoHash]; unknown {
+			// The provider did not answer, so the row may hide recent progress. A
+			// wrong failure costs the arr a full search; the next sweep asks again.
 			continue
 		}
 		// Re-read before deleting: the listing is a snapshot, and an entry that

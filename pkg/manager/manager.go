@@ -133,6 +133,11 @@ type Manager struct {
 	// duplicate goroutines from processing the same entry when the scheduler
 	// re-fires before the previous pass has updated the queue row.
 	processingEntries *xsync.Map[string, struct{}]
+	// statusBackoff spaces out the status polls of torrents that do not move.
+	statusBackoff statusBackoff
+	// statusChecks bounds, per provider name, the single-torrent checks that a
+	// listing could not answer (chan struct{}).
+	statusChecks sync.Map
 
 	// Unified active-download queue for torrent and NZB imports.
 	jobQueue       *JobQueue

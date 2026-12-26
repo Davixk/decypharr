@@ -75,3 +75,14 @@ type Client interface {
 	SpeedTest(ctx context.Context) types.SpeedTestResult
 	SupportsCheck() bool
 }
+
+// StatusLister is a Client that can answer for many torrents with one listing,
+// so the cost of polling does not grow with the number of torrents.
+type StatusLister interface {
+	// ListStatuses returns the listed torrents among ids, by id. They carry state,
+	// progress, speed and seeders, but no files.
+	//
+	// ⚠️ An id missing from the result is UNKNOWN, not gone: a listing can shift
+	// between two pages. Ask CheckStatus before concluding anything.
+	ListStatuses(ids []string) (map[string]*types.Torrent, error)
+}

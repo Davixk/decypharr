@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -52,6 +54,8 @@ func TestRequestsAreRankedByWhatWaitsForThem(t *testing.T) {
 		switch r.URL.Path {
 		case "/unrestrict/link/":
 			fmt.Fprint(w, `{"download":"https://cdn.example/a.mkv","link":"https://real-debrid.com/d/ABCDEFGHIJKLM"}`)
+		case "/torrents":
+			fmt.Fprint(w, `[]`)
 		default:
 			fmt.Fprint(w, `{}`)
 		}
@@ -66,6 +70,7 @@ func TestRequestsAreRankedByWhatWaitsForThem(t *testing.T) {
 			return err
 		}, utils.PriorityHigh},
 		"profile": {func(r *RealDebrid) error { _, err := r.GetProfile(); return err }, utils.PriorityHigh},
+		"listing": {func(r *RealDebrid) error { _, err := r.ListStatuses([]string{"1"}); return err }, utils.PriorityNormal},
 		"sync":    {func(r *RealDebrid) error { return r.UpdateTorrent(&types.Torrent{Id: "1"}) }, utils.PriorityLow},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -77,6 +82,44 @@ func TestRequestsAreRankedByWhatWaitsForThem(t *testing.T) {
 				t.Fatalf("ranked %v, want one request at %d", limiter.ranks, test.want)
 			}
 		})
+	}
+}
+
+// RealDebrid may return fewer rows than asked for, and config.Limit cuts the
+// library listing short. Neither may hide a torrent from its status poll.
+func TestListStatusesReadsPastShortPages(t *testing.T) {
+	const total, page = 23, 5
+	var requests atomic.Int32
+	client, _ := budgetClient(t, func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		offset, _ := strconv.Atoi(r.URL.Query().Get("offset"))
+		var rows []string
+		for i := offset; i < min(offset+page, total); i++ {
+			rows = append(rows, fmt.Sprintf(`{"id":"%d","status":"downloading","progress":%d,"speed":7,"seeders":3,"added":"2026-01-01T00:00:00Z"}`, i, i))
+		}
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprintf(w, "[%s]", strings.Join(rows, ","))
+	})
+	client.config.Limit = page
+
+	rows, err := client.ListStatuses([]string{"2", "22"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := rows["22"]; got == nil || got.Progress != 22 || got.Speed != 7 || got.Seeders != 3 {
+		t.Fatalf("row 22 = %+v, want its progress, speed and seeders", got)
+	}
+
+	requests.Store(0)
+	if rows, err = client.ListStatuses([]string{"2"}); err != nil || rows["2"] == nil {
+		t.Fatalf("row 2 = %v, %v", rows["2"], err)
+	}
+	if got := requests.Load(); got != 1 {
+		t.Fatalf("read %d pages for a torrent on the first one", got)
+	}
+
+	if rows, err = client.ListStatuses([]string{"gone"}); err != nil || len(rows) != 0 {
+		t.Fatalf("a torrent that is not listed = %v, %v, want no row and no error", rows, err)
 	}
 }
 

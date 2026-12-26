@@ -295,6 +295,11 @@ func (m *Manager) processTorrentJob(ctx context.Context, job *Job) error {
 		if err := m.queue.Update(job.Entry); err != nil {
 			return err
 		}
+		if m.statusLister(job.Entry.ActiveProvider) != nil {
+			// The next queue tick asks for every row at once. A restart resumes the
+			// whole queue, and one request per row would spend the budget for minutes.
+			return nil
+		}
 		m.processingEntries.Store(job.Entry.InfoHash, struct{}{})
 		m.processQueuedTorrent(job.Entry)
 		return nil
@@ -552,9 +557,11 @@ func (m *Manager) processQueuedEntries() {
 		m.logger.Error().Err(err).Msg("Failed to read the download queue; skipping this processing pass")
 		return
 	}
+	m.statusBackoff.retain(queueEntries)
 	if len(queueEntries) == 0 {
 		return
 	}
+	listed := make(map[string][]*storage.Entry) // by provider
 	for _, entry := range queueEntries {
 		// Parse only active downloading torrents
 		if entry.State != storage.EntryStateDownloading {
@@ -572,9 +579,14 @@ func (m *Manager) processQueuedEntries() {
 			continue
 		}
 		if entry.IsTorrent() {
-			if entry.ActiveProvider != "" {
+			switch {
+			case entry.ActiveProvider == "":
+				m.processingEntries.Delete(entry.InfoHash)
+			case m.statusLister(entry.ActiveProvider) != nil:
+				listed[entry.ActiveProvider] = append(listed[entry.ActiveProvider], entry)
+			case m.statusBackoff.due(entry, time.Now()):
 				go m.processQueuedTorrent(entry)
-			} else {
+			default:
 				m.processingEntries.Delete(entry.InfoHash)
 			}
 		} else if entry.IsNZB() {
@@ -582,6 +594,9 @@ func (m *Manager) processQueuedEntries() {
 		} else {
 			m.processingEntries.Delete(entry.InfoHash)
 		}
+	}
+	for provider, entries := range listed {
+		go m.pollListedStatuses(provider, m.statusLister(provider), entries, false)
 	}
 }
 
@@ -668,27 +683,29 @@ func (m *Manager) processQueuedNZB(entry *storage.Entry) {
 	}
 }
 
-func (m *Manager) processQueuedTorrent(entry *storage.Entry) {
+// processQueuedTorrent asks the provider about one queued torrent and applies the
+// answer. It reports false when there was no answer, so the row may be stale.
+func (m *Manager) processQueuedTorrent(entry *storage.Entry) bool {
 	defer m.processingEntries.Delete(entry.InfoHash)
 	current, err := m.queue.RefreshSnapshot(entry)
 	if err != nil {
 		m.logger.Warn().Err(err).Str("name", entry.Name).Msg("Failed to refresh queued torrent generation")
-		return
+		return false
 	}
 	if !current {
-		return
+		return true
 	}
 	placement := entry.GetActiveProvider()
 	if placement == nil {
 		m.failQueuedEntry(entry, "no-active-placement", fmt.Errorf("no active placement found"))
-		return
+		return true
 	}
 
 	client := m.ProviderClient(entry.ActiveProvider)
 	if client == nil {
 		m.failQueuedEntry(entry, "provider-client-missing",
 			fmt.Errorf("debrid client not found: %s", entry.ActiveProvider))
-		return
+		return true
 	}
 
 	magnet, err := utils.GetMagnetInfo(entry.Magnet, m.config.AlwaysRmTrackerUrls)
@@ -719,7 +736,7 @@ func (m *Manager) processQueuedTorrent(entry *storage.Entry) {
 			Str("infohash", entry.InfoHash).
 			Str("name", entry.Name).
 			Msg("Status check failed; keeping the download and asking again on the next tick")
-		return
+		return false
 	}
 	if err != nil {
 		// THE PROVIDER DROPPED A TRANSFER IT HAD ALREADY ACCEPTED.
@@ -734,11 +751,16 @@ func (m *Manager) processQueuedTorrent(entry *storage.Entry) {
 		m.failQueuedEntry(entry, "provider-status-check:"+entry.ActiveProvider,
 			fmt.Errorf("provider %s rejected a status check for its own transfer %s: %w",
 				entry.ActiveProvider, placement.ID, err))
-		return
+		return true
 	}
 
-	debridTorrent = dbT
+	m.applyTorrentStatus(entry, dbT)
+	return true
+}
 
+// applyTorrentStatus records what the provider said about a queued torrent and
+// starts the post-download action once it is complete.
+func (m *Manager) applyTorrentStatus(entry *storage.Entry, debridTorrent *debridTypes.Torrent) {
 	if debridTorrent == nil {
 		m.failQueuedEntry(entry, "provider-entry-missing:"+entry.ActiveProvider,
 			fmt.Errorf("debrid entry not found"))
@@ -757,6 +779,8 @@ func (m *Manager) processQueuedTorrent(entry *storage.Entry) {
 	entry.Size = debridTorrent.GetSize()
 	entry.Seeders = debridTorrent.Seeders
 	entry.UpdatedAt = time.Now()
+
+	m.statusBackoff.observe(entry, entry.UpdatedAt)
 
 	// Update placement progress
 	if placement := entry.GetActiveProvider(); placement != nil {
