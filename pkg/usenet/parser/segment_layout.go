@@ -354,6 +354,11 @@ func getNZBSegments(index int, file manifest.File, group *FileGroup) (int64, []s
 			// fallback to estimation for this last segment.
 			// Threshold: if difference > 1.5 segments
 			isSizeMismatch := false
+			if file.Partial {
+				// What the header counts beyond this article lies in ones that are
+				// not listed.
+				fileSize = min(fileSize, fullSegsSize+metadata.segmentSize)
+			}
 			expectedTotal := fullSegsSize + metadata.segmentSize // rough estimate
 			diff := fileSize - expectedTotal
 			if diff < 0 {

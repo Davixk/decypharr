@@ -46,6 +46,9 @@ type File struct {
 	BaseFilename  string
 	TotalSegments int
 	Bytes         int64
+	// Partial says that the file may go on after its last segment here, because the
+	// list does not come from an NZB. See usenet.storedManifest.
+	Partial bool
 }
 
 // Segment is one article reference from an NZB file entry. Bytes is the

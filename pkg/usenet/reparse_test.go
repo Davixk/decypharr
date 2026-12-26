@@ -3,13 +3,17 @@ package usenet
 import (
 	"bytes"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/crc32"
+	"math/rand/v2"
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -651,6 +655,338 @@ func TestReparseReportsTheDeclaredSize(t *testing.T) {
 			stored, err := u.GetNZB(parsed.ID)
 			if err != nil || stored.Files[0].Size != int64(tc.size) {
 				t.Fatalf("stored = %+v, %v; want the new map", stored, err)
+			}
+		})
+	}
+}
+
+// storeSizes writes what a parser stores that takes size for the decoded size of
+// every article: the articles are all there, but only the first bytes of each are
+// served.
+func storeSizes(nzb *storage.NZB, size int64) {
+	nzb.TotalSize = 0
+	for i := range nzb.Files {
+		file := &nzb.Files[i]
+		file.Size = 0
+		for j := range file.Segments {
+			s := &file.Segments[j]
+			s.Bytes = min(s.Bytes, size)
+			s.StartOffset, s.EndOffset = file.Size, file.Size+s.Bytes-1
+			file.Size += s.Bytes
+		}
+		nzb.TotalSize += file.Size
+	}
+}
+
+func noise(n int) []byte {
+	out := make([]byte, n)
+	source := rand.New(rand.NewPCG(1, 2))
+	for i := range out {
+		out[i] = byte(source.Uint32())
+	}
+	return out
+}
+
+func reparseStored(t *testing.T, u *Usenet, id string, opts ReparseOptions, wantAction string) *ReparseResult {
+	t.Helper()
+	opts.Stored = true
+	result, err := u.Reparse(t.Context(), id, nil, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Action != wantAction || result.Source != ReparseSourceStored {
+		t.Fatalf("action = %s from %q (reasons %q, error %q, files %+v), want %s", result.Action, result.Source, result.Reasons, result.Error, result.Files, wantAction)
+	}
+	return result
+}
+
+// A parser stored 258,048 bytes for every article of 716,800. The map itself is
+// enough to repair that.
+func TestReparseStoredMapWithWrongSizes(t *testing.T) {
+	u, server := newNewsUsenet(t)
+	const articleSize, storedSize = 716_800, 258_048
+	content := noise(4_000_000)
+	movie := matroska(uint64(len(content)), content)
+	document := server.Post(articleSize, testutil.PostedFile{Name: "movie.mkv", Data: movie})
+	parsed, groups, err := u.analyzer.Parse(t.Context(), "Release.nzb", document)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if parsed, err = u.analyzer.Process(t.Context(), parsed, groups); err != nil {
+		t.Fatal(err)
+	}
+	parsed.Status = NZBStatusCompleted
+	storeSizes(parsed, storedSize)
+	wrong := parsed.Files[0].Size
+	if len(parsed.Files[0].Segments) != 6 || wrong != 6*storedSize {
+		t.Fatalf("the wrong map has %d bytes in %d segments", wrong, len(parsed.Files[0].Segments))
+	}
+	mustAddNZB(t, u.nzbStorage, parsed)
+	p := &importedPost{u: u, id: parsed.ID}
+	old := p.metaLocked(t)
+
+	// Without an NZB there is nothing to do, unless the stored map is asked for.
+	p.reparse(t, ReparseOptions{}, ReparseNoSource)
+
+	result := reparseStored(t, u, parsed.ID, ReparseOptions{DryRun: true}, ReparseWouldRepair)
+	if len(result.Files) != 1 || len(result.Reasons) != 0 {
+		t.Fatalf("files %+v, reasons %q", result.Files, result.Reasons)
+	}
+	if f := result.Files[0]; f.SizeCheck != SizeCheckMatch || f.DeclaredSize != int64(len(movie)) || f.NewSize != int64(len(movie)) || f.Stored.Size != wrong {
+		t.Errorf("reported %+v, want %d bytes and a match", f, len(movie))
+	}
+	if ids := *result.MessageIDs; ids != (ReparseMessageIDs{Stored: 6, Parsed: 6, StoredInNZB: 6}) {
+		t.Errorf("message IDs = %+v", ids)
+	}
+	if !bytes.Equal(p.metaLocked(t), old) {
+		t.Fatal("a dry run wrote metadata")
+	}
+
+	journal := NewReparseJournal()
+	commit := func(c ReparseCommit) error { _, err := journal.Append(p.id, c, nil); return err }
+	reparseStored(t, u, parsed.ID, ReparseOptions{Commit: commit}, ReparseRepaired)
+	if !bytes.Equal(p.serve(t, "Release.mkv", int64(len(movie))), movie) {
+		t.Error("the repaired map does not serve the posted file")
+	}
+	if _, records, err := journal.Close(); err != nil || records != 1 {
+		t.Errorf("journal has %d records, %v", records, err)
+	}
+	if again := reparseStored(t, u, parsed.ID, ReparseOptions{}, ReparseUnchanged); len(again.Files) != 0 {
+		t.Errorf("a whole file is reported after the repair: %+v", again.Files)
+	}
+}
+
+// The volumes behind an archived file are found again from the article numbers.
+func TestReparseStoredArchives(t *testing.T) {
+	for _, tc := range []struct{ dir, password string }{
+		{"rar5-multi", ""}, {"rar4-multi", ""}, {"rar5-files", ""}, {"7z-firstsmall", ""}, {"7z-single", ""}, {"7z-solid", ""},
+		{"zip-split", ""}, {"zip-stored", ""}, {"rar5-aes", "secret"}, {"rar4-hp", "secret"}, {"7z-aes", "secret"},
+	} {
+		t.Run(tc.dir, func(t *testing.T) {
+			p := importPost(t, tc.dir, tc.password)
+			imported, err := p.u.GetNZB(p.id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ids := imported.FileIDs()
+			want := make([][]byte, len(ids))
+			for i, id := range ids {
+				want[i] = p.serve(t, id, imported.Files[i].Size)
+			}
+			p.change(t, func(nzb *storage.NZB) { storeSizes(nzb, 3600) })
+			if bytes.Equal(p.serve(t, ids[0], min(imported.Files[0].Size, 3700)), want[0][:min(len(want[0]), 3700)]) {
+				t.Fatal("the wrong map serves the right bytes; it proves nothing")
+			}
+			reparseStored(t, p.u, p.id, ReparseOptions{}, ReparseRepaired)
+			repaired, err := p.u.GetNZB(p.id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := repaired.FileIDs(); !slices.Equal(got, ids) {
+				t.Fatalf("files %q, want %q", got, ids)
+			}
+			for i, id := range ids {
+				if !bytes.Equal(p.serve(t, id, int64(len(want[i]))), want[i]) || repaired.Files[i].Size != int64(len(want[i])) {
+					t.Errorf("%s is not served as it was imported", id)
+				}
+			}
+		})
+	}
+}
+
+// rarVolumes stores one file in a RAR5 set. Every volume ends with padding that
+// belongs to no file, like a recovery record.
+func rarVolumes(name string, data []byte, perVolume, padding int) []testutil.PostedFile {
+	header := func(content []byte) []byte {
+		content = append(binary.AppendUvarint(nil, uint64(len(content))), content...)
+		return append(binary.LittleEndian.AppendUint32(nil, crc32.ChecksumIEEE(content)), content...)
+	}
+	var out []testutil.PostedFile
+	for part := range slices.Chunk(data, perVolume) {
+		n := len(out)
+		main := []byte{testRAR5HeaderTypeMain, 0, 0x01}
+		flags, more := byte(testRAR5HeaderFlagDataArea), byte(0)
+		if n > 0 {
+			main = []byte{testRAR5HeaderTypeMain, 0, 0x01 | 0x02, byte(n)}
+			flags |= 0x08
+		}
+		if (n+1)*perVolume < len(data) {
+			flags |= 0x10
+			more = 1
+		}
+		file := binary.AppendUvarint([]byte{testRAR5HeaderTypeFile, flags}, uint64(len(part)))
+		file = binary.AppendUvarint(append(file, 0), uint64(len(data)))
+		file = append(append(file, 0, 0, 1, byte(len(name))), name...) // attributes, stored, Unix
+		out = append(out, testutil.PostedFile{Name: fmt.Sprintf("post.part%02d.rar", n+1), Data: slices.Concat([]byte(testRAR5Signature),
+			header(main), header(file), part, header([]byte{testRAR5HeaderTypeEndOfArc, 0, more}), make([]byte, padding))})
+	}
+	return out
+}
+
+// What the stored map lacks cannot come back. Then nothing is written, and the
+// report says that the file is short.
+func TestReparseStoredMapThatLacksArticles(t *testing.T) {
+	const articleSize, storedSize = 50_000, 18_000
+	content := noise(2_000_000)
+	movie := matroska(uint64(len(content)), content)
+	var pieces []testutil.PostedFile
+	for part := range slices.Chunk(movie, 500_000) {
+		pieces = append(pieces, testutil.PostedFile{Name: fmt.Sprintf("piece.part%d.mkv", len(pieces)+1), Data: part})
+	}
+	without := func(posts ...string) func(*storage.NZBFile) {
+		return func(file *storage.NZBFile) {
+			file.Segments = slices.DeleteFunc(file.Segments, func(s storage.NZBSegment) bool {
+				return slices.ContainsFunc(posts, func(post string) bool { return strings.HasPrefix(bareMessageID(s.MessageID), post) })
+			})
+		}
+	}
+	for name, tc := range map[string]struct {
+		files  []testutil.PostedFile
+		change func(*storage.NZBFile)
+		size   int64 // that the map stores for each article
+		action string
+		reason string // in the error
+		check  string // of the file, or empty if it is not reported
+	}{
+		"whole set":                   {rarVolumes("movie.mkv", movie, 300_000, 0), without(), storedSize, ReparseWouldRepair, "", SizeCheckMatch},
+		"set with unlisted ends":      {rarVolumes("movie.mkv", movie, 300_000, 170_000), without(), storedSize, ReparseWouldRepair, "", SizeCheckMatch},
+		"set without a volume":        {rarVolumes("movie.mkv", movie, 300_000, 0), without("post.part03.rar-"), storedSize, ReparseParseError, "volume", SizeCheckShort},
+		"set without its last":        {rarVolumes("movie.mkv", movie, 300_000, 0), without("post.part07.rar-"), storedSize, ReparseParseError, "volume", SizeCheckShort},
+		"set without an article":      {rarVolumes("movie.mkv", movie, 300_000, 0), without("post.part03.rar-4"), storedSize, ReparseParseError, "lacks an article", SizeCheckShort},
+		"set, a volume lacks its end": {rarVolumes("movie.mkv", movie, 300_000, 0), without("post.part03.rar-7"), storedSize, ReparseParseError, "volume", SizeCheckShort},
+		"set, right sizes, no third":  {rarVolumes("movie.mkv", movie, 300_000, 0), without("post.part03.rar-"), articleSize, ReparseParseError, "volume", SizeCheckShort},
+		"loose file":                  {[]testutil.PostedFile{{Name: "movie.mkv", Data: movie}}, without(), articleSize, ReparseUnchanged, "", ""},
+		"loose file without its end":  {[]testutil.PostedFile{{Name: "movie.mkv", Data: movie}}, without("movie.mkv-40", "movie.mkv-41"), articleSize, ReparseUnchanged, "", SizeCheckShort},
+		"the same, wrong sizes":       {[]testutil.PostedFile{{Name: "movie.mkv", Data: movie}}, without("movie.mkv-40", "movie.mkv-41"), storedSize, ReparseWouldRepair, "", SizeCheckShort},
+		"pieces":                      {pieces, without(), storedSize, ReparseWouldRepair, "", SizeCheckMatch},
+		"pieces, one missing":         {pieces, without("piece.part3.mkv-"), articleSize, ReparseUnchanged, "", SizeCheckShort},
+	} {
+		t.Run(name, func(t *testing.T) {
+			u, server := newNewsUsenet(t) // its own, as articles are cached by ID
+			document := server.Post(articleSize, tc.files...)
+			parsed, groups, err := u.analyzer.Parse(t.Context(), "Release.nzb", document)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if parsed, err = u.analyzer.Process(t.Context(), parsed, groups); err != nil {
+				t.Fatal(err)
+			}
+			parsed.Status = NZBStatusCompleted
+			tc.change(&parsed.Files[0])
+			storeSizes(parsed, tc.size)
+			mustAddNZB(t, u.nzbStorage, parsed)
+			p := &importedPost{u: u, id: parsed.ID}
+			old := p.metaLocked(t)
+
+			result := reparseStored(t, u, parsed.ID, ReparseOptions{DryRun: true}, tc.action)
+			if !strings.Contains(result.Error, tc.reason) || result.Retryable || (result.Error != "") != (tc.action == ReparseParseError) {
+				t.Errorf("error %q, retryable %v", result.Error, result.Retryable)
+			}
+			if tc.check == "" {
+				if len(result.Files) != 0 {
+					t.Errorf("a whole file is reported: %+v", result.Files)
+				}
+			} else if len(result.Files) != 1 || result.Files[0].SizeCheck != tc.check || result.Files[0].DeclaredSize != int64(len(movie)) {
+				t.Fatalf("files = %+v, want one that is %s", result.Files, tc.check)
+			}
+			commit := func(ReparseCommit) error {
+				if tc.action != ReparseWouldRepair {
+					t.Error("something was committed")
+				}
+				return nil
+			}
+			if tc.action != ReparseWouldRepair {
+				reparseStored(t, u, parsed.ID, ReparseOptions{Force: true, AllowDifferentPost: true, Commit: commit}, tc.action)
+				if !bytes.Equal(p.metaLocked(t), old) {
+					t.Error("metadata was written")
+				}
+				return
+			}
+			reparseStored(t, u, parsed.ID, ReparseOptions{Commit: commit}, ReparseRepaired)
+			size := result.Files[0].NewSize
+			if got := p.serve(t, parsed.Files[0].Name, size); !bytes.Equal(got, movie[:size]) {
+				t.Error("the repaired map does not serve the posted bytes")
+			}
+		})
+	}
+}
+
+// A provider that does not answer says nothing about the stored map.
+func TestReparseStoredMapDuringAnOutage(t *testing.T) {
+	p := importPost(t, "7z-aes-tail", "secret")
+	p.server.Close()
+	p.change(t, func(nzb *storage.NZB) {
+		for i := range nzb.Files[0].Segments {
+			nzb.Files[0].Segments[i].MessageID = fmt.Sprintf("later%d@serve", i) // not cached
+		}
+	})
+	if result := reparseStored(t, p.u, p.id, ReparseOptions{}, ReparseParseError); !result.Retryable || len(result.Files) != 0 {
+		t.Errorf("retryable %v, files %+v", result.Retryable, result.Files)
+	}
+}
+
+func TestStoredManifest(t *testing.T) {
+	// file maps articles like "a1": the first letter is the posted file.
+	file := func(name string, kind storage.NZBFileType, articles ...string) storage.NZBFile {
+		f := storage.NZBFile{Name: name, FileType: kind, Groups: []string{"alt.test"}}
+		for _, id := range articles {
+			number, _ := strconv.Atoi(id[1:])
+			s := storage.NZBSegment{Number: number, MessageID: id, Bytes: 1, Group: "post"}
+			if id[0] == '-' {
+				s.MessageID = ""
+			}
+			f.Segments = append(f.Segments, s)
+		}
+		return f
+	}
+	const rar, sevenZip, zip, media = storage.NZBFileTypeRar, storage.NZBFileTypeSevenZip, storage.NZBFileTypeZip, storage.NZBFileTypeMedia
+	for name, tc := range map[string]struct {
+		files []storage.NZBFile
+		want  []string // name: articles
+		err   string
+	}{
+		"loose file":         {files: []storage.NZBFile{file("a.mkv", media, "a1", "a2", "a3")}, want: []string{"a.mkv: a1 a2 a3"}},
+		"numbered from zero": {files: []storage.NZBFile{file("a.mkv", media, "a0", "a1")}, want: []string{"a.mkv: a0 a1"}},
+		"pieces":             {files: []storage.NZBFile{file("a.mkv", media, "a1", "a2", "b1")}, want: []string{"a.mkv.001: a1 a2", "a.mkv.002: b1"}},
+		"files that meet in a volume": {files: []storage.NZBFile{file("1.mkv", rar, "a1", "a2", "b1", "b2"), file("2.mkv", rar, "b2", "b3", "c1"), file("3.mkv", rar, "c1", "c2")},
+			want: []string{"stored set 1.part001.rar: a1 a2", "stored set 1.part002.rar: b1 b2 b3", "stored set 1.part003.rar: c1 c2"}},
+		"two sets": {files: []storage.NZBFile{file("1.mkv", sevenZip, "a1", "b1"), file("2.mkv", zip, "c1", "d1"), file("3.mkv", zip, "e1")},
+			want: []string{"stored set 1.7z.001: a1", "stored set 1.7z.002: b1", "stored set 2.z01: c1", "stored set 2.zip: d1", "stored set 3.zip: e1"}},
+		"nested volumes that meet in an article": {files: []storage.NZBFile{file("1.mkv", rar, "a1", "a2", "a2", "a3")}, want: []string{"stored set 1.part001.rar: a1 a2 a3"}},
+
+		"an article in two places":   {files: []storage.NZBFile{file("1.mkv", rar, "a1", "b1", "a2", "b1")}, err: "two places"},
+		"a gap":                      {files: []storage.NZBFile{file("a.mkv", media, "a1", "a3")}, err: "lacks an article"},
+		"an empty message ID":        {files: []storage.NZBFile{file("a.mkv", media, "a1", "-2", "a3")}, err: "lacks an article"},
+		"a volume without its start": {files: []storage.NZBFile{file("1.mkv", rar, "a1", "a2", "b2", "b3")}, err: "lacks an article"},
+		"a file without its start":   {files: []storage.NZBFile{file("a.mkv", media, "a2", "a3")}, err: "lacks an article"},
+		"files out of order":         {files: []storage.NZBFile{file("2.mkv", rar, "b2", "b3", "c1"), file("1.mkv", rar, "a1", "b1", "b2")}, err: "does not tell"},
+		"volumes out of order":       {files: []storage.NZBFile{file("1.mkv", rar, "a1", "b1", "c1"), file("2.mkv", rar, "b1", "d1")}, err: "does not tell"},
+		"no articles":                {files: []storage.NZBFile{file("a.mkv", media)}, err: "no articles"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			document, err := storedManifest(&storage.NZB{Files: tc.files, Password: "secret"})
+			if tc.err != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.err) {
+					t.Fatalf("error %v, want %q", err, tc.err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			var got []string
+			for _, f := range document.Files {
+				var ids []string
+				for _, s := range f.Segments {
+					ids = append(ids, s.MessageID)
+				}
+				got = append(got, f.Filename+": "+strings.Join(ids, " "))
+				if !f.Partial || !slices.Equal(f.Groups, []string{"alt.test"}) {
+					t.Errorf("%s: partial %v, groups %q", f.Filename, f.Partial, f.Groups)
+				}
+			}
+			if !slices.Equal(got, tc.want) || document.Metadata["password"] != "secret" {
+				t.Errorf("posted files %q, want %q", got, tc.want)
 			}
 		})
 	}

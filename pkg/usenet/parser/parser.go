@@ -84,19 +84,27 @@ func (p *NZBParser) FilterUnobserved(messageIDs []string) []string {
 }
 
 func (p *NZBParser) Parse(ctx context.Context, filename string, content []byte) (nzb *storage.NZB, groups map[string]*FileGroup, err error) {
-	ctx = withSlots(ctx, p.maxConcurrent)
-	// Recover from panics to prevent crashes
-	defer func() {
-		if r := recover(); r != nil {
-			p.logger.Error().Interface("panic", r).Str("filename", filename).Msg("Panic recovered in Parse")
-			err = fmt.Errorf("parse panic: %v", r)
-		}
-	}()
-
+	defer p.recoverParse(filename, &err)
 	raw, err := manifest.Decode(bytes.NewReader(content))
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to parse NZB content: %w", err)
 	}
+	return p.ParseManifest(ctx, filename, raw)
+}
+
+// recoverParse keeps a panic of the parser from ending the process. It has to be
+// deferred directly.
+func (p *NZBParser) recoverParse(filename string, err *error) {
+	if r := recover(); r != nil {
+		p.logger.Error().Interface("panic", r).Str("filename", filename).Msg("Panic recovered in Parse")
+		*err = fmt.Errorf("parse panic: %v", r)
+	}
+}
+
+// ParseManifest is Parse for an NZB that is already decoded.
+func (p *NZBParser) ParseManifest(ctx context.Context, filename string, raw *manifest.Manifest) (nzb *storage.NZB, groups map[string]*FileGroup, err error) {
+	ctx = withSlots(ctx, p.maxConcurrent)
+	defer p.recoverParse(filename, &err)
 
 	// Create base NZB structure
 	nzb = &storage.NZB{

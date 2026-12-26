@@ -44,6 +44,11 @@ import (
 // that differs is reported with the size that its container declares instead, so the
 // operator can tell which repairs restore a file and which do so only in part.
 //
+// WITHOUT AN NZB, the stored map itself can be the source (ReparseOptions.Stored). It
+// still lists the articles, and each one tells its own size. That repairs a map with
+// wrong sizes or offsets. It cannot bring back an article that the map lacks, so an
+// entry that is not repaired is reported with the files that stay short.
+//
 // REVERSIBILITY. The caller gets the stored bytes before they are replaced and
 // journals them, see ReparseJournal.
 
@@ -57,6 +62,9 @@ const (
 	ReparseParseError  = "parse_error"
 )
 
+// ReparseSourceStored is the source of a repair from the stored map.
+const ReparseSourceStored = "stored"
+
 const (
 	reasonDifferentPost   = "different post (message-ids differ)"
 	reasonRecoversVolumes = "recovers_dropped_volumes"
@@ -67,6 +75,8 @@ type ReparseOptions struct {
 	DryRun             bool
 	Force              bool
 	AllowDifferentPost bool
+	// Stored takes the stored map as the source instead of an NZB.
+	Stored bool
 	// Commit runs after every check has passed and before the metadata is
 	// replaced. An error from it keeps the stored metadata. Reparse returns the
 	// error along with the result.
@@ -83,12 +93,14 @@ type ReparseCommit struct {
 // ReparseResult says how the stored map of one NZB compares to a new parse.
 type ReparseResult struct {
 	Action  string   `json:"action"`
-	Source  string   `json:"source,omitempty"`  // "upload", or the name of the file on disk
+	Source  string   `json:"source,omitempty"`  // "upload", ReparseSourceStored, or the name of the file on disk
 	Reasons []string `json:"reasons,omitempty"` // of a conflict, what was overridden, or what a repair recovers
 	Error   string   `json:"error,omitempty"`
 	// Retryable: the providers did not answer, so nothing is known yet.
-	Retryable  bool               `json:"retryable,omitempty"`
-	Files      []ReparseFile      `json:"files,omitempty"` // those that differ
+	Retryable bool `json:"retryable,omitempty"`
+	// Files are those that differ. If a stored map could not be repaired from itself,
+	// they are those that it does not serve whole, or not for certain.
+	Files      []ReparseFile      `json:"files,omitempty"`
 	MessageIDs *ReparseMessageIDs `json:"message_ids,omitempty"`
 	// FailedMarks are the files whose permanent-failure mark a repair clears.
 	FailedMarks []string `json:"failed_marks,omitempty"`
@@ -106,8 +118,9 @@ type ReparseFile struct {
 	Stored  *ReparseFileState `json:"stored,omitempty"`
 	Parsed  *ReparseFileState `json:"parsed,omitempty"`
 
-	// These compare the new map to its container. They are absent for a file that
-	// the new parse lacks. DeclaredSize is absent when SizeCheck is unknown.
+	// These compare the new map to its container, or the stored one where that stays.
+	// They are absent for a file that the new parse lacks. DeclaredSize is absent when
+	// SizeCheck is unknown.
 	DeclaredSize int64  `json:"declared_size,omitempty"`
 	NewSize      int64  `json:"new_size,omitempty"`
 	SizeCheck    string `json:"size_check,omitempty"` // match, short or unknown
@@ -142,8 +155,9 @@ func (ids *ReparseMessageIDs) samePost() bool {
 
 // Reparse parses the source of a stored NZB again and, unless opts.DryRun,
 // replaces the stored file map with the result. upload is the NZB document; when
-// it is empty, a source that is still on disk is used. It never touches the
-// entry, a provider placement or an arr.
+// it is empty, a source that is still on disk is used. The stored map is only a
+// source on request (opts.Stored), never in place of an NZB that is not there. It
+// never touches the entry, a provider placement or an arr.
 //
 // It returns an error only when the stored metadata cannot be read or written, or
 // when opts.Commit refused.
@@ -158,24 +172,202 @@ func (u *Usenet) Reparse(ctx context.Context, id string, upload []byte, opts Rep
 	}
 
 	result := &ReparseResult{Source: "upload"}
-	content := upload
-	if len(content) == 0 {
-		if content, result.Source = u.findNZBSource(stored); content == nil {
-			return &ReparseResult{Action: ReparseNoSource}, nil
+	var document *manifest.Manifest
+	if opts.Stored {
+		if len(upload) > 0 {
+			return nil, errors.New("both an NZB and the stored map were given as the source")
 		}
+		result.Source = ReparseSourceStored
+		document, err = storedManifest(stored)
+	} else {
+		content := upload
+		if len(content) == 0 {
+			if content, result.Source = u.findNZBSource(stored); content == nil {
+				return &ReparseResult{Action: ReparseNoSource}, nil
+			}
+		}
+		document, err = decodeNZBDocument(content)
 	}
-	parsed, err := u.parseAgain(ctx, stored, content)
+	var parsed *storage.NZB
+	if err == nil {
+		parsed, err = u.parseAgain(ctx, stored, document)
+	}
 	if err != nil {
 		result.Action, result.Error = ReparseParseError, err.Error()
 		result.Retryable = errors.Is(err, parser.ErrProbeInfrastructure) || ctx.Err() != nil
+		if opts.Stored && !result.Retryable {
+			u.reportStoredSizes(ctx, stored, result)
+		}
 		return result, nil
 	}
 
 	sizes := u.checkReparsedSizes(ctx, stored, parsed) // reads articles, so not under the lock
 
-	unlock := u.lockNZBLifecycle(id)
-	defer unlock()
-	return result, u.replaceFilesWithLifecycleHeld(id, parsed, sizes, content, opts, result)
+	err = func() error {
+		unlock := u.lockNZBLifecycle(id)
+		defer unlock()
+		return u.replaceFilesWithLifecycleHeld(id, parsed, sizes, document, opts, result)
+	}()
+	if err == nil && opts.Stored && result.Action == ReparseUnchanged {
+		u.reportStoredSizes(ctx, stored, result)
+	}
+	return result, err
+}
+
+func decodeNZBDocument(content []byte) (*manifest.Manifest, error) {
+	if err := validateNZB(content); err != nil {
+		return nil, err
+	}
+	document, err := manifest.Decode(bytes.NewReader(content))
+	if err != nil {
+		return nil, fmt.Errorf("failed to parse NZB content: %w", err)
+	}
+	return document, nil
+}
+
+// storedPost is one posted file as far as a stored map knows it.
+type storedPost struct {
+	groups   []string
+	segments []manifest.Segment
+}
+
+// storedManifest describes the posted files behind a stored map, as an NZB would.
+//
+// A map holds, for every file it serves, the message IDs in order and the number
+// that each article has within its posted file. So a number that does not go up
+// starts the next posted file. The rest has to be made up or left out: the names of
+// archive volumes are not stored, nor are the encoded sizes and the total number of
+// articles. Older versions stored the base name of the post as the newsgroup.
+//
+// It returns an error when the map does not tell for certain which article belongs
+// where. A wrong guess could parse without an error and serve wrong bytes.
+func storedManifest(nzb *storage.NZB) (*manifest.Manifest, error) {
+	type archiveSet struct {
+		kind  storage.NZBFileType
+		posts []*storedPost
+	}
+	document := &manifest.Manifest{Metadata: map[string]string{"password": nzb.Password}}
+	add := func(name, base string, post *storedPost) {
+		n := len(document.Files)
+		document.Files = append(document.Files, manifest.File{
+			Order: n, Number: n + 1, Filename: name, BaseFilename: base,
+			Groups: post.groups, Segments: post.segments, TotalSegments: len(post.segments), Partial: true,
+		})
+	}
+	var sets []*archiveSet
+	setOf := map[*storedPost]*archiveSet{}
+	postOf := map[string]*storedPost{}
+	for i := range nzb.Files {
+		file := &nzb.Files[i]
+		if document.Metadata["password"] == "" {
+			document.Metadata["password"] = file.Password
+		}
+		posts, err := storedPosts(file, postOf)
+		if err != nil {
+			return nil, err
+		}
+		if len(posts) == 0 {
+			return nil, fmt.Errorf("the stored map of %q lists no articles", file.Name)
+		}
+		switch file.FileType {
+		case storage.NZBFileTypeRar, storage.NZBFileTypeSevenZip, storage.NZBFileTypeZip:
+			// A file starts in the volume in which the one before it ends, or in a
+			// set of its own.
+			known := 0
+			for known < len(posts) && setOf[posts[known]] != nil {
+				known++
+			}
+			set := &archiveSet{kind: file.FileType}
+			if known > 0 {
+				set = setOf[posts[0]]
+			} else {
+				sets = append(sets, set)
+			}
+			if known > 0 && known < len(posts) && set.posts[len(set.posts)-1] != posts[known-1] {
+				return nil, fmt.Errorf("the stored map does not tell the order of the volumes of %q", file.Name)
+			}
+			for _, post := range posts[known:] {
+				if setOf[post] != nil {
+					return nil, fmt.Errorf("the stored map does not tell the order of the volumes of %q", file.Name)
+				}
+				setOf[post] = set
+				set.posts = append(set.posts, post)
+			}
+		default:
+			name := file.Name
+			for n, post := range posts {
+				if len(posts) > 1 {
+					name = fmt.Sprintf("%s.%03d", file.Name, n+1) // the pieces of a cut file
+				}
+				add(name, strings.TrimSuffix(file.Name, filepath.Ext(file.Name)), post)
+			}
+		}
+	}
+	for i, set := range sets {
+		base := fmt.Sprintf("stored set %d", i+1)
+		for n, post := range set.posts {
+			var name string
+			switch {
+			case set.kind == storage.NZBFileTypeRar:
+				name = fmt.Sprintf("%s.part%03d.rar", base, n+1)
+			case set.kind == storage.NZBFileTypeSevenZip:
+				name = fmt.Sprintf("%s.7z.%03d", base, n+1)
+			case n == len(set.posts)-1:
+				name = base + ".zip"
+			default:
+				name = fmt.Sprintf("%s.z%02d", base, n+1)
+			}
+			add(name, base, post)
+		}
+	}
+	// The end of a volume can be missing without harm, as it holds no data of a file.
+	for _, file := range document.Files {
+		for i, segment := range file.Segments {
+			if segment.Number != file.Segments[0].Number+i || file.Segments[0].Number > 1 {
+				return nil, fmt.Errorf("the stored map lacks an article before number %d of a posted file (%s)", segment.Number, file.Filename)
+			}
+		}
+	}
+	return document, nil
+}
+
+// storedPosts returns the posted files that hold the data of file, in order. postOf
+// has those of the files before it, by message ID, and is added to.
+func storedPosts(file *storage.NZBFile, postOf map[string]*storedPost) ([]*storedPost, error) {
+	var posts []*storedPost
+	var current *storedPost
+	used := map[string]bool{}
+	last := ""
+	for _, segment := range file.Segments {
+		id := bareMessageID(segment.MessageID)
+		if id == "" || id == last {
+			// Old parsers stored an empty ID for an article they lacked, which leaves a
+			// gap in the numbers. Two nested volumes can meet within one article.
+			continue
+		}
+		if used[id] {
+			return nil, fmt.Errorf("the stored map of %q uses an article in two places (<%s>)", file.Name, id)
+		}
+		last, used[id] = id, true
+		goesOn := current != nil && segment.Number > current.segments[len(current.segments)-1].Number
+		post := postOf[id]
+		switch {
+		case post != nil && post != current && goesOn:
+			return nil, fmt.Errorf("the stored map does not tell which volume of %q holds article <%s>", file.Name, id)
+		case post == nil && goesOn:
+			post = current
+		case post == nil:
+			post = &storedPost{groups: file.Groups}
+		}
+		if postOf[id] == nil {
+			postOf[id] = post
+			post.segments = append(post.segments, manifest.Segment{Number: segment.Number, MessageID: segment.MessageID})
+		}
+		if post != current {
+			posts, current = append(posts, post), post
+		}
+	}
+	return posts, nil
 }
 
 // reparsedSize is the answer of payloadReader.checkSize.
@@ -201,19 +393,7 @@ func (u *Usenet) checkReparsedSizes(ctx context.Context, stored, parsed *storage
 			files = append(files, &parsed.Files[j])
 		}
 	}
-	mapper := iter.Mapper[*storage.NZBFile, reparsedSize]{MaxGoroutines: max(u.processingMaxConnections, 1)}
-	answers := mapper.Map(files, func(file **storage.NZBFile) reparsedSize {
-		size := reparsedSize{check: SizeCheckUnknown}
-		p, cleanup, err := u.openPayload(ctx, *file)
-		defer cleanup()
-		if err == nil && p != nil {
-			size.declared, size.check, err = p.checkSize(ctx)
-		}
-		if err != nil {
-			u.logger.Warn().Err(err).Str("nzb_id", stored.ID).Str("file", (*file).Name).Msg("Could not read the declared size of a file that was parsed again")
-		}
-		return size
-	})
+	answers := u.checkFileSizes(ctx, stored.ID, files)
 	sizes := make(map[string]reparsedSize, len(files))
 	for i, file := range files {
 		sizes[segmentHash(file)] = answers[i]
@@ -221,12 +401,41 @@ func (u *Usenet) checkReparsedSizes(ctx context.Context, stored, parsed *storage
 	return sizes
 }
 
-// parseAgain parses content under the identity of stored. It writes nothing.
-func (u *Usenet) parseAgain(ctx context.Context, stored *storage.NZB, content []byte) (*storage.NZB, error) {
-	if err := validateNZB(content); err != nil {
-		return nil, err
+func (u *Usenet) checkFileSizes(ctx context.Context, id string, files []*storage.NZBFile) []reparsedSize {
+	mapper := iter.Mapper[*storage.NZBFile, reparsedSize]{MaxGoroutines: max(u.processingMaxConnections, 1)}
+	return mapper.Map(files, func(file **storage.NZBFile) reparsedSize {
+		size := reparsedSize{check: SizeCheckUnknown}
+		p, cleanup, err := u.openPayload(ctx, *file)
+		defer cleanup()
+		if err == nil && p != nil {
+			size.declared, size.check, err = p.checkSize(ctx)
+		}
+		if err != nil {
+			u.logger.Warn().Err(err).Str("nzb_id", id).Str("file", (*file).Name).Msg("Could not read the declared size of a file that was parsed again")
+		}
+		return size
+	})
+}
+
+// reportStoredSizes lists the files of a map that stays as it is, except those that
+// are proven whole.
+func (u *Usenet) reportStoredSizes(ctx context.Context, stored *storage.NZB, result *ReparseResult) {
+	files := make([]*storage.NZBFile, len(stored.Files))
+	for i := range stored.Files {
+		files[i] = &stored.Files[i]
 	}
-	parsed, groups, err := u.analyzer.Parse(ctx, stored.Name+".nzb", content)
+	ids := stored.FileIDs()
+	for i, size := range u.checkFileSizes(ctx, stored.ID, files) {
+		if size.check != SizeCheckMatch {
+			result.Files = append(result.Files, ReparseFile{Name: ids[i], Changes: []string{}, Stored: reparseFileState(files[i]),
+				DeclaredSize: size.declared, NewSize: files[i].Size, SizeCheck: size.check})
+		}
+	}
+}
+
+// parseAgain parses document under the identity of stored. It writes nothing.
+func (u *Usenet) parseAgain(ctx context.Context, stored *storage.NZB, document *manifest.Manifest) (*storage.NZB, error) {
+	parsed, groups, err := u.analyzer.ParseManifest(ctx, stored.Name+".nzb", document)
 	if err != nil {
 		return nil, err
 	}
@@ -239,7 +448,7 @@ func (u *Usenet) parseAgain(ctx context.Context, stored *storage.NZB, content []
 	return u.analyzer.Process(ctx, parsed, groups)
 }
 
-func (u *Usenet) replaceFilesWithLifecycleHeld(id string, parsed *storage.NZB, sizes map[string]reparsedSize, content []byte, opts ReparseOptions, result *ReparseResult) error {
+func (u *Usenet) replaceFilesWithLifecycleHeld(id string, parsed *storage.NZB, sizes map[string]reparsedSize, document *manifest.Manifest, opts ReparseOptions, result *ReparseResult) error {
 	s := u.nzbStorage
 	// Parsing took a while, so what counts is what is stored now.
 	s.mu.RLock()
@@ -264,7 +473,7 @@ func (u *Usenet) replaceFilesWithLifecycleHeld(id string, parsed *storage.NZB, s
 			file.SizeCheck = cmp.Or(size.check, SizeCheckUnknown)
 		}
 	}
-	result.MessageIDs = compareMessageIDs(stored, parsed, content)
+	result.MessageIDs = compareMessageIDs(stored, parsed, document)
 	differentPost := !result.MessageIDs.samePost()
 	if len(result.Files) == 0 {
 		result.Action = ReparseUnchanged
@@ -477,7 +686,7 @@ func bareMessageID(id string) string {
 	return strings.TrimSuffix(strings.TrimPrefix(id, "<"), ">")
 }
 
-func compareMessageIDs(stored, parsed *storage.NZB, content []byte) *ReparseMessageIDs {
+func compareMessageIDs(stored, parsed *storage.NZB, document *manifest.Manifest) *ReparseMessageIDs {
 	set := func(nzb *storage.NZB) map[string]bool {
 		ids := map[string]bool{}
 		for i := range nzb.Files {
@@ -489,11 +698,9 @@ func compareMessageIDs(stored, parsed *storage.NZB, content []byte) *ReparseMess
 	}
 	before, after := set(stored), set(parsed)
 	listed := map[string]bool{}
-	if document, err := manifest.Decode(bytes.NewReader(content)); err == nil {
-		for _, file := range document.Files {
-			for _, segment := range file.Segments {
-				listed[bareMessageID(segment.MessageID)] = true
-			}
+	for _, file := range document.Files {
+		for _, segment := range file.Segments {
+			listed[bareMessageID(segment.MessageID)] = true
 		}
 	}
 	out := &ReparseMessageIDs{Stored: len(before), Parsed: len(after)}
