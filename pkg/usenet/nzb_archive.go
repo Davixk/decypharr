@@ -27,6 +27,13 @@ const (
 	NZBArchiveExtension = ".nzb.zst"
 )
 
+// What a reparse left in the archive for one NZB.
+const (
+	NZBArchivedNew  = "new"  // it archived the NZB it was given
+	NZBArchivedKept = "kept" // the one archived before is still there
+	NZBArchivedNone = "none"
+)
+
 type nzbArchive struct {
 	dir  string
 	keep bool // usenet.keep_nzbs. Without it nothing is added, but what is there stays in use
@@ -53,6 +60,11 @@ func (a nzbArchive) save(id string, document []byte) error {
 		return err
 	}
 	return syncDirectory(a.dir)
+}
+
+func (a nzbArchive) has(id string) bool {
+	_, err := os.Stat(a.path(id))
+	return err == nil
 }
 
 func (a nzbArchive) remove(id string) error {
@@ -146,6 +158,7 @@ func (u *Usenet) archiveImported(nzb *storage.NZB) {
 // ArchiveReparsed keeps the NZB that a repair was made from, in place of the one
 // archived before. Call it once the repair is final: one that is undone must leave
 // the older copy alone. A failure is only logged, as the repair is good without it.
+// It sets result.Archived if it archived the NZB.
 func (u *Usenet) ArchiveReparsed(id string, result *ReparseResult) {
 	if !u.archive.keep || result.Action != ReparseRepaired || result.Source == id+NZBArchiveExtension {
 		return
@@ -165,7 +178,31 @@ func (u *Usenet) ArchiveReparsed(id string, result *ReparseResult) {
 	}
 	if err != nil {
 		u.logger.Warn().Err(err).Str("nzb_id", id).Msg("Failed to archive the NZB of a repair")
+		return
 	}
+	result.Archived = NZBArchivedNew
+}
+
+// archiveUnchanged keeps an uploaded NZB that parses to exactly what is stored, if
+// none is archived yet. That is how entries from before the archive get theirs. It
+// never replaces one: the upload is no better. The caller holds the lifecycle lock.
+func (u *Usenet) archiveUnchanged(id string, document []byte, result *ReparseResult) {
+	if !u.archive.keep || result.Source != reparseSourceUpload || !result.MessageIDs.identical() || u.archive.has(id) {
+		return
+	}
+	if err := u.archive.save(id, document); err != nil {
+		u.logger.Warn().Err(err).Str("nzb_id", id).Msg("Failed to archive the NZB of an unchanged entry")
+		return
+	}
+	result.Archived = NZBArchivedNew
+}
+
+// ArchivedNZB returns NZBArchivedKept if an NZB is archived for id, else NZBArchivedNone.
+func (u *Usenet) ArchivedNZB(id string) string {
+	if u.archive.has(id) {
+		return NZBArchivedKept
+	}
+	return NZBArchivedNone
 }
 
 func (u *Usenet) removeArchived(id string) {

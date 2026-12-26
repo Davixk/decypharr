@@ -221,6 +221,10 @@ Every successful import therefore keeps its NZB, compressed with zstd, as
 `{main_path}/usenet/nzb-archive/<nzo_id>.nzb.zst`. A repair that is given an NZB keeps
 that one instead.
 
+- An entry from before the archive gets its NZB when a repair run that is no dry run is
+  given it and finds nothing to repair. An NZB that is already archived is not replaced
+- Undoing a repair from its journal restores the segment map, not the NZB archived
+  before. The newer one describes the same post, unless the repair allowed another post
 - An archived NZB is deleted together with its entry, and never before
 - `false` archives nothing new. What is already archived stays, and repairs use it
 - The number of archived NZBs and their size are logged at startup

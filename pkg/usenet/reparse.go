@@ -50,6 +50,8 @@ const (
 	ReparseParseError  = "parse_error"
 )
 
+const reparseSourceUpload = "upload"
+
 const (
 	reasonDifferentPost   = "different post (message-ids differ)"
 	reasonRecoversVolumes = "recovers_dropped_volumes"
@@ -76,7 +78,7 @@ type ReparseCommit struct {
 // ReparseResult says how the stored map of one NZB compares to a new parse.
 type ReparseResult struct {
 	Action  string   `json:"action"`
-	Source  string   `json:"source,omitempty"`  // "upload", or the name of the file on disk
+	Source  string   `json:"source,omitempty"`  // reparseSourceUpload, or the name of the file on disk
 	Reasons []string `json:"reasons,omitempty"` // of a conflict, what was overridden, or what a repair recovers
 	Error   string   `json:"error,omitempty"`
 	// Retryable: the providers did not answer, so nothing is known yet.
@@ -85,6 +87,9 @@ type ReparseResult struct {
 	MessageIDs *ReparseMessageIDs `json:"message_ids,omitempty"`
 	// FailedMarks are the files whose permanent-failure mark a repair clears.
 	FailedMarks []string `json:"failed_marks,omitempty"`
+	// Archived is NZBArchivedNew once this run archived the NZB, see ArchivedNZB for
+	// the rest.
+	Archived string `json:"archived,omitempty"`
 
 	NZB     *storage.NZB `json:"-"` // what was written, or would be
 	Renamed bool         `json:"-"` // the set of file names changed
@@ -129,6 +134,11 @@ func (ids *ReparseMessageIDs) samePost() bool {
 	return ids.Missing == 0 && (ids.Added == 0 || ids.Stored > 0 && ids.StoredInNZB == ids.Stored)
 }
 
+// identical reports whether both versions use exactly the same articles.
+func (ids *ReparseMessageIDs) identical() bool {
+	return ids.Stored > 0 && ids.Missing == 0 && ids.Added == 0
+}
+
 // Reparse parses the source of a stored NZB again and, unless opts.DryRun,
 // replaces the stored file map with the result. upload is the NZB document; when
 // it is empty, a source that is still on disk is used. It never touches the
@@ -146,7 +156,7 @@ func (u *Usenet) Reparse(ctx context.Context, id string, upload []byte, opts Rep
 		return &ReparseResult{Action: ReparseConflict, Reasons: []string{fmt.Sprintf("the import has not finished (status %q)", stored.Status)}}, nil
 	}
 
-	result := &ReparseResult{Source: "upload"}
+	result := &ReparseResult{Source: reparseSourceUpload}
 	content := upload
 	if len(content) == 0 {
 		if content, result.Source = u.findNZBSource(stored); content == nil {
@@ -206,6 +216,9 @@ func (u *Usenet) replaceFilesWithLifecycleHeld(id string, parsed *storage.NZB, c
 	differentPost := !result.MessageIDs.samePost()
 	if len(result.Files) == 0 {
 		result.Action = ReparseUnchanged
+		if !opts.DryRun {
+			u.archiveUnchanged(id, content, result)
+		}
 		return nil
 	}
 	result.Reasons = nameConflicts

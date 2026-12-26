@@ -234,6 +234,13 @@ func TestArchiveReparsedNeedsARepairOfTheCurrentEntry(t *testing.T) {
 		t.Fatal("the NZB was archived for another entry")
 	}
 
+	dir := p.u.archive.dir
+	p.u.archive.dir = p.u.archive.path(p.id) // a file, so the write fails
+	p.u.ArchiveReparsed(p.id, result)
+	if p.u.archive.dir = dir; result.Archived != "" {
+		t.Errorf("archived = %q after a failed write", result.Archived)
+	}
+
 	p.u.ArchiveReparsed(p.id, result)
 	if !bytes.Equal(archived(t, p.u, p.id), p.document) {
 		t.Fatal("the repair did not archive its NZB")
@@ -245,5 +252,72 @@ func TestArchiveReparsedNeedsARepairOfTheCurrentEntry(t *testing.T) {
 	p.u.ArchiveReparsed(p.id, result)
 	if archived(t, p.u, p.id) != nil {
 		t.Error("the NZB of a deleted entry was archived")
+	}
+}
+
+// Entries from before the archive get their NZB from a reparse that finds nothing wrong.
+func TestReparseOfAnUnchangedEntryFillsTheArchive(t *testing.T) {
+	p := importPost(t, "7z-aes-tail", "secret")
+	original := p.document
+	given := append(bytes.Clone(original), "<!-- given to the reparse -->"...)
+
+	p.document = given
+	if result := p.reparse(t, ReparseOptions{}, ReparseUnchanged); result.Archived != "" || !bytes.Equal(archived(t, p.u, p.id), original) {
+		t.Fatalf("archived = %q, an unchanged entry replaced its archived NZB", result.Archived)
+	}
+
+	if err := p.u.archive.remove(p.id); err != nil {
+		t.Fatal(err)
+	}
+	if result := p.reparse(t, ReparseOptions{DryRun: true}, ReparseUnchanged); result.Archived != "" || archived(t, p.u, p.id) != nil {
+		t.Fatalf("archived = %q, a dry run archived the NZB", result.Archived)
+	}
+
+	// A source that older versions left on disk is no upload.
+	source := filepath.Join(p.u.metadataDir, "Release.nzb")
+	if err := os.WriteFile(source, original, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	p.document = nil
+	if result := p.reparse(t, ReparseOptions{}, ReparseUnchanged); result.Source != "Release.nzb" || result.Archived != "" || archived(t, p.u, p.id) != nil {
+		t.Fatalf("source = %q, archived = %q", result.Source, result.Archived)
+	}
+
+	p.document = given
+	p.u.archive.keep = false
+	if result := p.reparse(t, ReparseOptions{}, ReparseUnchanged); result.Archived != "" || archived(t, p.u, p.id) != nil {
+		t.Fatalf("archived = %q with keep_nzbs off", result.Archived)
+	}
+	p.u.archive.keep = true
+
+	if result := p.reparse(t, ReparseOptions{}, ReparseUnchanged); result.Archived != NZBArchivedNew || !bytes.Equal(archived(t, p.u, p.id), given) {
+		t.Fatalf("archived = %q, want the upload in the archive", result.Archived)
+	}
+}
+
+// The same files made of other articles do not count as unchanged today. The archive
+// does not rely on that.
+func TestArchiveUnchangedNeedsTheSameArticles(t *testing.T) {
+	u := &Usenet{archive: nzbArchive{dir: t.TempDir(), keep: true}, logger: zerolog.Nop()}
+	for name, tc := range map[string]struct {
+		ids  ReparseMessageIDs
+		want string
+	}{
+		"same":    {ReparseMessageIDs{Stored: 4, Parsed: 4, StoredInNZB: 4}, NZBArchivedNew},
+		"missing": {ReparseMessageIDs{Stored: 4, Parsed: 3, Missing: 1, StoredInNZB: 4}, ""},
+		"added":   {ReparseMessageIDs{Stored: 4, Parsed: 5, Added: 1, StoredInNZB: 4}, ""},
+		"none":    {ReparseMessageIDs{}, ""},
+	} {
+		result := &ReparseResult{Source: reparseSourceUpload, MessageIDs: &tc.ids}
+		u.archiveUnchanged(name, []byte("<nzb>"), result)
+		if result.Archived != tc.want || u.archive.has(name) != (tc.want != "") {
+			t.Errorf("%s: archived = %q, want %q", name, result.Archived, tc.want)
+		}
+	}
+
+	u.archive.dir = u.archive.path("same") // a file, so every write fails
+	result := &ReparseResult{Source: reparseSourceUpload, MessageIDs: &ReparseMessageIDs{Stored: 4, Parsed: 4, StoredInNZB: 4}}
+	if u.archiveUnchanged("other", []byte("<nzb>"), result); result.Archived != "" {
+		t.Errorf("archived = %q after a failed write", result.Archived)
 	}
 }

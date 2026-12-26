@@ -44,6 +44,9 @@ type reparseRequest struct {
 // The NZBs come as a multipart form with one file <nzo_id>.nzb per entry and the
 // options as JSON in the field "request", or as "nzbs" in a JSON body. An entry
 // listed in nzo_ids without an NZB uses a source that is still on disk.
+//
+// "archived" says for every entry what the NZB archive has after the run: new (the
+// NZB that was sent), kept (the one from before) or none. A dry run archives nothing.
 func (s *Server) handleReparseNZB(w http.ResponseWriter, r *http.Request) {
 	req, cleanup, err := readReparseRequest(w, r)
 	defer cleanup()

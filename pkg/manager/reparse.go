@@ -266,7 +266,7 @@ func (m *Manager) ReparseNZBs(ctx context.Context, req ReparseRequest) (*Reparse
 	results := mapper.Map(ids, func(id *string) ReparseResult {
 		result := m.reparseOne(ctx, *id, req, journal)
 		m.logger.Info().Str("nzo_id", result.NZOID).Str("name", result.Name).Bool("dry_run", req.DryRun).
-			Str("action", result.Action).Strs("reasons", result.Reasons).Str("error", result.Error).
+			Str("action", result.Action).Strs("reasons", result.Reasons).Str("archived", result.Archived).Str("error", result.Error).
 			Msg("Parsed an NZB again by operator request")
 		return result
 	})
@@ -283,6 +283,11 @@ func (m *Manager) ReparseNZBs(ctx context.Context, req ReparseRequest) (*Reparse
 
 func (m *Manager) reparseOne(ctx context.Context, id string, req ReparseRequest, journal *usenet.ReparseJournal) (result ReparseResult) {
 	result.NZOID = id
+	defer func() {
+		if result.Archived == "" {
+			result.Archived = m.usenet.ArchivedNZB(id)
+		}
+	}()
 	fail := func(err error) ReparseResult {
 		result.Action, result.Error = ReparseError, err.Error()
 		return result
@@ -389,6 +394,7 @@ func (m *Manager) reparseOne(ctx context.Context, id string, req ReparseRequest,
 		return fail(errors.Join(fmt.Errorf("undone, the entry could not be updated: %w", err), undoErr))
 	}
 	m.usenet.ArchiveReparsed(id, reparsed)
+	result.Archived = reparsed.Archived
 	return result
 }
 
