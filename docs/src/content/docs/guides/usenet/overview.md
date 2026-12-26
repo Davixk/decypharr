@@ -185,13 +185,15 @@ each one starts like a known media format. The reason names what was found:
 - `zeros`: Nothing but zeros
 - `archive_signature`: A RAR, 7z or ZIP archive under a media name
 - `no_container`: No known format
+- `size_mismatch`: The post lacks a part of the file. An MKV, MP4, MOV or AVI declares its
+  own size, and more than 0.5% and more than 1 MiB of it is missing
 
 An Arr that is adding the NZB sees the refusal right away and tries its next candidate.
 If the check takes more than 10 seconds, the NZB is accepted and fails in the history
 instead. A read that fails is no verdict: the NZB stays queued and is tried again.
 
 To check NZBs that are already imported, enable
-[`verify_content`](/guides/repair/) for repair sweeps.
+[`verify_content`](/guides/repair/) for repair sweeps. It leaves out the size.
 
 ## Disk Buffer
 

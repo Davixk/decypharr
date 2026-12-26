@@ -7,6 +7,7 @@ import (
 	"crypto/cipher"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"hash/crc32"
 	"math/rand/v2"
 	"slices"
@@ -419,4 +420,315 @@ func encryptedSevenZip(t *testing.T, name string, data []byte) []byte {
 	start = binary.LittleEndian.AppendUint32(start, crc32.ChecksumIEEE(header))
 	out := binary.LittleEndian.AppendUint32([]byte{'7', 'z', 0xBC, 0xAF, 0x27, 0x1C, 0, 4}, crc32.ChecksumIEEE(start))
 	return slices.Concat(out, start, packed, header)
+}
+
+const (
+	matroskaMagic = "\x1A\x45\xDF\xA3"
+	testMediaSize = 4 << 20
+	// testMissing is more than what is tolerated in a file of testMediaSize.
+	testMissing = 3 << 19
+)
+
+// filler is content that holds nothing a check could take for a header.
+func filler(n int) []byte { return bytes.Repeat([]byte{0xA7}, n) }
+
+// matroska is an MKV whose Segment has the given size field, eight bytes long.
+func matroska(size uint64, content []byte) []byte {
+	return slices.Concat([]byte(matroskaMagic+"\x84\x42\x86\x81\x01\xEC\x82\x00\x00"), // a header and some padding
+		[]byte("\x18\x53\x80\x67"), binary.BigEndian.AppendUint64(nil, 1<<56|size), content)
+}
+
+const unknownMatroskaSize = 1<<56 - 1
+
+func box(kind string, content []byte) []byte {
+	return slices.Concat(binary.BigEndian.AppendUint32(nil, uint32(8+len(content))), []byte(kind), content)
+}
+
+func largeBox(kind string, content []byte) []byte {
+	return slices.Concat([]byte{0, 0, 0, 1}, []byte(kind), binary.BigEndian.AppendUint64(nil, uint64(16+len(content))), content)
+}
+
+func openBox(kind string, content []byte) []byte {
+	return slices.Concat([]byte{0, 0, 0, 0}, []byte(kind), content)
+}
+
+func riff(form string, content []byte) []byte {
+	out := slices.Concat([]byte("RIFF"), binary.LittleEndian.AppendUint32(nil, uint32(4+len(content))), []byte(form), content)
+	return append(out, make([]byte, len(content)&1)...)
+}
+
+var (
+	testFtyp = box("ftyp", []byte("isom\x00\x00\x02\x00isommp41"))
+	testMoov = box("moov", filler(50000))
+)
+
+// sizedContainers are complete files, by name.
+func sizedContainers() map[string][]byte {
+	content := filler(testMediaSize)
+	return map[string][]byte{
+		"matroska.mkv":      matroska(testMediaSize, content),
+		"moov first.mp4":    slices.Concat(testFtyp, testMoov, box("free", nil), box("mdat", content)),
+		"moov last.mp4":     slices.Concat(testFtyp, box("free", nil), box("mdat", content), testMoov),
+		"64-bit.mov":        slices.Concat(testFtyp, box("wide", nil), largeBox("mdat", content), testMoov),
+		"avi.avi":           riff("AVI ", content),
+		"odd avi.avi":       riff("AVI ", content[1:]),
+		"opendml.avi":       slices.Concat(riff("AVI ", content[:1<<20]), riff("AVIX", content[:1<<20]), riff("AVIX", content[1<<21:])),
+		"without ftyp.mov":  slices.Concat(testMoov, box("mdat", content)),
+		"unknown box.mp4":   slices.Concat(testFtyp, box("abcd", nil), testMoov, box("mdat", content)),
+		"mp4 named mkv.mkv": slices.Concat(testFtyp, testMoov, box("mdat", content)),
+	}
+}
+
+func wantSizeMismatch(t *testing.T, u *Usenet, nzb *storage.NZB, err error, declared, served int) {
+	t.Helper()
+	invalid := wantInvalidPayload(t, u, nzb, err, PayloadSizeMismatch, "payload is incomplete")
+	if want := (SizeMismatch{Declared: int64(declared), Served: int64(served)}); invalid.Short == nil || *invalid.Short != want {
+		t.Fatalf("short = %v, want %v", invalid.Short, want)
+	}
+}
+
+func TestImportComparesTheDeclaredSize(t *testing.T) {
+	u, server := newNewsUsenet(t)
+	const articleSize = 200_000
+	for name, full := range sizedContainers() {
+		t.Run(name, func(t *testing.T) {
+			lacking := func(n int) []byte { // in the middle of the content
+				at := len(full) - 60000 - n
+				return slices.Concat(full[:at], full[at+n:])
+			}
+			for what, data := range map[string][]byte{
+				"complete":       full,
+				"trailing bytes": slices.Concat(full, filler(testMissing)),
+				"trailing text":  slices.Concat(full, []byte("wide open text at the end of a file")),
+				"1 MiB missing":  lacking(1 << 20),
+			} {
+				nzb, err := addNZB(t, u, server.Post(articleSize, testutil.PostedFile{Name: what + " " + name, Data: data}))
+				if err != nil {
+					t.Fatalf("%s: %v", what, err)
+				}
+				wantStatus(t, u, nzb.ID, NZBStatusCompleted)
+			}
+
+			short := lacking(testMissing)
+			nzb, err := addNZB(t, u, server.Post(articleSize, testutil.PostedFile{Name: "short " + name, Data: short}))
+			declared := len(full)
+			if name == "moov last.mp4" || name == "64-bit.mov" {
+				declared -= len(testMoov) // out of reach behind the end of mdat
+			}
+			wantSizeMismatch(t, u, nzb, err, declared, len(short))
+		})
+	}
+}
+
+// A container that does not say how long it is, or says it in a way that makes no
+// sense, is left to the other checks.
+func TestUndeclaredSizeIsAccepted(t *testing.T) {
+	u, server := newNewsUsenet(t)
+	content := filler(testMediaSize)
+	for name, data := range map[string][]byte{
+		"live.mkv":              matroska(unknownMatroskaSize, content),
+		"to the end.mp4":        slices.Concat(testFtyp, testMoov, openBox("mdat", content)),
+		"live.avi":              slices.Concat([]byte("RIFF\xFF\xFF\xFF\xFFAVI "), content),
+		"wave.wav":              slices.Concat([]byte("RIFF\xF0\xFF\xFF\x7FWAVEfmt "), content),
+		"header past end.mkv":   slices.Concat([]byte(matroskaMagic+"\x08\x7F\xFF\xFF\xFF"), content),
+		"no size at all.mkv":    slices.Concat([]byte(matroskaMagic+"\x00\x00"), content),
+		"short box.mp4":         slices.Concat(testFtyp, []byte("\x00\x00\x00\x04mdat"), content),
+		"absurd box.mp4":        slices.Concat(testFtyp, []byte("\x00\x00\x00\x01mdat\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF"), content),
+		"unknown long box.mp4":  slices.Concat(testFtyp, []byte("\x7F\x00\x00\x00abcd"), content),
+		"another container.mpg": slices.Concat([]byte("\x00\x00\x01\xBA\x44"), content),
+	} {
+		t.Run(name, func(t *testing.T) {
+			nzb, err := addNZB(t, u, server.Post(200_000, testutil.PostedFile{Name: name, Data: data}))
+			if err != nil {
+				t.Fatal(err)
+			}
+			wantStatus(t, u, nzb.ID, NZBStatusCompleted)
+		})
+	}
+}
+
+// Posts whose map adds up although a part is missing. The parser imports every one
+// of them (see TestShortMapsThatAddUp in package parser).
+func TestImportRefusesShortPosts(t *testing.T) {
+	u, server := newNewsUsenet(t)
+	const articleSize, partSize = 200_000, 3_000_000
+	movie := matroska(3*testMediaSize, filler(3*testMediaSize))
+	split := func(pattern string) []testutil.PostedFile {
+		var out []testutil.PostedFile
+		for part := range slices.Chunk(movie, partSize) {
+			out = append(out, testutil.PostedFile{Name: fmt.Sprintf(pattern, len(out)+1), Data: part})
+		}
+		return out
+	}
+
+	t.Run("complete parts", func(t *testing.T) {
+		nzb, err := addNZB(t, u, server.Post(articleSize, split("whole.part%d.mkv")...))
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantStatus(t, u, nzb.ID, NZBStatusCompleted)
+	})
+	t.Run("middle part missing", func(t *testing.T) {
+		nzb, err := addNZB(t, u, server.Post(articleSize, slices.Delete(split("movie.part%d.mkv"), 1, 2)...))
+		wantSizeMismatch(t, u, nzb, err, len(movie), len(movie)-partSize)
+	})
+	t.Run("only the first piece recognized", func(t *testing.T) {
+		nzb, err := addNZB(t, u, server.Post(articleSize, split("movie.mkv.%03d")...))
+		wantSizeMismatch(t, u, nzb, err, len(movie), partSize)
+	})
+	t.Run("last articles not in the NZB", func(t *testing.T) {
+		document := server.Post(articleSize, testutil.PostedFile{Name: "tail.mkv", Data: movie})
+		articles := (len(movie) + articleSize - 1) / articleSize
+		from := bytes.Index(document, fmt.Appendf(nil, `<segment bytes="%d" number="%d"`, articleSize, articles-19))
+		nzb, err := addNZB(t, u, slices.Delete(document, from, bytes.Index(document, []byte("</segments>"))))
+		// The parser estimates the size of the last article it has.
+		wantSizeMismatch(t, u, nzb, err, len(movie), (articles-21)*articleSize+articleSize*97/100)
+	})
+}
+
+// The second box starts articles away from the head. When its header cannot be
+// read, that is what is reported, although the file is short.
+func TestUnreadableSizeIsRetryable(t *testing.T) {
+	u, server := newNewsUsenet(t)
+	const articleSize = 200_000
+	data := slices.Concat(testFtyp, box("free", filler(1_000_000)), testMoov, box("mdat", filler(testMediaSize)))
+	data = data[:len(data)-testMissing]
+	const header = 1_000_000/articleSize + 1 // the article with the header of moov
+	for name, tc := range map[string]struct {
+		reply   string
+		verdict error
+		status  string
+	}{
+		"connection lost":      {"", parser.ErrProbeInfrastructure, NZBStatusParsing},
+		"too many connections": {"502 too many connections", parser.ErrProbeInfrastructure, NZBStatusParsing},
+		"missing":              {"430 no such article", parser.ErrArticlesUnavailable, NZBStatusFailed},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel() // the client retries for many seconds
+			file := name + ".mp4"
+			content := server.Post(articleSize, testutil.PostedFile{Name: file, Data: data})
+			server.Fail(testutil.ArticleID(file, header), 0, testutil.Reply(tc.reply))
+			nzb, err := addNZB(t, u, content)
+			for _, sentinel := range []error{parser.ErrProbeInfrastructure, parser.ErrArticlesUnavailable, ErrInvalidPayload} {
+				if errors.Is(err, sentinel) != (sentinel == tc.verdict) {
+					t.Fatalf("Process = %v, want only %v", err, tc.verdict)
+				}
+			}
+			wantStatus(t, u, nzb.ID, tc.status)
+		})
+	}
+}
+
+// CheckFilePayload may cost a file its life, so it must not know about sizes.
+func TestStoredFileSizeIsAFindingAndNoError(t *testing.T) {
+	u, server := newNewsUsenet(t)
+	add := func(name string, data []byte) {
+		server.Post(len(data), testutil.PostedFile{Name: name, Data: data})
+		mustAddNZB(t, u.nzbStorage, &storage.NZB{ID: name, Status: NZBStatusCompleted, Files: []storage.NZBFile{{
+			Name: name, Size: int64(len(data)),
+			Segments: []storage.NZBSegment{{Number: 1, MessageID: testutil.ArticleID(name, 1), Bytes: int64(len(data)), EndOffset: int64(len(data)) - 1}},
+		}}})
+	}
+	add("short.mkv", matroska(testMediaSize, filler(10000)))
+	if err := u.CheckFilePayload(t.Context(), "short.mkv", "short.mkv"); err != nil {
+		t.Fatalf("CheckFilePayload: %v", err)
+	}
+	short, err := u.CheckFileSize(t.Context(), "short.mkv", "short.mkv")
+	if err != nil || short == nil || short.String() != "size_mismatch:4194329/10025" {
+		t.Fatalf("CheckFileSize = %v, %v", short, err)
+	}
+	add("full.mkv", matroska(10000, filler(10000)))
+	add("scrambled.mkv", mediaFile(""))
+	add("short.srt", matroska(testMediaSize, filler(10000)))
+	for _, name := range []string{"full.mkv", "scrambled.mkv", "short.srt"} {
+		if short, err := u.CheckFileSize(t.Context(), name, name); short != nil || err != nil {
+			t.Fatalf("%s: %v, %v", name, short, err)
+		}
+	}
+	server.Close()
+	if short, err := u.CheckFileSize(t.Context(), "short.mkv", "short.mkv"); short != nil || err == nil || isDeadVerdict(err) {
+		t.Fatalf("dead provider: %v, %v; want an error without a verdict", short, err)
+	}
+}
+
+// sparseFile is a file of any size with a few headers in it. The rest is filler.
+type sparseFile struct {
+	size    int64
+	headers map[int64][]byte
+	reads   int
+}
+
+func (f *sparseFile) ReadAtContext(_ context.Context, p []byte, off int64) (int, error) {
+	f.reads++
+	n := copy(p, filler(int(min(int64(len(p)), f.size-off))))
+	for at, header := range f.headers {
+		for i, b := range header {
+			if i := at + int64(i) - off; i >= 0 && i < int64(n) {
+				p[i] = b
+			}
+		}
+	}
+	return n, nil
+}
+
+// boxHeader is the start of a box from at to end.
+func boxHeader(kind string, at, end int64) []byte {
+	return binary.BigEndian.AppendUint64(append([]byte{0, 0, 0, 1}, kind...), uint64(end-at))
+}
+
+func TestBoxWithoutSizeEndsWithTheFile(t *testing.T) {
+	data := slices.Concat(testFtyp, testMoov, openBox("mdat", filler(testMediaSize)))
+	source := &sparseFile{size: int64(len(data)), headers: map[int64][]byte{0: data}}
+	p := &payloadReader{source: source, file: &storage.NZBFile{}, size: source.size}
+	if declared, err := p.declaredSize(t.Context()); err != nil || declared != source.size {
+		t.Fatalf("declared = %d, %v; want %d", declared, err, source.size)
+	}
+}
+
+func TestDeclaredSizeOfLargeFiles(t *testing.T) {
+	const gib = 1 << 30
+	first := int64(len(testFtyp))
+	movie := map[int64][]byte{0: testFtyp, first: boxHeader("mdat", first, 50*gib), 50 * gib: boxHeader("moov", 50*gib, 51*gib)}
+	fragments := map[int64][]byte{0: testFtyp}
+	for at := first; at < gib; at += 1 << 20 {
+		fragments[at] = boxHeader("moof", at, at+1<<20)
+	}
+	riffs := map[int64][]byte{}
+	for i := range int64(12) {
+		form := "AVIX"
+		if i == 0 {
+			form = "AVI "
+		}
+		riffs[i*gib] = slices.Concat([]byte("RIFF"), binary.LittleEndian.AppendUint32(nil, gib-8), []byte(form))
+	}
+	for name, tc := range map[string]struct {
+		size    int64
+		headers map[int64][]byte
+		short   *SizeMismatch
+	}{
+		"64-bit MP4":              {51 * gib, movie, nil},
+		"64-bit MP4 without tail": {40 * gib, movie, &SizeMismatch{50 * gib, 40 * gib}},
+		"0.5% missing":            {50*gib - 50*gib/200, movie, nil},
+		"more than 0.5% missing":  {50*gib - 50*gib/200 - 1, movie, &SizeMismatch{50 * gib, 50*gib - 50*gib/200 - 1}},
+		"12 GiB AVI":              {12 * gib, riffs, nil},
+		"12 GiB AVI without tail": {11*gib + gib/2, riffs, &SizeMismatch{12 * gib, 11*gib + gib/2}},
+		// Too many boxes to look at, so the check gives up and lets it pass.
+		"fragmented MP4": {gib/2 + gib/4, fragments, nil},
+	} {
+		t.Run(name, func(t *testing.T) {
+			source := &sparseFile{size: tc.size, headers: tc.headers}
+			p := &payloadReader{source: source, file: &storage.NZBFile{Name: name}, size: tc.size}
+			var err error
+			if p.head, err = p.read(t.Context(), 0, payloadHeadBytes); err != nil {
+				t.Fatal(err)
+			}
+			short, err := new(Usenet).sizeMismatch(t.Context(), p)
+			if err != nil || (short == nil) != (tc.short == nil) || short != nil && *short != *tc.short {
+				t.Fatalf("got %v, %v; want %v", short, err, tc.short)
+			}
+			if source.reads > 1+maxContainerReads {
+				t.Fatalf("%d reads", source.reads)
+			}
+		})
+	}
 }

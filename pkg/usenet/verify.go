@@ -4,10 +4,13 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
+	"math"
+	"math/bits"
 	"path/filepath"
 	"strings"
 
@@ -18,10 +21,10 @@ import (
 	"github.com/sourcegraph/conc/iter"
 )
 
-// ErrInvalidPayload is a verdict about the release: the first bytes of a media
-// file were read, and they are not media. Every article may well exist, so no
-// availability check can see it. Only bytes that were actually read lead here. A
-// failed read never does.
+// ErrInvalidPayload is a verdict about the release: a media file was read, and
+// it does not start like media, or its container is longer than the file. Every
+// article may well exist, so no availability check can see it. Only bytes that
+// were actually read lead here. A failed read never does.
 var ErrInvalidPayload = errors.New("payload is not a media file")
 
 // PayloadClass says what was found instead of media. It is part of logs, refusals
@@ -29,9 +32,10 @@ var ErrInvalidPayload = errors.New("payload is not a media file")
 type PayloadClass string
 
 const (
-	PayloadZeros       PayloadClass = "zeros"             // the post is garbage: valid articles full of zeros
-	PayloadArchive     PayloadClass = "archive_signature" // an archive under a media name
-	PayloadNoContainer PayloadClass = "no_container"      // nothing known: encrypted, or assembled in the wrong order
+	PayloadZeros        PayloadClass = "zeros"             // the post is garbage: valid articles full of zeros
+	PayloadArchive      PayloadClass = "archive_signature" // an archive under a media name
+	PayloadNoContainer  PayloadClass = "no_container"      // nothing known: encrypted, or assembled in the wrong order
+	PayloadSizeMismatch PayloadClass = "size_mismatch"     // media, but the post lacks a part of it
 )
 
 // InvalidPayloadError is the evidence behind an ErrInvalidPayload.
@@ -39,11 +43,17 @@ type InvalidPayloadError struct {
 	File  string
 	Class PayloadClass
 	Head  []byte // the first bytes of the file
+	// Short is set for PayloadSizeMismatch alone.
+	Short *SizeMismatch
 
 	found string
 }
 
 func (e *InvalidPayloadError) Error() string {
+	if e.Short != nil {
+		return fmt.Sprintf("payload is incomplete: the container of %q declares %d bytes, but the post has %d of them (%s, first bytes %s)",
+			e.File, e.Short.Declared, e.Short.Served, e.Class, e.HeadHex())
+	}
 	return fmt.Sprintf("%v: %q starts with %s (%s, first bytes %s)", ErrInvalidPayload, e.File, e.found, e.Class, e.HeadHex())
 }
 
@@ -53,7 +63,21 @@ func (e *InvalidPayloadError) HeadHex() string { return hex.EncodeToString(e.Hea
 
 func newInvalidPayloadError(file string, head []byte) *InvalidPayloadError {
 	class, found := classifyHead(head)
-	return &InvalidPayloadError{File: file, Class: class, Head: bytes.Clone(head[:min(len(head), reportedHeadBytes)]), found: found}
+	return &InvalidPayloadError{File: file, Class: class, Head: reportedHead(head), found: found}
+}
+
+func reportedHead(head []byte) []byte { return bytes.Clone(head[:min(len(head), reportedHeadBytes)]) }
+
+// SizeMismatch is a file that is shorter than its container says. It is a finding
+// and not an error, so that code which acts on errors cannot act on it.
+type SizeMismatch struct {
+	Declared int64
+	Served   int64
+}
+
+// String is the form of the finding in repair reasons.
+func (m SizeMismatch) String() string {
+	return fmt.Sprintf("%s:%d/%d", PayloadSizeMismatch, m.Declared, m.Served)
 }
 
 const (
@@ -64,6 +88,15 @@ const (
 	minJudgedBytes = 512
 	// reportedHeadBytes is how much of a refused file goes into the log.
 	reportedHeadBytes = 16
+
+	// A file counts as short only when it lacks more than both of these, so that
+	// rounding and padding never do.
+	toleratedMissingBytes = 1 << 20
+	toleratedMissingShare = 200 // one part in 200, 0.5%
+	// maxContainerReads bounds the reads behind the head that go into the size of
+	// one container. Each costs an article. A plain MP4 takes two or three and an
+	// AVI one per GB; only a fragmented MP4 has thousands of boxes, and it passes.
+	maxContainerReads = 16
 )
 
 // hasSignature reports whether a file of this name has to start with a known
@@ -186,57 +219,283 @@ func classifyHead(head []byte) (PayloadClass, string) {
 	return PayloadNoContainer, "no known media signature"
 }
 
-// verifyPayload reads the head of a file the way a player gets it, decryption and
-// offsets included, and checks that it is media. It returns ErrInvalidPayload for
-// bytes that are not. Every other error is a failed read and says nothing about
-// the bytes, though nntp.IsContentMissingError may still tell that the articles
-// are gone.
-func (u *Usenet) verifyPayload(ctx context.Context, file *storage.NZBFile) error {
+// payloadReader reads a media file the way a player gets it, decryption and
+// offsets included. Its errors are failed reads and say nothing about the bytes,
+// though nntp.IsContentMissingError may still tell that the articles are gone.
+type payloadReader struct {
+	source  probeReader
+	file    *storage.NZBFile
+	size    int64
+	head    []byte // what was read of the first payloadHeadBytes
+	headErr error  // why head is short
+	reads   int    // spent on headers behind the head
+}
+
+// openPayload reads the head of a file. It returns nil for a file that is not
+// worth a verdict.
+func (u *Usenet) openPayload(ctx context.Context, file *storage.NZBFile) (*payloadReader, func(), error) {
 	if !hasSignature(file.Name) {
-		return nil
+		return nil, func() {}, nil
 	}
 	readerAt, size, cleanup, err := u.openProbeReader(ctx, file)
 	if err != nil {
-		return err
+		return nil, func() {}, err
 	}
-	defer cleanup()
 	if size < minJudgedBytes {
-		return nil
+		return nil, cleanup, nil
 	}
-
-	head := make([]byte, min(size, payloadHeadBytes))
-	n, err := readerAt.ReadAtContext(ctx, head, 0)
-	if n > 0 && isMedia(head[:n]) {
-		return nil
-	}
-	if n < len(head) {
-		if err == nil || errors.Is(err, io.EOF) {
-			err = fmt.Errorf("%w for %q: the read came up short", ErrAvailabilityIndeterminate, file.Name)
-		}
-		return &ReadProbeError{
-			Window: int64(len(head)), Read: int64(n), ReaderSize: size, SegmentBytes: segmentPayloadBytes(file), Err: err,
-		}
-	}
-	return newInvalidPayloadError(file.Name, head)
+	p := &payloadReader{source: readerAt, file: file, size: size}
+	p.head, p.headErr = p.read(ctx, 0, payloadHeadBytes)
+	return p, cleanup, nil
 }
 
-// CheckFilePayload runs the import check on a file of a completed NZB.
-func (u *Usenet) CheckFilePayload(ctx context.Context, nzoID, filename string) error {
-	if !hasSignature(filename) {
+// read returns the n bytes at off, or up to the end of the file. If it delivers
+// less than that, the error is set.
+func (p *payloadReader) read(ctx context.Context, off, n int64) ([]byte, error) {
+	buf := make([]byte, min(n, p.size-off))
+	got, err := p.source.ReadAtContext(ctx, buf, off)
+	if got == len(buf) {
+		return buf, nil
+	}
+	if err == nil || errors.Is(err, io.EOF) {
+		err = fmt.Errorf("%w for %q: the read came up short", ErrAvailabilityIndeterminate, p.file.Name)
+	}
+	return buf[:got], &ReadProbeError{Offset: off, Window: int64(len(buf)), Read: int64(got), ReaderSize: p.size,
+		SegmentBytes: segmentPayloadBytes(p.file), Err: err}
+}
+
+// verifyHead returns ErrInvalidPayload when the file does not start like media.
+func (p *payloadReader) verifyHead() error {
+	if len(p.head) > 0 && isMedia(p.head) {
 		return nil
 	}
-	file, err := u.getFile(nzoID, filename)
+	if p.headErr != nil {
+		return p.headErr
+	}
+	return newInvalidPayloadError(p.file.Name, p.head)
+}
+
+// header returns the n bytes at off. It returns fewer at the end of the file and
+// none once maxContainerReads is spent.
+func (p *payloadReader) header(ctx context.Context, off, n int64) ([]byte, error) {
+	if off >= p.size {
+		return nil, nil
+	}
+	if end := min(off+n, p.size); end <= int64(len(p.head)) {
+		return p.head[off:end], nil
+	}
+	if p.reads == maxContainerReads {
+		return nil, nil
+	}
+	p.reads++
+	return p.read(ctx, off, n)
+}
+
+// sizeMismatch compares the file to the size its container declares. It returns
+// nil when the file has all of it, and when the container is unknown, damaged or
+// does not tell.
+func (u *Usenet) sizeMismatch(ctx context.Context, p *payloadReader) (*SizeMismatch, error) {
+	declared, err := p.declaredSize(ctx)
+	if err != nil {
+		return nil, err
+	}
+	missing := declared - p.size
+	if missing > toleratedMissingBytes && missing > declared/toleratedMissingShare {
+		return &SizeMismatch{Declared: declared, Served: p.size}, nil
+	}
+	if declared > 0 && missing != 0 {
+		u.logger.Debug().
+			Str("file", p.file.Name).
+			Int64("declared", declared).
+			Int64("served", p.size).
+			Msg("The size of a file differs from what its container declares, which is tolerated")
+	}
+	return nil, nil
+}
+
+// declaredSize returns where the container of the file ends by its own account,
+// or 0 when it does not say. A container that is followed by something else ends
+// before the file does.
+func (p *payloadReader) declaredSize(ctx context.Context) (int64, error) {
+	start, err := p.header(ctx, 0, 12)
+	switch {
+	case err != nil || len(start) < 12:
+		return 0, err
+	case bytes.HasPrefix(start, []byte("\x1A\x45\xDF\xA3")):
+		return p.matroskaSize(ctx)
+	case isoBoxes[string(start[4:8])]:
+		return p.isoSize(ctx)
+	case bytes.HasPrefix(start, []byte("RIFF")):
+		return p.aviSize(ctx)
+	}
+	return 0, nil
+}
+
+// matroskaSize takes the size from the Segment, the element that holds all the
+// rest. Only the EBML header and padding come before it.
+func (p *payloadReader) matroskaSize(ctx context.Context) (int64, error) {
+	for at := int64(0); ; {
+		b, err := p.header(ctx, at, 12) // an ID has up to 4 bytes, a size up to 8
+		if err != nil {
+			return 0, err
+		}
+		_, idLen := ebmlNumber(b)
+		if idLen == 0 {
+			return 0, nil
+		}
+		size, sizeLen := ebmlNumber(b[idLen:])
+		if sizeLen == 0 || size == 1<<(7*sizeLen)-1 { // all ones: unknown, as in a live recording
+			return 0, nil
+		}
+		// A size has at most 56 bits, so this cannot overflow.
+		end := at + int64(idLen+sizeLen) + int64(size)
+		if bytes.HasPrefix(b, []byte("\x18\x53\x80\x67")) {
+			return end, nil
+		}
+		if end >= p.size {
+			return 0, nil
+		}
+		at = end
+	}
+}
+
+// ebmlNumber decodes a number whose leading zero bits give its length. The length
+// is 0 when b does not hold one.
+func ebmlNumber(b []byte) (value uint64, length int) {
+	if len(b) == 0 || b[0] == 0 {
+		return 0, 0
+	}
+	length = bits.LeadingZeros8(b[0]) + 1
+	if len(b) < length {
+		return 0, 0
+	}
+	value = uint64(b[0]) & (0xFF >> length)
+	for _, c := range b[1:length] {
+		value = value<<8 | uint64(c)
+	}
+	return value, length
+}
+
+// isoBoxes are the types a box at the top level of an MP4 or MOV can have.
+var isoBoxes = map[string]bool{
+	"ftyp": true, "styp": true, "moov": true, "moof": true, "mdat": true, "sidx": true, "ssix": true, "prft": true,
+	"mfra": true, "emsg": true, "meta": true, "pdin": true, "imda": true, "free": true, "skip": true, "wide": true,
+	"pnot": true, "PICT": true, "uuid": true, "udta": true, "junk": true,
+}
+
+// isoSize adds up the boxes of the top level. Only a box of a known type may end
+// after the file: bytes that trail the last box can look like any other.
+func (p *payloadReader) isoSize(ctx context.Context) (int64, error) {
+	at := int64(0)
+	for at < p.size {
+		b, err := p.header(ctx, at, 16)
+		if err != nil {
+			return 0, err
+		}
+		if len(b) < 8 {
+			return at, nil
+		}
+		length, least := uint64(binary.BigEndian.Uint32(b)), uint64(8)
+		if length == 0 { // to the end of the file
+			return p.size, nil
+		}
+		if length == 1 && len(b) == 16 {
+			length, least = binary.BigEndian.Uint64(b[8:]), 16
+		}
+		if length < least || length > uint64(math.MaxInt64-at) {
+			return at, nil
+		}
+		end := at + int64(length)
+		if end > p.size && !isoBoxes[string(b[4:8])] {
+			return at, nil
+		}
+		at = end
+	}
+	return at, nil
+}
+
+// aviSize adds up the RIFF chunks of an AVI. OpenDML starts a new one for every
+// GB. Other RIFF files do not declare a size that can be trusted.
+func (p *payloadReader) aviSize(ctx context.Context) (int64, error) {
+	at := int64(0)
+	for form := "AVI "; at < p.size; form = "AVIX" {
+		b, err := p.header(ctx, at, 12)
+		if err != nil {
+			return 0, err
+		}
+		if len(b) < 12 || string(b[:4]) != "RIFF" || string(b[8:12]) != form {
+			break
+		}
+		length := binary.LittleEndian.Uint32(b[4:])
+		if length == math.MaxUint32 { // never filled in, as in a live recording
+			return 0, nil
+		}
+		at += 8 + int64(length) + int64(length&1)
+	}
+	return at, nil
+}
+
+// verifyPayload is the import check: a media file has to start like one and has to
+// be all there. It returns ErrInvalidPayload for bytes that say otherwise. Every
+// other error is a failed read, see payloadReader.
+func (u *Usenet) verifyPayload(ctx context.Context, file *storage.NZBFile) error {
+	p, cleanup, err := u.openPayload(ctx, file)
+	defer cleanup()
+	if err != nil || p == nil {
+		return err
+	}
+	if err := p.verifyHead(); err != nil {
+		return err
+	}
+	short, err := u.sizeMismatch(ctx, p)
 	if err != nil {
 		return err
 	}
-	if err := u.preStreamChecks(file, filename); err != nil {
+	if short != nil {
+		return &InvalidPayloadError{File: file.Name, Class: PayloadSizeMismatch, Head: reportedHead(p.head), Short: short}
+	}
+	return nil
+}
+
+// CheckFilePayload checks that a file of a completed NZB starts like media. A
+// caller may delete the file for it, so it leaves out the size: a short file still
+// plays in part. CheckFileSize has that.
+func (u *Usenet) CheckFilePayload(ctx context.Context, nzoID, filename string) error {
+	p, cleanup, err := u.openStoredPayload(ctx, nzoID, filename)
+	defer cleanup()
+	if err != nil || p == nil {
 		return err
 	}
-	return u.verifyPayload(ctx, file)
+	return p.verifyHead()
+}
+
+// CheckFileSize compares a file of a completed NZB to the size its container
+// declares. nil means that it is not short, as far as the container tells.
+func (u *Usenet) CheckFileSize(ctx context.Context, nzoID, filename string) (*SizeMismatch, error) {
+	p, cleanup, err := u.openStoredPayload(ctx, nzoID, filename)
+	defer cleanup()
+	if err != nil || p == nil {
+		return nil, err
+	}
+	return u.sizeMismatch(ctx, p)
+}
+
+func (u *Usenet) openStoredPayload(ctx context.Context, nzoID, filename string) (*payloadReader, func(), error) {
+	if !hasSignature(filename) {
+		return nil, func() {}, nil
+	}
+	file, err := u.getFile(nzoID, filename)
+	if err != nil {
+		return nil, func() {}, err
+	}
+	if err := u.preStreamChecks(file, filename); err != nil {
+		return nil, func() {}, err
+	}
+	return u.openPayload(ctx, file)
 }
 
 // verifyNZBPayload checks every media file of a processed NZB. One file that is
-// not media refuses the release. Failed reads carry the parser's classification:
+// not media, or not all there, refuses the release. Failed reads carry the parser's classification:
 // as long as one of them got no answer, the NZB stays retryable.
 func (u *Usenet) verifyNZBPayload(ctx context.Context, nzb *storage.NZB) error {
 	var files []*storage.NZBFile
@@ -278,9 +537,9 @@ func (u *Usenet) verifyNZBPayload(ctx context.Context, nzb *storage.NZB) error {
 				refused = err
 			}
 		case nntp.IsContentMissingError(err):
-			missing = fmt.Errorf("%w: read the start of %q: %w", parser.ErrArticlesUnavailable, files[i].Name, err)
+			missing = fmt.Errorf("%w: read %q: %w", parser.ErrArticlesUnavailable, files[i].Name, err)
 		default:
-			unanswered = fmt.Errorf("%w: read the start of %q: %w", parser.ErrProbeInfrastructure, files[i].Name, err)
+			unanswered = fmt.Errorf("%w: read %q: %w", parser.ErrProbeInfrastructure, files[i].Name, err)
 		}
 	}
 	return cmp.Or(refused, unanswered, missing)

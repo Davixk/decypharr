@@ -84,7 +84,7 @@ func (m *Manager) settleNZBAdd(job *Job, err error) bool {
 	if errors.As(err, &invalid) {
 		event = event.Str("payload_class", string(invalid.Class)).Str("head", invalid.HeadHex())
 	}
-	event.Msg("Refused NZB at add time: its payload is not media")
+	event.Msg("Refused NZB at add time: its payload did not pass the content check")
 	v.refusal <- err
 	return true
 }
