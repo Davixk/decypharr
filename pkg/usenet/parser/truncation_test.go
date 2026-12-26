@@ -767,8 +767,6 @@ func TestShortMapsThatAddUp(t *testing.T) {
 	}{
 		"RAR4 without numbers and sizes": {lacking(bare), 50000},
 		"loose parts":                    {lacking(numbered("movie.part%d.mkv", movie, 12000)), 48000},
-		// Only the first piece is recognized, even in a complete post.
-		"loose pieces": {numbered("movie.mkv.%03d", movie, 12000), 12000},
 	} {
 		t.Run(name, func(t *testing.T) {
 			nzb, err := importWire(t, newWirePost(t, 1000, tc.files...))
@@ -780,4 +778,199 @@ func TestShortMapsThatAddUp(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestSplitMediaIsJoined(t *testing.T) {
+	movie := payload(60000)
+	// Every piece of a transport stream can look like one itself.
+	stream := payload(188 * 300)
+	for at := 0; at < len(stream); at += 188 {
+		stream[at] = 0x47
+	}
+	opaque := append([]byte("nothing that is known"), movie...)
+	fromZero := numbered("movie.mkv.%03d", movie, 9500)
+	for i := range fromZero {
+		fromZero[i].name = fmt.Sprintf("movie.mkv.%03d", i)
+	}
+	shuffled := numbered("movie.mkv.%03d", movie, 9500)
+	slices.Reverse(shuffled)
+	shuffled[1], shuffled[4] = shuffled[4], shuffled[1]
+	for name, tc := range map[string]struct {
+		files []posted
+		want  []byte
+	}{
+		"in order":                       {numbered("movie.mkv.%03d", movie, 12000), movie},
+		"last piece shorter":             {numbered("movie.mkv.%03d", movie, 9500), movie},
+		"last piece of as many articles": {numbered("movie.mkv.%03d", movie[:59500], 12000), movie[:59500]},
+		"out of order":                   {shuffled, movie},
+		"from zero":                      {fromZero, movie},
+		"more than nine":                 {numbered("movie.mkv.%03d", movie, 3500), movie},
+		"without the type":               {numbered("movie.%03d", movie, 12000), movie},
+		"transport stream":               {numbered("movie.ts.%03d", stream, 188*70), stream},
+		"unknown content":                {numbered("movie.wmv.%03d", opaque, 12000), opaque},
+	} {
+		t.Run(name, func(t *testing.T) {
+			p := newWirePost(t, 1000, append(tc.files, posted{"movie.nfo", payload(100)})...)
+			nzb, err := importWire(t, p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			wantFile(t, p, nzb, tc.want)
+			if name := nzb.Files[0].Name; strings.Contains(name, ".00") || !strings.HasPrefix(name, "Release.") {
+				t.Fatalf("name = %q", name)
+			}
+		})
+	}
+}
+
+// Either name of a piece can give its number. The other one may say nothing.
+func TestSplitMediaIsJoinedByEitherName(t *testing.T) {
+	movie := payload(60000)
+	random := []string{"q7Zk", "a91ff03bd2", "Xo", "m2", "0c4e"}
+	for _, numberedSubject := range []bool{true, false} {
+		t.Run(fmt.Sprintf("numbered subject %v", numberedSubject), func(t *testing.T) {
+			files := numbered("movie.mkv.%03d", movie, 12000)
+			slices.Reverse(files)
+			yencNames := slices.Clone(random)
+			for i := range files {
+				if !numberedSubject {
+					yencNames[i], files[i].name = files[i].name, random[i]
+				}
+			}
+			p := newPost("", 1000, files...)
+			for i, file := range files {
+				for part := 1; part <= len(file.data)/1000; part++ {
+					a := p.articles[partID(file.name, part)]
+					a.meta.Name = yencNames[i]
+					p.articles[partID(file.name, part)] = a
+				}
+			}
+			nzb, err := parsePost(t, p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			checkFile(t, p, nzb, movie)
+		})
+	}
+}
+
+func TestSplitFilesOfASeasonStayApart(t *testing.T) {
+	movie := payload(60000)
+	first, second := movie[:40000], append(slices.Clone(movie[:20000]), movie...)
+	p := newWirePost(t, 1000, append(numbered("e01.mkv.%03d", first, 12000), numbered("e02.mkv.%03d", second, 12000)...)...)
+	nzb, err := importWire(t, p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(nzb.Files) != 2 || nzb.Files[0].Name != "e01.mkv" || nzb.Files[1].Name != "e02.mkv" {
+		t.Fatalf("files = %+v", nzb.Files)
+	}
+	wantContent(t, p, nzb.Files[0], first)
+	wantContent(t, p, nzb.Files[1], second)
+}
+
+// A number at the end of a name does not make a piece.
+func TestNumberedFilesAreNotJoined(t *testing.T) {
+	p := newWirePost(t, 1000, posted{"Show.001", payload(60000)}, posted{"Show.002", payload(60000)[:30000]})
+	nzb, err := importWire(t, p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(nzb.Files) != 2 {
+		t.Fatalf("%d files, want 2", len(nzb.Files))
+	}
+	wantContent(t, p, nzb.Files[0], payload(60000))
+	wantContent(t, p, nzb.Files[1], payload(60000)[:30000])
+}
+
+func TestIncompleteSplitMediaIsRefused(t *testing.T) {
+	movie := payload(60000)
+	set := func() []posted { return numbered("movie.mkv.%03d", movie, 12000) }
+	other := posted{"other.mkv", movie[:5000]}
+	bare := numbered("movie.%03d", movie, 12000)
+	for name, tc := range map[string]struct {
+		files []posted
+		text  string
+	}{
+		"first piece missing":           {set()[1:], `piece 001 of "movie.mkv" is missing`},
+		"middle piece missing":          {slices.Delete(set(), 2, 3), `piece 003 of "movie.mkv" is missing`},
+		"missing next to a video":       {append(slices.Delete(set(), 2, 3), other), `piece 003 of "movie.mkv" is missing`},
+		"missing, name without a type":  {slices.Delete(bare, 2, 3), `piece 003 of "movie.mkv" is missing`},
+		"piece without name and number": {append(slices.Delete(set(), 2, 3), posted{"a91ff03bd2", set()[2].data}), `piece 003 of "movie.mkv" is missing`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			nzb, err := importWire(t, newWirePost(t, 1000, tc.files...))
+			wantRefused(t, nzb, err, archive.ErrVolumes)
+			if !strings.Contains(err.Error(), tc.text) {
+				t.Fatalf("error %q does not say %q", err, tc.text)
+			}
+		})
+	}
+
+	t.Run("piece posted twice", func(t *testing.T) {
+		files := append(set(), posted{`other" "movie.mkv.003`, movie[:12000]})
+		p := newPost("", 1000, files...)
+		for part := 1; part <= 12; part++ {
+			a := p.articles[partID(files[5].name, part)]
+			a.meta.Name = "movie.mkv.003"
+			p.articles[partID(files[5].name, part)] = a
+		}
+		nzb, err := parsePost(t, p)
+		wantRefused(t, nzb, err, archive.ErrVolumes)
+		if !strings.Contains(err.Error(), "twice") {
+			t.Fatal(err)
+		}
+	})
+
+	// The map of a piece without its last article still adds up.
+	for name, lost := range map[string]int{"one article": 1, "three articles": 3} {
+		t.Run("piece lacks "+name, func(t *testing.T) {
+			p := newWirePost(t, 1000, set()...)
+			document := string(p.nzb)
+			from := strings.Index(document, fmt.Sprintf(`<segment bytes="1000" number="%d">movie.mkv.003`, 13-lost))
+			end := from + strings.Index(document[from:], "</segments>")
+			p.nzb = []byte(document[:from] + document[end:])
+			nzb, err := importWire(t, p)
+			wantRefused(t, nzb, err, archive.ErrVolumes)
+		})
+	}
+}
+
+// The articles of a piece decide whether it is gone or only out of reach.
+func TestUnreadableSplitPieceKeepsItsVerdict(t *testing.T) {
+	for name, tc := range map[string]struct {
+		reply   string
+		verdict error
+	}{
+		"missing":     {replyMissing, ErrArticlesUnavailable},
+		"unreachable": {replyConnectionLost, ErrProbeInfrastructure},
+	} {
+		t.Run(name, func(t *testing.T) {
+			p := newWirePost(t, 4000, numbered("movie.mkv.%03d", payload(60000), 12000)...)
+			for part := 1; part <= 3; part++ {
+				p.fail(tc.reply, partID("movie.mkv.003", part))
+			}
+			nzb, err := importWire(t, p)
+			wantRefused(t, nzb, err, tc.verdict)
+		})
+	}
+}
+
+// Without a number, nothing confirms the order of the pieces.
+func TestObfuscatedSplitMediaIsRefused(t *testing.T) {
+	files := numbered("%d", payload(60000), 12000)
+	for i, name := range []string{"q7Zk", "a91ff03bd2", "Xo", "m2", "0c4e"} {
+		files[i].name = name
+	}
+	nzb, err := importWire(t, newWirePost(t, 1000, files...))
+	wantRefused(t, nzb, err, archive.ErrVolumes)
+	if !strings.Contains(err.Error(), "nothing tells their order") {
+		t.Fatal(err)
+	}
+	// Other posts that nobody can identify cost nothing.
+	p := newWirePost(t, 1000, files[0], posted{"Xo", bytes.Repeat([]byte("?"), 700)})
+	if nzb, err = importWire(t, p); err != nil {
+		t.Fatal(err)
+	}
+	wantFile(t, p, nzb, files[0].data)
 }

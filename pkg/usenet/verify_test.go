@@ -572,9 +572,12 @@ func TestImportRefusesShortPosts(t *testing.T) {
 		nzb, err := addNZB(t, u, server.Post(articleSize, slices.Delete(split("movie.part%d.mkv"), 1, 2)...))
 		wantSizeMismatch(t, u, nzb, err, len(movie), len(movie)-partSize)
 	})
-	t.Run("only the first piece recognized", func(t *testing.T) {
-		nzb, err := addNZB(t, u, server.Post(articleSize, split("movie.mkv.%03d")...))
-		wantSizeMismatch(t, u, nzb, err, len(movie), partSize)
+	t.Run("last piece missing", func(t *testing.T) {
+		// Nothing but the size of the container tells, and what is missing would be
+		// tolerated in any other file.
+		pieces := split("movie.mkv.%03d")
+		nzb, err := addNZB(t, u, server.Post(articleSize, pieces[:len(pieces)-1]...))
+		wantSizeMismatch(t, u, nzb, err, len(movie), partSize*(len(pieces)-1))
 	})
 	t.Run("last articles not in the NZB", func(t *testing.T) {
 		document := server.Post(articleSize, testutil.PostedFile{Name: "tail.mkv", Data: movie})
@@ -584,6 +587,41 @@ func TestImportRefusesShortPosts(t *testing.T) {
 		// The parser estimates the size of the last article it has.
 		wantSizeMismatch(t, u, nzb, err, len(movie), (articles-21)*articleSize+articleSize*97/100)
 	})
+}
+
+// A file that was cut into pieces is imported as one and served byte for byte, in
+// whatever order the pieces were posted.
+func TestImportJoinsSplitFiles(t *testing.T) {
+	u, server := newNewsUsenet(t)
+	movie := matroska(verifyTestSize, mediaFile(""))
+	var pieces []testutil.PostedFile
+	for part := range slices.Chunk(movie, 2100) {
+		pieces = append(pieces, testutil.PostedFile{Name: fmt.Sprintf("movie.mkv.%03d", len(pieces)+1), Data: part})
+	}
+	pieces[0], pieces[3] = pieces[3], pieces[0]
+
+	nzb, err := addNZB(t, u, server.Post(500, pieces...))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(nzb.Files) != 1 || nzb.Files[0].Name != "Release.mkv" || nzb.Files[0].Size != int64(len(movie)) {
+		t.Fatalf("files = %+v, want one with %d bytes", nzb.Files, len(movie))
+	}
+	for _, span := range [][2]int{{0, len(movie)}, {2099, 2101}, {4000, 8500}} { // whole, and over the seams
+		var served bytes.Buffer
+		if err := u.Stream(t.Context(), nzb.ID, "Release.mkv", int64(span[0]), int64(span[1]-1), &served); err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(served.Bytes(), movie[span[0]:span[1]]) {
+			t.Fatalf("bytes %d to %d differ from what was posted", span[0], span[1])
+		}
+	}
+
+	nzb, err = addNZB(t, u, server.Post(500, slices.Delete(pieces, 1, 2)...))
+	if err == nil || !strings.Contains(err.Error(), `piece 002 of "movie.mkv" is missing`) || errors.Is(err, parser.ErrProbeInfrastructure) {
+		t.Fatalf("without a piece: Process = %v, want a refusal", err)
+	}
+	wantStatus(t, u, nzb.ID, NZBStatusFailed)
 }
 
 // The second box starts articles away from the head. When its header cannot be

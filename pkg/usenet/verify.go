@@ -300,7 +300,9 @@ func (u *Usenet) sizeMismatch(ctx context.Context, p *payloadReader) (*SizeMisma
 		return nil, err
 	}
 	missing := declared - p.size
-	if missing > toleratedMissingBytes && missing > declared/toleratedMissingShare {
+	// Nothing in the post tells that a cut file lacks its last piece, and that piece
+	// can be small. So a joined file has to have it all.
+	if p.file.Joined && missing > 0 || missing > toleratedMissingBytes && missing > declared/toleratedMissingShare {
 		return &SizeMismatch{Declared: declared, Served: p.size}, nil
 	}
 	if declared > 0 && missing != 0 {

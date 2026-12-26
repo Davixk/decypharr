@@ -70,6 +70,7 @@ type NZBFile struct {
 	EncryptionKey []byte       `json:"encryption_key,omitempty" msgpack:"encryption_key,omitempty"` // AES key: 16 bytes for RAR4, 32 for RAR5 and 7z
 	EncryptionIV  []byte       `json:"encryption_iv,omitempty" msgpack:"encryption_iv,omitempty"`   // AES IV for encrypted files (16 bytes, from file extra area)
 	IsEncrypted   bool         `json:"is_encrypted,omitempty" msgpack:"is_encrypted,omitempty"`     // True if file data is encrypted
+	Joined        bool         `json:"-" msgpack:"-"`                                               // Joined from the pieces of a cut file. Only set by the parser, for the import
 }
 
 // maxFileIDBytes is the longest name a filesystem accepts for one file.

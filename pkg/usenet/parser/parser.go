@@ -389,11 +389,19 @@ func hasVideo(files []storage.NZBFile) bool {
 }
 
 func (p *NZBParser) processFileGroup(ctx context.Context, group *FileGroup, password string) ([]*storage.NZBFile, error) {
+	if group.unusable != nil {
+		return nil, group.unusable
+	}
 	if err := p.enrichGroupWithFileInfo(ctx, group); err != nil {
 		return nil, err
 	}
 	switch group.Type {
 	case storage.NZBFileTypeMedia:
+		if group.split {
+			if err := group.checkPieces(); err != nil {
+				return nil, err
+			}
+		}
 		file := p.processMediaFile(group, password)
 		if file == nil {
 			return nil, fmt.Errorf("media group has no usable file")
@@ -435,11 +443,13 @@ func (p *NZBParser) enrichGroupWithFileInfo(ctx context.Context, group *FileGrou
 
 	// Every volume is sized like the reference unless its segment count
 	// differs. Posters often split a shorter first volume, so such volumes
-	// and the last one get their own header.
+	// and the last one get their own header. So does a piece of a cut file that
+	// could not be read before: its size has to be known.
 	fetch := []manifest.File{firstFile}
 	for _, f := range group.Files {
 		key := fileMetaKey(f)
-		if key != fileMetaKey(firstFile) && (key == fileMetaKey(lastFile) || len(f.Segments) != len(firstFile.Segments)) {
+		if key != fileMetaKey(firstFile) && (key == fileMetaKey(lastFile) || len(f.Segments) != len(firstFile.Segments) ||
+			group.split && group.fileMeta[key].fileSize <= 0) {
 			fetch = append(fetch, f)
 		}
 	}
@@ -537,6 +547,7 @@ func (p *NZBParser) processMediaFile(group *FileGroup, password string) *storage
 		Segments: []storage.NZBSegment{},
 		Password: password,
 		FileType: group.Type,
+		Joined:   group.split,
 	}
 
 	currentOffset := int64(0)

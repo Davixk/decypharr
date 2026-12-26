@@ -175,6 +175,13 @@ Use `availability_sample_percent` for repair checks and
 - `10`: Check 10% (fast but may miss issues)
 - `1`: Quick import check (default)
 
+### Split Files
+
+A media file that was cut into numbered pieces without an archive (`movie.mkv.001`,
+`movie.mkv.002`, …) is imported as one file, in the order of the numbers. The NZB is
+refused when a piece is missing, was posted twice or lacks articles, and when the
+pieces have random names: then nothing tells their order.
+
 ### Content Verification
 
 Articles can all exist and still hold no video: the content is encrypted, assembled
@@ -186,7 +193,8 @@ each one starts like a known media format. The reason names what was found:
 - `archive_signature`: A RAR, 7z or ZIP archive under a media name
 - `no_container`: No known format
 - `size_mismatch`: The post lacks a part of the file. An MKV, MP4, MOV or AVI declares its
-  own size, and more than 0.5% and more than 1 MiB of it is missing
+  own size, and more than 0.5% and more than 1 MiB of it is missing. A file joined from
+  pieces has to be complete
 
 An Arr that is adding the NZB sees the refusal right away and tries its next candidate.
 If the check takes more than 10 seconds, the NZB is accepted and fails in the history
