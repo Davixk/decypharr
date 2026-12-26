@@ -163,6 +163,7 @@ func (s *NZBStorage) clearFailureWithLifecycleHeld(id, generation string, dryRun
 		if nzb.Files[i].IsDeleted {
 			failure.Files = append(failure.Files, ClearedFile{Name: nzb.Files[i].Name, InternalPath: nzb.Files[i].InternalPath})
 			nzb.Files[i].IsDeleted = false
+			nzb.Files[i].FailedArticles = nil
 		}
 	}
 	if !failure.Failed && len(failure.Files) == 0 {

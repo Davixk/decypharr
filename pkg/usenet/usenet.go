@@ -1759,7 +1759,7 @@ func (u *Usenet) recordPermanentArticleFailureLocked(nzoID, generation, filename
 	defer unlockLifecycle()
 
 	cause := permanentArticleCause(filename, articleErr)
-	census, persistErr := u.nzbStorage.markFilePermanentlyFailedWithLifecycleHeld(nzoID, generation, filename, cause.Error())
+	census, persistErr := u.nzbStorage.markFilePermanentlyFailedWithLifecycleHeld(nzoID, generation, filename, cause.Error(), nntp.FailedArticle(articleErr))
 	if persistErr != nil {
 		// Do not acknowledge/cache a permanent 410 until it is durable. A
 		// transient metadata write failure must be retried after this request

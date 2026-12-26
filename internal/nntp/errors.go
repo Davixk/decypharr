@@ -444,6 +444,35 @@ func ProviderReplies(err error) []ProviderReply {
 	return nil
 }
 
+// articleError names the article err is about without changing its text or its
+// classification.
+type articleError struct {
+	err       error
+	messageID string
+}
+
+func (e *articleError) Error() string { return e.err.Error() }
+func (e *articleError) Unwrap() error { return e.err }
+
+// WithArticle attaches the message ID of the article whose request ended in err,
+// so whoever records the verdict knows which one it was. See FailedArticle.
+func WithArticle(err error, messageID string) error {
+	if err == nil || messageID == "" {
+		return err
+	}
+	return &articleError{err: err, messageID: messageID}
+}
+
+// FailedArticle returns the message ID of the article err is about, or "" when
+// err does not name one.
+func FailedArticle(err error) string {
+	var carrier *articleError
+	if errors.As(err, &carrier) {
+		return carrier.messageID
+	}
+	return ""
+}
+
 // FormatProviderReplies renders replies as "host: 430 article_not_found, ...".
 func FormatProviderReplies(replies []ProviderReply) string {
 	var b strings.Builder

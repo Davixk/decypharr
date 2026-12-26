@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -381,14 +382,14 @@ func (s *NZBStorage) AssertGeneration(id, expected string) error {
 func (s *NZBStorage) markFilePermanentlyFailed(id, filename, reason string) error {
 	unlock := s.lockNZBLifecycle(id)
 	defer unlock()
-	_, err := s.markFilePermanentlyFailedWithLifecycleHeld(id, "", filename, reason)
+	_, err := s.markFilePermanentlyFailedWithLifecycleHeld(id, "", filename, reason, "")
 	return err
 }
 
 func (s *NZBStorage) markFilePermanentlyFailedForGeneration(id, generation, filename, reason string) error {
 	unlock := s.lockNZBLifecycle(id)
 	defer unlock()
-	_, err := s.markFilePermanentlyFailedWithLifecycleHeld(id, generation, filename, reason)
+	_, err := s.markFilePermanentlyFailedWithLifecycleHeld(id, generation, filename, reason, "")
 	return err
 }
 
@@ -441,7 +442,24 @@ func withoutPartialFailure(nzb *storage.NZB) *storage.NZB {
 	return nzb
 }
 
-func (s *NZBStorage) markFilePermanentlyFailedWithLifecycleHeld(id, generation, filename, reason string) (fileDeathCensus, error) {
+// maxFailedArticles bounds the evidence stored per file.
+const maxFailedArticles = 16
+
+// recordFailedArticle notes which article a permanent failure was about.
+func recordFailedArticle(file *storage.NZBFile, messageID string) {
+	if messageID == "" || len(file.FailedArticles) >= maxFailedArticles ||
+		slices.ContainsFunc(file.FailedArticles, func(a storage.NZBFailedArticle) bool { return a.MessageID == messageID }) {
+		return
+	}
+	segment := slices.IndexFunc(file.Segments, func(s storage.NZBSegment) bool { return s.MessageID == messageID })
+	if segment >= 0 {
+		file.FailedArticles = append(file.FailedArticles, storage.NZBFailedArticle{MessageID: messageID, Segment: segment})
+	}
+}
+
+// markFilePermanentlyFailedWithLifecycleHeld marks one file. messageID is the
+// article that failed, or "" when the caller does not know it.
+func (s *NZBStorage) markFilePermanentlyFailedWithLifecycleHeld(id, generation, filename, reason, messageID string) (fileDeathCensus, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -466,6 +484,7 @@ func (s *NZBStorage) markFilePermanentlyFailedWithLifecycleHeld(id, generation, 
 		return census, fmt.Errorf("file %q not found in NZB %s", filename, id)
 	}
 	nzb.Files[index].IsDeleted = true
+	recordFailedArticle(&nzb.Files[index], messageID)
 	census.refs = []string{nzb.FileIDs()[index]}
 	if name := nzb.Files[index].Name; name != census.refs[0] && nzb.ResolveFile(name) == index {
 		census.refs = append(census.refs, name)

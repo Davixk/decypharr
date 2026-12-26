@@ -70,6 +70,15 @@ type NZBFile struct {
 	EncryptionKey []byte       `json:"encryption_key,omitempty" msgpack:"encryption_key,omitempty"` // AES key: 16 bytes for RAR4, 32 for RAR5 and 7z
 	EncryptionIV  []byte       `json:"encryption_iv,omitempty" msgpack:"encryption_iv,omitempty"`   // AES IV for encrypted files (16 bytes, from file extra area)
 	IsEncrypted   bool         `json:"is_encrypted,omitempty" msgpack:"is_encrypted,omitempty"`     // True if file data is encrypted
+	// FailedArticles is the evidence behind IsDeleted: the articles whose BODY no
+	// provider had. Empty on a mark written before this was recorded.
+	FailedArticles []NZBFailedArticle `json:"failed_articles,omitempty" msgpack:"failed_articles,omitempty"`
+}
+
+// NZBFailedArticle is one article a read found permanently missing.
+type NZBFailedArticle struct {
+	MessageID string `json:"message_id" msgpack:"message_id"`
+	Segment   int    `json:"segment" msgpack:"segment"` // index into NZBFile.Segments
 }
 
 // maxFileIDBytes is the longest name a filesystem accepts for one file.

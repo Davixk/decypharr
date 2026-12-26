@@ -176,6 +176,7 @@ func (u *Usenet) downloadForGeneration(ctx context.Context, nzoID, generation, f
 				return e
 			})
 			if err != nil {
+				err = nntp.WithArticle(err, seg.MessageID)
 				select {
 				case resultChan <- segmentResult{index: segIdx, err: fmt.Errorf("segment %d: %w", segIdx, err)}:
 					return nil
