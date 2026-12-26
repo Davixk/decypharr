@@ -416,16 +416,33 @@ func refuseUnorderedPieces(groups map[string]*FileGroup, results []contentResult
 	}
 }
 
-// checkPieces makes sure that every piece has all its articles. A loose file that
-// lacks its last ones ends early, but in a piece that would shift all that follows.
-func (g *FileGroup) checkPieces() error {
+// checkArticles makes sure that every piece of a cut file, and every file that has to
+// be exact, has as many articles as its declared size takes. Then all parts but the
+// last are full, the last one is the rest, and they add up to that size.
+//
+// A loose file that lacks its last articles ends early, but in a piece that would
+// shift all that follows.
+func (g *FileGroup) checkArticles() error {
 	for _, file := range g.Files {
-		meta := g.fileMeta[fileMetaKey(file)]
-		if meta.fileSize <= 0 || meta.segmentSize <= 0 {
-			return fmt.Errorf("the size of piece %03d of %q is unknown: %w", file.Number, file.Filename, archive.ErrVolumes)
+		if !g.split && !file.Exact {
+			continue
 		}
-		if want := (meta.fileSize + meta.segmentSize - 1) / meta.segmentSize; int64(len(file.Segments)) != want {
-			return fmt.Errorf("piece %03d of %q has %d of %d articles: %w", file.Number, file.Filename, len(file.Segments), want, archive.ErrVolumes)
+		name := fmt.Sprintf("%q", file.Filename)
+		if g.split {
+			name = fmt.Sprintf("piece %03d of %q", file.Number, file.Filename)
+		}
+		meta := g.fileMeta[fileMetaKey(file)]
+		var err error
+		if meta.fileSize <= 0 || meta.segmentSize <= 0 {
+			err = fmt.Errorf("the size of %s is unknown", name)
+		} else if want := (meta.fileSize + meta.segmentSize - 1) / meta.segmentSize; int64(len(file.Segments)) != want {
+			err = fmt.Errorf("%s has %d of %d articles: its yEnc header declares %d bytes, in parts of %d", name, len(file.Segments), want, meta.fileSize, meta.segmentSize)
+		}
+		if err != nil && (g.split || g.Type != storage.NZBFileTypeMedia) {
+			err = fmt.Errorf("%w: %w", err, archive.ErrVolumes)
+		}
+		if err != nil {
+			return err
 		}
 	}
 	return nil

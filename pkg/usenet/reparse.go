@@ -265,7 +265,7 @@ func storedManifest(nzb *storage.NZB) (*manifest.Manifest, error) {
 		n := len(document.Files)
 		document.Files = append(document.Files, manifest.File{
 			Order: n, Number: n + 1, Filename: name, BaseFilename: base,
-			Groups: post.groups, Segments: post.segments, TotalSegments: len(post.segments), Partial: true,
+			Groups: post.groups, Segments: post.segments, TotalSegments: len(post.segments),
 		})
 	}
 	var sets []*archiveSet
@@ -334,7 +334,7 @@ func storedManifest(nzb *storage.NZB) (*manifest.Manifest, error) {
 			add(name, base, post)
 		}
 	}
-	// The end of a volume can be missing without harm, as it holds no data of a file.
+	// Articles that are missing at the end only show in the headers, see manifest.File.Exact.
 	for _, file := range document.Files {
 		for i, segment := range file.Segments {
 			if segment.Number != file.Segments[0].Number+i || file.Segments[0].Number > 1 {
@@ -448,7 +448,13 @@ func (u *Usenet) reportStoredSizes(ctx context.Context, stored *storage.NZB, res
 }
 
 // parseAgain parses document under the identity of stored. It writes nothing.
+//
+// It reads a header of every posted file and refuses one whose articles do not add up
+// to the size declared there, whatever the source: a repair must not store wrong sizes.
 func (u *Usenet) parseAgain(ctx context.Context, stored *storage.NZB, document *manifest.Manifest) (*storage.NZB, error) {
+	for i := range document.Files {
+		document.Files[i].Exact = true
+	}
 	parsed, groups, err := u.analyzer.ParseManifest(ctx, stored.Name+".nzb", document)
 	if err != nil {
 		return nil, err

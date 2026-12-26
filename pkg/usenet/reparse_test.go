@@ -12,6 +12,7 @@ import (
 	"math/rand/v2"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -860,15 +861,17 @@ func TestReparseStoredMapThatLacksArticles(t *testing.T) {
 		check  string // of the file, or empty if it is not reported
 	}{
 		"whole set":                   {rarVolumes("movie.mkv", movie, 300_000, 0), without(), storedSize, ReparseWouldRepair, "", SizeCheckMatch},
-		"set with unlisted ends":      {rarVolumes("movie.mkv", movie, 300_000, 170_000), without(), storedSize, ReparseWouldRepair, "", SizeCheckMatch},
+		"set with unlisted ends":      {rarVolumes("movie.mkv", movie, 300_000, 170_000), without(), storedSize, ReparseParseError, "yEnc header declares", SizeCheckShort},
+		"the same, right sizes":       {rarVolumes("movie.mkv", movie, 300_000, 170_000), without(), articleSize, ReparseParseError, "yEnc header declares", ""},
 		"set without a volume":        {rarVolumes("movie.mkv", movie, 300_000, 0), without("post.part03.rar-"), storedSize, ReparseParseError, "volume", SizeCheckShort},
 		"set without its last":        {rarVolumes("movie.mkv", movie, 300_000, 0), without("post.part07.rar-"), storedSize, ReparseParseError, "volume", SizeCheckShort},
 		"set without an article":      {rarVolumes("movie.mkv", movie, 300_000, 0), without("post.part03.rar-4"), storedSize, ReparseParseError, "lacks an article", SizeCheckShort},
-		"set, a volume lacks its end": {rarVolumes("movie.mkv", movie, 300_000, 0), without("post.part03.rar-7"), storedSize, ReparseParseError, "volume", SizeCheckShort},
+		"set, a volume lacks its end": {rarVolumes("movie.mkv", movie, 300_000, 0), without("post.part03.rar-7"), storedSize, ReparseParseError, "has 6 of 7 articles", SizeCheckShort},
 		"set, right sizes, no third":  {rarVolumes("movie.mkv", movie, 300_000, 0), without("post.part03.rar-"), articleSize, ReparseParseError, "volume", SizeCheckShort},
 		"loose file":                  {[]testutil.PostedFile{{Name: "movie.mkv", Data: movie}}, without(), articleSize, ReparseUnchanged, "", ""},
-		"loose file without its end":  {[]testutil.PostedFile{{Name: "movie.mkv", Data: movie}}, without("movie.mkv-40", "movie.mkv-41"), articleSize, ReparseUnchanged, "", SizeCheckShort},
-		"the same, wrong sizes":       {[]testutil.PostedFile{{Name: "movie.mkv", Data: movie}}, without("movie.mkv-40", "movie.mkv-41"), storedSize, ReparseWouldRepair, "", SizeCheckShort},
+		"loose file without its end":  {[]testutil.PostedFile{{Name: "movie.mkv", Data: movie}}, without("movie.mkv-40", "movie.mkv-41"), articleSize, ReparseParseError, "has 39 of 41 articles", SizeCheckShort},
+		"the same, wrong sizes":       {[]testutil.PostedFile{{Name: "movie.mkv", Data: movie}}, without("movie.mkv-40", "movie.mkv-41"), storedSize, ReparseParseError, "has 39 of 41 articles", SizeCheckShort},
+		"loose file without its last": {[]testutil.PostedFile{{Name: "movie.mkv", Data: movie}}, without("movie.mkv-41"), storedSize, ReparseParseError, "has 40 of 41 articles", SizeCheckShort},
 		"pieces":                      {pieces, without(), storedSize, ReparseWouldRepair, "", SizeCheckMatch},
 		"pieces, one missing":         {pieces, without("piece.part3.mkv-"), articleSize, ReparseUnchanged, "", SizeCheckShort},
 	} {
@@ -917,6 +920,63 @@ func TestReparseStoredMapThatLacksArticles(t *testing.T) {
 			size := result.Files[0].NewSize
 			if got := p.serve(t, parsed.Files[0].Name, size); !bytes.Equal(got, movie[:size]) {
 				t.Error("the repaired map does not serve the posted bytes")
+			}
+		})
+	}
+}
+
+// The parts of every posted file must add up to the size that its yEnc header
+// declares, also when the source is an NZB. The last article would be stored longer
+// than it is.
+func TestReparseRefusesAnNZBWhosePartsMissTheDeclaredSize(t *testing.T) {
+	const articleSize = 50_000
+	content := noise(2_000_000)
+	movie := matroska(uint64(len(content)), content)
+	loose := []testutil.PostedFile{{Name: "movie.mkv", Data: movie}}
+	set := rarVolumes("movie.mkv", movie, 300_000, 0) // of 7 articles
+	// With its 8th article unlisted, this volume looks like the others.
+	longer := slices.Clone(set)
+	longer[2].Data = append(slices.Clone(longer[2].Data), make([]byte, 50_000)...)
+	for name, tc := range map[string]struct {
+		files   []testutil.PostedFile
+		without string
+		reason  string
+	}{
+		"loose file":      {loose, "movie.mkv-41", `has 40 of 41 articles: its yEnc header declares`},
+		"volume":          {set, "post.part03.rar-7", `"post.part03.rar" has 6 of 7 articles`},
+		"a longer volume": {longer, "post.part03.rar-8", `"post.part03.rar" has 7 of 8 articles`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			u, server := newNewsUsenet(t) // its own, as articles are cached by ID
+			document := server.Post(articleSize, tc.files...)
+			parsed, groups, err := u.analyzer.Parse(t.Context(), "Release.nzb", document)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if parsed, err = u.analyzer.Process(t.Context(), parsed, groups); err != nil {
+				t.Fatal(err)
+			}
+			parsed.Status = NZBStatusCompleted
+			storeSizes(parsed, 18_000)
+			mustAddNZB(t, u.nzbStorage, parsed)
+			segment := regexp.MustCompile(`<segment [^>]*>` + regexp.QuoteMeta(tc.without+"@post") + `</segment>`)
+			if n := len(segment.FindAll(document, -1)); n != 1 {
+				t.Fatalf("the NZB lists %s %d times", tc.without, n)
+			}
+			p := &importedPost{u: u, id: parsed.ID, document: segment.ReplaceAll(document, nil)}
+			old := p.metaLocked(t)
+			result := p.reparse(t, ReparseOptions{Force: true, AllowDifferentPost: true}, ReparseParseError)
+			if !strings.Contains(result.Error, tc.reason) || result.Retryable {
+				t.Errorf("error %q, retryable %v, want %q", result.Error, result.Retryable, tc.reason)
+			}
+			if !bytes.Equal(p.metaLocked(t), old) {
+				t.Error("metadata was written")
+			}
+
+			p.document = document
+			p.reparse(t, ReparseOptions{}, ReparseRepaired)
+			if !bytes.Equal(p.serve(t, parsed.Files[0].Name, int64(len(movie))), movie) {
+				t.Error("the whole NZB does not lead to the posted file")
 			}
 		})
 	}
@@ -992,8 +1052,8 @@ func TestStoredManifest(t *testing.T) {
 					ids = append(ids, s.MessageID)
 				}
 				got = append(got, f.Filename+": "+strings.Join(ids, " "))
-				if !f.Partial || !slices.Equal(f.Groups, []string{"alt.test"}) {
-					t.Errorf("%s: partial %v, groups %q", f.Filename, f.Partial, f.Groups)
+				if !slices.Equal(f.Groups, []string{"alt.test"}) {
+					t.Errorf("%s: groups %q", f.Filename, f.Groups)
 				}
 			}
 			if !slices.Equal(got, tc.want) || document.Metadata["password"] != "secret" {

@@ -405,10 +405,8 @@ func (p *NZBParser) processFileGroup(ctx context.Context, group *FileGroup, pass
 	}
 	switch group.Type {
 	case storage.NZBFileTypeMedia:
-		if group.split {
-			if err := group.checkPieces(); err != nil {
-				return nil, err
-			}
+		if err := group.checkArticles(); err != nil {
+			return nil, err
 		}
 		file := p.processMediaFile(group, password)
 		if file == nil {
@@ -416,6 +414,9 @@ func (p *NZBParser) processFileGroup(ctx context.Context, group *FileGroup, pass
 		}
 		return []*storage.NZBFile{file}, nil
 	case storage.NZBFileTypeRar, storage.NZBFileTypeSevenZip, storage.NZBFileTypeZip:
+		if err := group.checkArticles(); err != nil {
+			return nil, err
+		}
 		return p.processArchive(ctx, group, password)
 	default:
 		return nil, fmt.Errorf("file type %v: %w", group.Type, archive.ErrUnsupported)
@@ -452,12 +453,13 @@ func (p *NZBParser) enrichGroupWithFileInfo(ctx context.Context, group *FileGrou
 	// Every volume is sized like the reference unless its segment count
 	// differs. Posters often split a shorter first volume, so such volumes
 	// and the last one get their own header. So does a piece of a cut file that
-	// could not be read before: its size has to be known.
+	// could not be read before: its size has to be known. A file that has to be
+	// exact is never sized like another one.
 	fetch := []manifest.File{firstFile}
 	for _, f := range group.Files {
 		key := fileMetaKey(f)
 		if key != fileMetaKey(firstFile) && (key == fileMetaKey(lastFile) || len(f.Segments) != len(firstFile.Segments) ||
-			group.split && group.fileMeta[key].fileSize <= 0) {
+			f.Exact || group.split && group.fileMeta[key].fileSize <= 0) {
 			fetch = append(fetch, f)
 		}
 	}

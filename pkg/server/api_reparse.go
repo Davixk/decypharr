@@ -52,6 +52,9 @@ type reparseRequest struct {
 // sizes, but it cannot bring back missing volumes: such an entry stays as it is, and
 // the size_check of its files says short. It is never used unasked.
 //
+// From either source, a posted file whose articles do not add up to the size that its
+// yEnc header declares is a parse_error, and nothing is written.
+//
 // "archived" says for every entry what the NZB archive has after the run: new (the
 // NZB that was sent), kept (the one from before) or none. A dry run archives nothing,
 // nor does a run from the stored map, which has no NZB.
