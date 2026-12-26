@@ -7,16 +7,17 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"errors"
 
 	"github.com/sirrobot01/decypharr/internal/config"
 	"github.com/sirrobot01/decypharr/internal/request"
+	"github.com/sirrobot01/decypharr/internal/utils"
 	"github.com/sirrobot01/decypharr/pkg/arr"
 	debridTypes "github.com/sirrobot01/decypharr/pkg/debrid/types"
 	"github.com/sirrobot01/decypharr/pkg/storage"
-	"go.uber.org/ratelimit"
 )
 
 // 🔴 THE LOAD REPRODUCTION. THE ONLY THING THAT HAS EVER BROKEN PRODUCTION.
@@ -63,6 +64,13 @@ type loadDebridClient struct {
 	http    *request.Client
 	baseURL string
 	calls   atomic.Int64
+	served  atomic.Int64 // calls that got a token and an answer
+}
+
+// waiting is how many calls are queued for a token right now. It is exact only
+// while the bubble is idle, so call synctest.Wait first.
+func (c *loadDebridClient) waiting() int64 {
+	return c.calls.Load() - c.served.Load() - c.http.RateWaitsAbandoned()
 }
 
 func (c *loadDebridClient) do() error {
@@ -78,6 +86,7 @@ func (c *loadDebridClient) do() error {
 	if err != nil {
 		return err
 	}
+	c.served.Add(1)
 	return fmt.Errorf("provider refused the add")
 }
 
@@ -106,13 +115,11 @@ func newLoadFixtureWithCeiling(t *testing.T, ceiling time.Duration) (*Manager, *
 
 // newLoadFixtureOpts adds a provider RESPONSE DELAY.
 //
-// The window test needs resolution to reliably outlast the window, and the
-// token queue cannot be trusted to deliver that: go.uber.org/ratelimit's Take()
-// is a mutex and a sleep, not a FIFO queue, so a fresh caller is not reliably
-// stuck behind the crowd at test-scale contention. The first version of that
-// test passed with the window DISABLED for exactly this reason, and the negative
-// control is what exposed it. A slow provider makes "resolution outlasts the
-// window" deterministic instead of probabilistic.
+// The window test needs resolution to reliably outlast the window. The token
+// queue alone does not promise that: a caller can reach the front as soon as the
+// ones ahead of it give up. The first version of that test passed with the window
+// DISABLED, and the negative control is what exposed it. A slow provider makes
+// "resolution outlasts the window" certain.
 func newLoadFixtureOpts(t *testing.T, ceiling, serverDelay time.Duration) (*Manager, *loadDebridClient) {
 	t.Helper()
 
@@ -142,7 +149,8 @@ func newLoadFixtureOpts(t *testing.T, ceiling, serverDelay time.Duration) (*Mana
 	client.http = request.New(
 		request.WithTransport(transport),
 		// Arrivals must outrun the bucket, which is the whole condition.
-		request.WithRateLimiter(ratelimit.New(10, ratelimit.Per(time.Second))),
+		// Built as utils.ParseRateLimit builds "10/second" for a provider.
+		request.WithRateLimiter(utils.NewLimiter(10, time.Second, 1)),
 		request.WithRateWaitCeiling(ceiling),
 		request.WithRetryableStatus(),
 		request.WithTimeout(30*time.Second),
@@ -168,57 +176,65 @@ func loadRequest(hash string) *ImportRequest {
 	return req
 }
 
-// THE CONTRACT: an add answers, under load, in bounded time.
+// THE CONTRACT: an add costs at most ONE bounded token wait, however many
+// arrivals are queued ahead of it and however fast more keep coming.
 //
 // Not "succeeds" — refused or held are both fine, and under this much pressure
 // held is the right answer. The *arr's question is only ever "did you take
 // this", and it stops waiting long before it stops caring.
+//
+// It runs on virtual time, which moves only while every goroutine waits. So the
+// measured time is only what the add chose to wait for, and a busy machine adds
+// nothing to it. The sync window is left at its default, far beyond the ceiling,
+// so it cannot hide a longer wait. An add blocked on a mutex that is held across
+// a wait stops the virtual clock, so that fault shows as a test timeout.
 func TestAddStaysResponsiveUnderSustainedArrivalPressure(t *testing.T) {
-	m, client := newLoadFixture(t)
+	inBubble(t, func(t *testing.T) {
+		m, client := newLoadFixture(t)
 
-	stop := make(chan struct{})
-	var wg sync.WaitGroup
-	for i := range loadReproConcurrency {
-		wg.Add(1)
-		go func(n int) {
-			defer wg.Done()
-			for seq := 0; ; seq++ {
-				select {
-				case <-stop:
-					return
-				default:
+		stop := make(chan struct{})
+		var wg sync.WaitGroup
+		for i := range loadReproConcurrency {
+			wg.Go(func() {
+				for seq := 0; ; seq++ {
+					select {
+					case <-stop:
+						return
+					default:
+					}
+					_ = m.AddNewTorrent(context.Background(), loadRequest(fmt.Sprintf("%040x", i*100000+seq)))
 				}
-				_ = m.AddNewTorrent(context.Background(), loadRequest(fmt.Sprintf("%040x", n*100000+seq)))
-			}
-		}(i)
-	}
-	t.Cleanup(func() { close(stop); wg.Wait() })
+			})
+		}
+		t.Cleanup(func() { close(stop); wg.Wait() })
 
-	// Let the queue build to the state the dumps captured.
-	time.Sleep(2 * time.Second)
+		// Let the queue build to the state the dumps captured, and stop between two
+		// tokens, where nothing else is about to happen.
+		time.Sleep(2050 * time.Millisecond)
+		synctest.Wait()
+		waiting, served := client.waiting(), client.served.Load()
 
-	start := time.Now()
-	err := m.AddNewTorrent(context.Background(), loadRequest("00000000000000000000000000000000deadbeef"))
-	elapsed := time.Since(start)
+		start := time.Now()
+		err := m.AddNewTorrent(context.Background(), loadRequest("00000000000000000000000000000000deadbeef"))
+		elapsed := time.Since(start)
+		synctest.Wait()
 
-	if err != nil && elapsed < loadReproCeiling {
-		t.Logf("add refused quickly (%v): %v", elapsed, err)
-	}
-
-	// 🎯 THE ASSERTION, stated against the ceiling rather than the clock.
-	//
-	// One add walks one provider. If the token wait is bounded as intended, the
-	// worst case is a small multiple of the ceiling. Production saw 2.5x the
-	// ceiling and the *arr gave up — so anything at or beyond 2x means the
-	// bound is not holding the add path inside the *arr's patience.
-	if limit := 2 * loadReproCeiling; elapsed >= limit {
-		t.Fatalf("an add took %v under load, at or beyond %v (%dx the %v ceiling).\n"+
-			"This is the production failure: fork.79 bounded each caller at 10s and the *arr still timed out "+
-			"at 25s, because a caller that gives up leaves its goroutine queued and that goroutine still "+
-			"consumes the token when its turn arrives. The waiters are bounded; the WASTE is not, so a live "+
-			"caller queues behind a crowd of ghosts. Provider calls made: %d",
-			elapsed, limit, 2, loadReproCeiling, client.calls.Load())
-	}
+		// 🎯 THE ASSERTION, stated against the ceiling and exact.
+		//
+		// One add walks one provider, so it may wait for one token. Production saw
+		// 2.5x the ceiling and the *arr gave up: a capacity probe waited in the same
+		// queue as the submit, and each wait was bounded but their sum was not.
+		if elapsed > loadReproCeiling {
+			t.Fatalf("an add took %v under load, want at most the %v one token wait may run (add error: %v). "+
+				"It waits more than once, or behind the arrivals: %d calls were served meanwhile, %d were queued ahead of it",
+				elapsed, loadReproCeiling, err, client.served.Load()-served, waiting)
+		}
+		// Checked last, so an add stuck behind the arrivals is reported as that.
+		if waiting != loadReproConcurrency {
+			t.Fatalf("%d calls were queued for a token ahead of the add, want all %d; there was no pressure to answer under",
+				waiting, loadReproConcurrency)
+		}
+	})
 }
 
 // 🎯 THE (c) CONTRACT: the handler answers on ITS OWN clock, not the provider's.
@@ -242,10 +258,6 @@ func TestAddAnswersWithinTheSyncWindowUnderLoad(t *testing.T) {
 	t.Cleanup(func() { addSyncWindow = originalWindow })
 
 	inBubble(t, func(t *testing.T) {
-		// Runs last: an abandoned token wait sleeps on until its turn comes, and a
-		// bubble may not end before its goroutines do. Virtual, so it costs nothing.
-		t.Cleanup(func() { time.Sleep(time.Hour) })
-
 		// Both the provider and the token ceiling must outlast the window, or the
 		// resolver answers first and this test proves nothing — the negative
 		// control caught exactly that.
@@ -294,50 +306,45 @@ func TestAddAnswersWithinTheSyncWindowUnderLoad(t *testing.T) {
 // next candidate and there is no corpse. Past the window that becomes the worst
 // available outcome: the *arr was told the grab was accepted, so deleting the
 // reservation makes its download disappear with no record anywhere.
+//
+// It runs on virtual time, so the provider always answers after the window.
 func TestPostAcknowledgementRefusalLeavesAFailedRow(t *testing.T) {
 	originalWindow := addSyncWindow
 	addSyncWindow = 30 * time.Millisecond
 	t.Cleanup(func() { addSyncWindow = originalWindow })
 
-	// Refuses — a CONTENT refusal, the shape that would normally delete the row
-	// — but only after the window has closed.
-	client := &fakeDebridClient{
-		cfg:      config.Debrid{Name: "primary", Provider: "realdebrid"},
-		recorder: &fallbackCallRecorder{},
-		submitFn: func(*debridTypes.Torrent) (*debridTypes.Torrent, error) {
-			time.Sleep(200 * time.Millisecond)
-			return nil, errors.New("torrent is not cached and uncached downloads are disabled")
-		},
-	}
-	m := newSyncRefusalManager(t, client)
-	m.capacityHold = newCapacityHoldQueue()
-	m.jobQueue = NewJobQueue(context.Background(), 1, func(context.Context, *Job) {})
-	t.Cleanup(m.jobQueue.Close)
-
-	req := fallbackTestRequest("", false, nil)
-	if err := m.AddNewTorrent(context.Background(), req); err != nil {
-		t.Fatalf("the add should have been acknowledged: %v", err)
-	}
-
-	// Let the background resolution reach its verdict.
-	deadline := time.Now().Add(3 * time.Second)
-	var entry *storage.Entry
-	for time.Now().Before(deadline) {
-		e, err := m.queue.GetTorrent(req.Magnet.InfoHash)
-		if err == nil && e != nil && e.State == storage.EntryStateError {
-			entry = e
-			break
+	inBubble(t, func(t *testing.T) {
+		// Refuses — a CONTENT refusal, the shape that would normally delete the row
+		// — but only after the window has closed.
+		client := &fakeDebridClient{
+			cfg:      config.Debrid{Name: "primary", Provider: "realdebrid"},
+			recorder: &fallbackCallRecorder{},
+			submitFn: func(*debridTypes.Torrent) (*debridTypes.Torrent, error) {
+				time.Sleep(200 * time.Millisecond)
+				return nil, errors.New("torrent is not cached and uncached downloads are disabled")
+			},
 		}
-		time.Sleep(20 * time.Millisecond)
-	}
+		m := newSyncRefusalManager(t, client)
+		m.capacityHold = newCapacityHoldQueue()
+		m.jobQueue = NewJobQueue(context.Background(), 1, func(context.Context, *Job) {})
+		t.Cleanup(m.jobQueue.Close)
 
-	if entry == nil {
-		current, err := m.queue.GetTorrent(req.Magnet.InfoHash)
-		if err != nil || current == nil {
+		req := fallbackTestRequest("", false, nil)
+		if err := m.AddNewTorrent(context.Background(), req); err != nil {
+			t.Fatalf("the add should have been acknowledged: %v", err)
+		}
+
+		// Let the background resolution reach its verdict.
+		m.addResolvers.Wait()
+
+		entry, err := m.queue.GetTorrent(req.Magnet.InfoHash)
+		if err != nil || entry == nil {
 			t.Fatal("the row was DELETED after the arr was told the grab was accepted. The arr now believes it " +
 				"has a download that exists nowhere, and will wait on it forever")
 		}
-		t.Fatalf("the row never reached a failed state; it is %q/%q, so the arr has no way to learn the "+
-			"release was refused", current.State, current.Status)
-	}
+		if entry.State != storage.EntryStateError {
+			t.Fatalf("the row never reached a failed state; it is %q/%q, so the arr has no way to learn the "+
+				"release was refused", entry.State, entry.Status)
+		}
+	})
 }
