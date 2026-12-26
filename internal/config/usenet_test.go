@@ -44,6 +44,36 @@ func TestUsenetTimeoutDisableSpellingsSurviveDefaulting(t *testing.T) {
 	}
 }
 
+func TestUsenetKeepNZBs(t *testing.T) {
+	cfg := &Config{}
+	cfg.updateUsenetConfig()
+	if !cfg.Usenet.KeepsNZBs() {
+		t.Error("keep_nzbs is off by default")
+	}
+	off, on := false, true
+	if (Usenet{KeepNZBs: &off}).KeepsNZBs() || !(Usenet{KeepNZBs: &on}).KeepsNZBs() {
+		t.Error("an explicit keep_nzbs is ignored")
+	}
+	if (Usenet{KeepNZBs: &off}).IsZero() {
+		t.Error("saving the config drops a lone keep_nzbs")
+	}
+
+	t.Setenv("DECYPHARR_USENET__KEEP_NZBS", "false")
+	cfg.applyUsenetEnvVars()
+	if cfg.Usenet.KeepsNZBs() {
+		t.Error("the environment does not switch keep_nzbs off")
+	}
+
+	// The settings page does not know the setting, and must not reset it.
+	posted := &Config{}
+	if err := posted.PreserveMissingSections(cfg, []byte(`{"usenet":{"max_connections":5}}`)); err != nil {
+		t.Fatal(err)
+	}
+	if posted.Usenet.KeepsNZBs() {
+		t.Error("a save without keep_nzbs switches it back on")
+	}
+}
+
 func TestUsenetParseMemory(t *testing.T) {
 	for setting, want := range map[string]int64{
 		"":        256 << 20,

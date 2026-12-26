@@ -946,6 +946,10 @@ func TestReparseNZBsFromTheStoredMap(t *testing.T) {
 				}
 				return report
 			}
+			// The archived NZB would be a source.
+			if err := os.Remove(archivedNZBPath(id)); err != nil {
+				t.Fatal(err)
+			}
 			run(ReparseRequest{}, usenet.ReparseNoSource)
 
 			req := ReparseRequest{DryRun: true}

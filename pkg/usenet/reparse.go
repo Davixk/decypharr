@@ -62,8 +62,11 @@ const (
 	ReparseParseError  = "parse_error"
 )
 
-// ReparseSourceStored is the source of a repair from the stored map.
-const ReparseSourceStored = "stored"
+// Sources that are not a file on disk.
+const (
+	reparseSourceUpload = "upload"
+	ReparseSourceStored = "stored" // the stored map itself
+)
 
 const (
 	reasonDifferentPost   = "different post (message-ids differ)"
@@ -93,7 +96,7 @@ type ReparseCommit struct {
 // ReparseResult says how the stored map of one NZB compares to a new parse.
 type ReparseResult struct {
 	Action  string   `json:"action"`
-	Source  string   `json:"source,omitempty"`  // "upload", ReparseSourceStored, or the name of the file on disk
+	Source  string   `json:"source,omitempty"`  // reparseSourceUpload, ReparseSourceStored, or the name of the file on disk
 	Reasons []string `json:"reasons,omitempty"` // of a conflict, what was overridden, or what a repair recovers
 	Error   string   `json:"error,omitempty"`
 	// Retryable: the providers did not answer, so nothing is known yet.
@@ -104,11 +107,16 @@ type ReparseResult struct {
 	MessageIDs *ReparseMessageIDs `json:"message_ids,omitempty"`
 	// FailedMarks are the files whose permanent-failure mark a repair clears.
 	FailedMarks []string `json:"failed_marks,omitempty"`
+	// Archived is NZBArchivedNew once this run archived the NZB, see ArchivedNZB for
+	// the rest.
+	Archived string `json:"archived,omitempty"`
 
 	NZB     *storage.NZB `json:"-"` // what was written, or would be
 	Renamed bool         `json:"-"` // the set of file names changed
 	// Changed holds the index in NZB.Files of every file whose bytes changed.
 	Changed map[int]bool `json:"-"`
+	// Document is the NZB that was parsed, see ArchiveReparsed. The stored map has none.
+	Document []byte `json:"-"`
 }
 
 // ReparseFile is a file that differs. A side is nil when it lacks the file.
@@ -153,6 +161,11 @@ func (ids *ReparseMessageIDs) samePost() bool {
 	return ids.Missing == 0 && (ids.Added == 0 || ids.Stored > 0 && ids.StoredInNZB == ids.Stored)
 }
 
+// identical reports whether both versions use exactly the same articles.
+func (ids *ReparseMessageIDs) identical() bool {
+	return ids.Stored > 0 && ids.Missing == 0 && ids.Added == 0
+}
+
 // Reparse parses the source of a stored NZB again and, unless opts.DryRun,
 // replaces the stored file map with the result. upload is the NZB document; when
 // it is empty, a source that is still on disk is used. The stored map is only a
@@ -171,7 +184,7 @@ func (u *Usenet) Reparse(ctx context.Context, id string, upload []byte, opts Rep
 		return &ReparseResult{Action: ReparseConflict, Reasons: []string{fmt.Sprintf("the import has not finished (status %q)", stored.Status)}}, nil
 	}
 
-	result := &ReparseResult{Source: "upload"}
+	result := &ReparseResult{Source: reparseSourceUpload}
 	var document *manifest.Manifest
 	if opts.Stored {
 		if len(upload) > 0 {
@@ -186,6 +199,7 @@ func (u *Usenet) Reparse(ctx context.Context, id string, upload []byte, opts Rep
 				return &ReparseResult{Action: ReparseNoSource}, nil
 			}
 		}
+		result.Document = content
 		document, err = decodeNZBDocument(content)
 	}
 	var parsed *storage.NZB
@@ -477,6 +491,9 @@ func (u *Usenet) replaceFilesWithLifecycleHeld(id string, parsed *storage.NZB, s
 	differentPost := !result.MessageIDs.samePost()
 	if len(result.Files) == 0 {
 		result.Action = ReparseUnchanged
+		if !opts.DryRun {
+			u.archiveUnchanged(id, result)
+		}
 		return nil
 	}
 	result.Reasons = nameConflicts
@@ -720,28 +737,20 @@ func compareMessageIDs(stored, parsed *storage.NZB, document *manifest.Manifest)
 	return out
 }
 
-// findNZBSource returns the raw NZB of a stored one if it is still on disk.
-// Imports delete it when they complete, but older versions kept it under the
-// release name.
+// findNZBSource returns the raw NZB of a stored one if it is still on disk, and the
+// name of its file.
 func (u *Usenet) findNZBSource(nzb *storage.NZB) ([]byte, string) {
-	var paths []string
+	paths := nzbFilePaths(u.metadataDir, u.archive, nzb)
 	if nzb.Path != "" {
-		paths = append(paths, nzb.Path, nzb.Path+".processed")
-	}
-	if nzb.Generation != "" {
-		paths = append(paths, u.generationArtifactPath(nzb.ID, nzb.Generation, ".source"), u.generationArtifactPath(nzb.ID, nzb.Generation, ".queued"))
-	}
-	for _, name := range []string{nzb.ID, nzb.Name} {
-		if name == "" || strings.ContainsAny(name, `/\`) {
-			continue
-		}
-		path := filepath.Join(u.metadataDir, strings.TrimSuffix(name, ".nzb")+".nzb")
-		paths = append(paths, path, path+".processed")
+		paths = append([]string{nzb.Path, nzb.Path + ".processed"}, paths...)
 	}
 	for _, path := range paths {
-		// Some of these names were also used for empty marker files.
-		if content, err := os.ReadFile(path); err == nil && validateNZB(content) == nil {
+		content, err := ReadNZBFile(path)
+		if err == nil {
 			return content, filepath.Base(path)
+		}
+		if strings.HasSuffix(path, NZBArchiveExtension) && !errors.Is(err, os.ErrNotExist) {
+			u.logger.Warn().Err(err).Str("path", path).Msg("Failed to read an archived NZB")
 		}
 	}
 	return nil, ""

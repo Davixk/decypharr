@@ -72,7 +72,15 @@ type Usenet struct {
 	// finds no room waits. Empty = default (256MB); the minimum is 64MB, so the
 	// cap cannot be disabled.
 	ParseMemory string `json:"parse_memory,omitempty"`
+
+	// KeepNZBs keeps the NZB of every import, compressed, in
+	// main_path/usenet/nzb-archive until its entry is deleted. A repair needs it,
+	// and indexers drop old NZBs. Unset = on.
+	KeepNZBs *bool `json:"keep_nzbs,omitempty"`
 }
+
+// KeepsNZBs resolves keep_nzbs. Unset -> true.
+func (u Usenet) KeepsNZBs() bool { return u.KeepNZBs == nil || *u.KeepNZBs }
 
 // BufferMemoryBytes resolves the usenet streaming-buffer RAM cap. Empty ->
 // 512MB default; "0" -> disabled (0).
@@ -107,7 +115,7 @@ func (u Usenet) ParseMemoryBytes() int64 {
 }
 
 func (u Usenet) IsZero() bool {
-	return len(u.Providers) == 0 && u.MaxConnections == 0 && u.ProcessingMaxConnections == 0 && u.ReadAhead == "" && u.ReadTimeout == "" && u.DownloadTimeout == "" && u.ProcessingTimeout == ""
+	return len(u.Providers) == 0 && u.MaxConnections == 0 && u.ProcessingMaxConnections == 0 && u.ReadAhead == "" && u.ReadTimeout == "" && u.DownloadTimeout == "" && u.ProcessingTimeout == "" && u.KeepNZBs == nil
 }
 
 func (c *Config) updateUsenetConfig() {
@@ -326,6 +334,11 @@ func (c *Config) applyUsenetEnvVars() {
 
 	if v := getEnv("USENET__PARSE_MEMORY"); v != "" {
 		c.Usenet.ParseMemory = v
+	}
+
+	if v := getEnv("USENET__KEEP_NZBS"); v != "" {
+		keep := parseBool(v)
+		c.Usenet.KeepNZBs = &keep
 	}
 
 	if processingTimeout := getEnv("USENET__PROCESSING_TIMEOUT"); processingTimeout != "" {

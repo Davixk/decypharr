@@ -216,6 +216,46 @@ To check NZBs that are already imported, enable
 
 Streams use disk buffer for assembly. Ensure sufficient disk space.
 
+## NZB Archive
+
+```json
+{
+  "usenet": {
+    "keep_nzbs": true
+  }
+}
+```
+
+Decypharr serves an entry from a segment map that it made from the NZB. If that map
+turns out to be wrong, repairing it takes the NZB again, and indexers drop old ones.
+Every successful import therefore keeps its NZB, compressed with zstd, as
+`{main_path}/usenet/nzb-archive/<nzo_id>.nzb.zst`. A repair that is given an NZB keeps
+that one instead.
+
+- An entry from before the archive gets its NZB when a repair run that is no dry run is
+  given it and finds nothing to repair. An NZB that is already archived is not replaced
+- Undoing a repair from its journal restores the segment map, not the NZB archived
+  before. The newer one describes the same post, unless the repair allowed another post
+- An archived NZB is deleted together with its entry, and never before
+- `false` archives nothing new. What is already archived stays, and repairs use it
+- The number of archived NZBs and their size are logged at startup
+- Changing this setting restarts Decypharr. The environment variable is
+  `DECYPHARR_USENET__KEEP_NZBS`
+
+## Backups
+
+`db/` and `usenet/meta/` are the only record of what your usenet entries consist of.
+Back them up together with `config.json` and `usenet/nzb-archive/`, from a filesystem
+snapshot. `state-verify` checks such a copy without a network and without writing to it:
+
+```sh
+docker run --rm --entrypoint state-verify -v /backup/decypharr:/state:ro <image> /state
+```
+
+It exits with 1 if a record, a metadata file or an archived NZB cannot be decoded, or if
+an entry has no metadata, and with 2 if it could not check. `-json` prints every detail.
+It needs free space for a copy of `db/` in `/tmp`, or in the directory given by `-tmp`.
+
 ## Repair
 
 ```json

@@ -51,6 +51,10 @@ type reparseRequest struct {
 // list, for the whole request or in the overrides of one entry. That repairs wrong
 // sizes, but it cannot bring back missing volumes: such an entry stays as it is, and
 // the size_check of its files says short. It is never used unasked.
+//
+// "archived" says for every entry what the NZB archive has after the run: new (the
+// NZB that was sent), kept (the one from before) or none. A dry run archives nothing,
+// nor does a run from the stored map, which has no NZB.
 func (s *Server) handleReparseNZB(w http.ResponseWriter, r *http.Request) {
 	req, cleanup, err := readReparseRequest(w, r)
 	defer cleanup()

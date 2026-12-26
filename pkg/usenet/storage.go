@@ -797,6 +797,9 @@ func (s *NZBStorage) sampleFileMessageIDs(id, filename string, percent int, igno
 	return ids, nil
 }
 
+// DecodeMeta decodes the contents of one metadata file, for offline tools.
+func DecodeMeta(data []byte) (*storage.NZB, error) { return decodeNZB(data) }
+
 // decodeNZB decodes a meta blob, supporting both the v2 codec and legacy
 // protobuf files (which migrate to v2 on their next write).
 func decodeNZB(data []byte) (*storage.NZB, error) {
