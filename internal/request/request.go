@@ -20,6 +20,7 @@ import (
 	"github.com/sirrobot01/decypharr/internal/customerror"
 	"github.com/sirrobot01/decypharr/internal/logger"
 	"github.com/sirrobot01/decypharr/internal/netbind"
+	"github.com/sirrobot01/decypharr/internal/utils"
 	"go.uber.org/ratelimit"
 	"golang.org/x/net/proxy"
 )
@@ -142,6 +143,26 @@ func WithProxy(proxyURL string) ClientOption {
 	}
 }
 
+// priorityLimiter is a rate limiter whose callers can be ranked and can leave.
+type priorityLimiter interface {
+	Wait(ctx context.Context, priority utils.Priority) error
+}
+
+type priorityKey struct{}
+
+// WithPriority ranks the requests made with ctx against the others waiting for
+// the same rate limit. Without it a request has utils.PriorityNormal.
+func WithPriority(ctx context.Context, priority utils.Priority) context.Context {
+	return context.WithValue(ctx, priorityKey{}, priority)
+}
+
+func priorityOf(ctx context.Context) utils.Priority {
+	if priority, ok := ctx.Value(priorityKey{}).(utils.Priority); ok {
+		return priority
+	}
+	return utils.PriorityNormal
+}
+
 // awaitTurn blocks until this client may send one request to the provider. Every
 // attempt passes it, first tries and retries alike: an unmetered retry spends
 // the provider budget the limiter exists to protect.
@@ -181,41 +202,37 @@ func (c *Client) awaitTurn(ctx context.Context, host string) error {
 	}
 	// Then wait for a rate-limit token.
 	//
-	// 🔴 Take() HAS NO CONTEXT AND CANNOT BE CANCELLED, which is why this is not
-	// simply a call. The old form checked the context once and then blocked
-	// unconditionally, so a caller whose request had already been abandoned —
-	// an *arr that hung up, a shutdown in progress — still waited its full turn
-	// in a queue it no longer had any reason to be in.
-	//
-	// Waiting in a goroutine lets the caller leave. The goroutine still finishes
-	// when its turn arrives, so the limiter's pacing is unchanged and no token
-	// is skipped; what changes is that an abandoned request stops occupying the
-	// caller.
-	//
-	// 🔴 BUT CANCELLATION ALONE DOES NOT SAVE THIS — THE CEILING IS THE FIX.
+	// 🔴 THE WAIT HAS A CEILING, BECAUSE CANCELLATION ALONE CANNOT END IT.
 	//
 	// Most provider calls are built with http.NewRequest and carry
-	// context.Background(), so there is nothing to cancel: a caller can be stuck
-	// here forever underneath a perfectly correct select. The real defect is not
-	// that the wait is uncancellable, it is that the queue has NO BOUND.
+	// context.Background(), so there is nothing to cancel. On fork.77, 151 of 176
+	// workers were asleep waiting for one provider's tokens. The pool was
+	// exhausted, the synchronous qBittorrent add handler was never serviced, and
+	// the *arrs saw a dead download client while the process idled at 0.28% CPU.
 	//
-	// On fork.77, 151 of 176 workers were asleep in Take() against one provider.
-	// The pool was exhausted, the synchronous qBittorrent add handler was never
-	// serviced, and the *arrs saw a dead download client while the process idled
-	// at 0.28% CPU — nothing working, everything waiting.
-	//
-	// A ceiling turns that unbounded park into a fast, typed answer. Waiting
-	// longer than this cannot help: if we are this far behind the configured
-	// rate, the provider is not going to accept this request in time to matter,
-	// and RateLimitedError is exactly what the situation is. The classifier
-	// already treats it as transient and HOLDS the entry, so nothing is refused
-	// on the strength of our own congestion — the item waits in decypharr's
-	// queue, where waiting is free, instead of in a token queue holding a worker.
+	// A ceiling turns that unbounded park into a fast, typed answer. If we are
+	// this far behind the configured rate, the provider is not going to accept
+	// this request in time to matter, and RateLimitedError is exactly what the
+	// situation is. The classifier already treats it as transient and HOLDS the
+	// entry, so nothing is refused on the strength of our own congestion.
 	ready := make(chan struct{})
-	go func() {
-		c.rateLimiter.Take()
-		close(ready)
-	}()
+	if limiter, ok := c.rateLimiter.(priorityLimiter); ok {
+		// Leaves the queue with the caller, so a caller that gives up does not
+		// spend a token on a request it will never send.
+		waitCtx, leave := context.WithCancel(ctx)
+		defer leave()
+		go func() {
+			if limiter.Wait(waitCtx, priorityOf(ctx)) == nil {
+				close(ready)
+			}
+		}()
+	} else {
+		// Take cannot be cancelled. Its goroutine stays behind until its turn.
+		go func() {
+			c.rateLimiter.Take()
+			close(ready)
+		}()
+	}
 
 	select {
 	case <-ready:

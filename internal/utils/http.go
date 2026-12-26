@@ -38,13 +38,13 @@ func ParseRateLimit(rateStr string) ratelimit.Limiter {
 	unit = strings.TrimSuffix(unit, "s")
 	switch unit {
 	case "minute", "min":
-		return ratelimit.New(count, ratelimit.Per(time.Minute), ratelimit.WithSlack(slackSize))
+		return NewLimiter(count, time.Minute, slackSize)
 	case "second", "sec":
-		return ratelimit.New(count, ratelimit.Per(time.Second), ratelimit.WithSlack(slackSize))
+		return NewLimiter(count, time.Second, slackSize)
 	case "hour", "hr":
-		return ratelimit.New(count, ratelimit.Per(time.Hour), ratelimit.WithSlack(slackSize))
+		return NewLimiter(count, time.Hour, slackSize)
 	case "day", "d":
-		return ratelimit.New(count, ratelimit.Per(24*time.Hour), ratelimit.WithSlack(slackSize))
+		return NewLimiter(count, 24*time.Hour, slackSize)
 	default:
 		return nil
 	}

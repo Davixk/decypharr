@@ -87,7 +87,7 @@ func New(dc config.Debrid, ratelimits map[string]ratelimit.Limiter) (*Torbox, er
 	// Default to that limit if the user has not configured one explicitly.
 	mainRL := ratelimits["main"]
 	if mainRL == nil {
-		mainRL = ratelimit.New(300, ratelimit.Per(time.Minute), ratelimit.WithSlack(30))
+		mainRL = utils.NewLimiter(300, time.Minute, 30)
 	}
 
 	accounts := account.NewManager(dc, ratelimits["download"], _log)
