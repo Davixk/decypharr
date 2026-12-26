@@ -5,7 +5,6 @@ import (
 	"errors"
 	"net"
 	"strings"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -43,24 +42,19 @@ func addPooledProvider(t *testing.T, client *Client, provider config.UsenetProvi
 	return pool
 }
 
-// newSilentProvider accepts connections and never greets. It counts them.
-func newSilentProvider(t *testing.T) (config.UsenetProvider, *atomic.Int32) {
+// newSilentProvider accepts connections and never greets. It logs them.
+func newSilentProvider(t *testing.T) (config.UsenetProvider, *dialLog) {
 	t.Helper()
-	dials := new(atomic.Int32)
-	provider := newGreetingServer(t, func(conn net.Conn) {
-		dials.Add(1)
+	return newCountingServer(t, func(conn net.Conn) {
 		_, _ = conn.Read(make([]byte, 1))
 	})
-	return provider, dials
 }
 
 // newRefusingProvider greets every connection with refusal. It has a different
 // host name than newSilentProvider, because pools are keyed by host.
-func newRefusingProvider(t *testing.T, greeting, reply string) (config.UsenetProvider, *atomic.Int32) {
+func newRefusingProvider(t *testing.T, greeting, reply string) (config.UsenetProvider, *dialLog) {
 	t.Helper()
-	dials := new(atomic.Int32)
-	provider := newGreetingServer(t, func(conn net.Conn) {
-		dials.Add(1)
+	provider, dials := newCountingServer(t, func(conn net.Conn) {
 		_, _ = conn.Write([]byte(greeting))
 		if _, err := conn.Read(make([]byte, 64)); err == nil {
 			_, _ = conn.Write([]byte(reply))
@@ -71,9 +65,21 @@ func newRefusingProvider(t *testing.T, greeting, reply string) (config.UsenetPro
 	return provider, dials
 }
 
-func wantDials(t *testing.T, name string, dials *atomic.Int32, want int32) {
+// wantDials checks how often a server was dialed. It empties the log, so call it
+// once per server. The server may still have to accept a finished dial, and it
+// accepts in order, so everything before a dial made here has been counted.
+func wantDials(t *testing.T, name string, dials *dialLog, want int) {
 	t.Helper()
-	if got := dials.Load(); got != want {
+	last, err := net.Dial("tcp", dials.server)
+	if err != nil {
+		t.Fatalf("dial %s: %v", name, err)
+	}
+	defer last.Close()
+	got := 0
+	for <-dials.accepted != last.LocalAddr().String() {
+		got++
+	}
+	if got != want {
 		t.Errorf("%s was dialed %d times, want %d", name, got, want)
 	}
 }
@@ -88,7 +94,8 @@ func wantNoSlotsHeld(t *testing.T, client *Client) {
 }
 
 // A provider that accepts and never greets costs one handshake timeout per
-// acquire, not two, and the acquire goes on to the next eligible provider.
+// acquire, not two, and the acquire goes on to the next eligible provider. Each
+// dial costs one timeout, so the dials are counted, not timed.
 func TestAcquireAsksASilentProviderOnlyOnce(t *testing.T) {
 	healthy := config.UsenetProvider{Host: "healthy", MaxConnections: 1}
 
@@ -113,13 +120,9 @@ func TestAcquireAsksASilentProviderOnlyOnce(t *testing.T) {
 		backup.Backup = true
 		addPooledProvider(t, client, backup)
 
-		started := time.Now()
 		conn, provider, err := client.getAnyAvailableConnection(context.Background(), providerExclusions{})
 		if err != nil || provider.Host != backup.Host {
-			t.Fatalf("acquired %q with error %v after %s, want the backup: no primary is reachable", provider.Host, err, time.Since(started))
-		}
-		if elapsed := time.Since(started); elapsed >= 2*testHandshakeTimeout {
-			t.Errorf("acquire took %s, want about one handshake timeout (%s)", elapsed, testHandshakeTimeout)
+			t.Fatalf("acquired %q with error %v, want the backup: no primary is reachable", provider.Host, err)
 		}
 		client.put(conn, provider)
 		wantDials(t, "the silent provider", dials, 1)
@@ -264,7 +267,7 @@ func TestRetryFallbackDoesNotRedialUnreachableProviders(t *testing.T) {
 // An acquire that failed on every provider ends the operation. Another one
 // would dial the same providers again and cost their timeouts once more.
 func TestOperationStopsAfterEveryProviderFailedToConnect(t *testing.T) {
-	newSilentPair := func(t *testing.T) (*Client, *atomic.Int32, *atomic.Int32) {
+	newSilentPair := func(t *testing.T) (*Client, *dialLog, *dialLog) {
 		first, firstDials := newSilentProvider(t)
 		second, secondDials := newSilentProvider(t)
 		second.Host = "localhost" // pools are keyed by host

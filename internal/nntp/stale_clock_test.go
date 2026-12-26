@@ -35,17 +35,32 @@ func waitForStaleClock(t *testing.T, age time.Duration) {
 // newGreetingServer accepts connections and hands each one to greet.
 func newGreetingServer(t *testing.T, greet func(net.Conn)) config.UsenetProvider {
 	t.Helper()
+	provider, _ := newCountingServer(t, greet)
+	return provider
+}
+
+// dialLog lists the connections a server accepted, by remote address.
+type dialLog struct {
+	server   string
+	accepted chan string
+}
+
+// newCountingServer is newGreetingServer with a log of who connected.
+func newCountingServer(t *testing.T, greet func(net.Conn)) (config.UsenetProvider, *dialLog) {
+	t.Helper()
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("listen: %v", err)
 	}
 	t.Cleanup(func() { _ = listener.Close() })
+	dials := &dialLog{server: listener.Addr().String(), accepted: make(chan string, 64)}
 	go func() {
 		for {
 			conn, err := listener.Accept()
 			if err != nil {
 				return
 			}
+			dials.accepted <- conn.RemoteAddr().String()
 			go func() {
 				defer conn.Close()
 				greet(conn)
@@ -60,7 +75,7 @@ func newGreetingServer(t *testing.T, greet func(net.Conn)) config.UsenetProvider
 	if err != nil {
 		t.Fatalf("parse listener port: %v", err)
 	}
-	return config.UsenetProvider{Host: host, Port: port, MaxConnections: 2, Username: "user", Password: "pass"}
+	return config.UsenetProvider{Host: host, Port: port, MaxConnections: 2, Username: "user", Password: "pass"}, dials
 }
 
 // A process that never starts the cached clock used to fail every connection
@@ -109,13 +124,12 @@ func TestGreetingDeadlineDoesNotDependOnCachedClock(t *testing.T) {
 		provider := newGreetingServer(t, func(conn net.Conn) {
 			_, _ = conn.Read(make([]byte, 1))
 		})
-		const patience = 500 * time.Millisecond
-		ctx, cancel := context.WithTimeout(context.Background(), patience)
+		ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
 		defer cancel()
-		started := time.Now()
+		// Only the order counts: the caller gives up first, however long that takes.
 		_, err := client.createConnection(ctx, provider)
-		if elapsed := time.Since(started); elapsed < patience || errors.Is(err, os.ErrDeadlineExceeded) {
-			t.Fatalf("gave up after %s with %v, want it to wait until the caller canceled at %s", elapsed, err, patience)
+		if ctx.Err() == nil || errors.Is(err, os.ErrDeadlineExceeded) {
+			t.Fatalf("gave up with %v (caller: %v), want it to wait until the caller gives up", err, ctx.Err())
 		}
 	})
 }
