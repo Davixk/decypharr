@@ -28,6 +28,9 @@ import (
 
 const (
 	profileCacheDuration = 1 * time.Hour
+	// profileRetryInterval is how long an expired profile keeps being served
+	// after a refresh failed.
+	profileRetryInterval = 1 * time.Minute
 
 	// statusPollInterval is the gap between two /torrents/info polls while a
 	// freshly submitted magnet is still being accepted. Unchanged from the
@@ -50,11 +53,17 @@ type RealDebrid struct {
 	autoExpiresLinksAfter time.Duration
 	logger                zerolog.Logger
 
-	rarSemaphore       chan struct{}
-	Profile            *types.Profile
-	profileLastFetched time.Time
-	config             config.Debrid
-	retries            int
+	rarSemaphore chan struct{}
+	profile      profileCache
+	config       config.Debrid
+	retries      int
+}
+
+// profileCache holds the last account profile RealDebrid gave us.
+type profileCache struct {
+	mu        sync.Mutex // held while fetching, so callers share one request
+	value     *types.Profile
+	expiresAt time.Time
 }
 
 func New(dc config.Debrid, ratelimits map[string]ratelimit.Limiter) (*RealDebrid, error) {
@@ -137,8 +146,7 @@ func New(dc config.Debrid, ratelimits map[string]ratelimit.Limiter) (*RealDebrid
 	}
 
 	go func() {
-		_, err = r.GetProfile()
-		if err != nil {
+		if _, err := r.GetProfile(); err != nil {
 			r.logger.Error().Err(err).Msg("Failed to get RealDebrid profile")
 		}
 	}()
@@ -235,7 +243,7 @@ func (r *RealDebrid) doPut(endpoint string, body []byte, contentType string, res
 }
 
 // doGetWithClient performs a GET using a specific client
-func (r *RealDebrid) doGetWithClient(client *request.Client, fullURL string, queryParams map[string]string, result any) (*http.Response, error) {
+func (r *RealDebrid) doGetWithClient(ctx context.Context, client *request.Client, fullURL string, queryParams map[string]string, result any) (*http.Response, error) {
 	u, err := url.Parse(fullURL)
 	if err != nil {
 		return nil, err
@@ -249,7 +257,7 @@ func (r *RealDebrid) doGetWithClient(client *request.Client, fullURL string, que
 		u.RawQuery = q.Encode()
 	}
 
-	req, err := http.NewRequest(http.MethodGet, u.String(), nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
 	if err != nil {
 		return nil, err
 	}
@@ -756,10 +764,16 @@ func getStatus(status string) types.TorrentStatus {
 	}
 }
 
+// UpdateTorrent re-reads one torrent. The library sync calls it in bulk, so it
+// yields to every other request.
 func (r *RealDebrid) UpdateTorrent(t *types.Torrent) error {
+	return r.updateTorrent(request.WithPriority(context.Background(), utils.PriorityLow), t)
+}
+
+func (r *RealDebrid) updateTorrent(ctx context.Context, t *types.Torrent) error {
 	var data torrentInfo
 
-	resp, err := r.doGet(fmt.Sprintf("/torrents/info/%s", t.Id), &data)
+	resp, err := r.doGetWithClient(ctx, r.client, fmt.Sprintf("%s/torrents/info/%s", r.Host, t.Id), nil, &data)
 	if err != nil {
 		return err
 	}
@@ -953,7 +967,10 @@ func (r *RealDebrid) CheckStatus(t *types.Torrent) (*types.Torrent, error) {
 }
 
 func (r *RealDebrid) DeleteTorrent(torrentId string) error {
-	req, err := http.NewRequest(http.MethodDelete, r.Host+fmt.Sprintf("/torrents/delete/%s", torrentId), nil)
+	// A delete frees a slot and ends the polling of this torrent. Waiting behind
+	// that polling would keep both alive.
+	ctx := request.WithPriority(context.Background(), utils.PriorityHigh)
+	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, r.Host+fmt.Sprintf("/torrents/delete/%s", torrentId), nil)
 	if err != nil {
 		return err
 	}
@@ -1102,8 +1119,10 @@ func (r *RealDebrid) CheckFile(ctx context.Context, infohash, link string) error
 func (r *RealDebrid) fetchDownloadLink(ctx context.Context, account *account.Account, id string, file *types.File) (types.DownloadLink, error) {
 	emptyLink := types.DownloadLink{}
 	link := file.Link
-	if strings.HasPrefix(file.Link, "https://real-debrid.com/d/") && len(file.Link) > 39 {
-		link = file.Link[0:39]
+	// A reader is waiting for this link.
+	ctx = request.WithPriority(ctx, utils.PriorityHigh)
+	if strings.HasPrefix(link, "https://real-debrid.com/d/") && len(link) > 39 {
+		link = link[0:39]
 	}
 
 	formData := map[string]string{"link": link}
@@ -1412,7 +1431,7 @@ func (r *RealDebrid) _getDownloadLinks(acc *account.Account, offset int, limit i
 		queryParams["offset"] = fmt.Sprintf("%d", offset)
 	}
 
-	resp, err := r.doGetWithClient(acc.Client(), fmt.Sprintf("%s/downloads", r.Host), queryParams, &data)
+	resp, err := r.doGetWithClient(context.Background(), acc.Client(), fmt.Sprintf("%s/downloads", r.Host), queryParams, &data)
 	if err != nil {
 		return nil, err
 	}
@@ -1443,7 +1462,9 @@ func (r *RealDebrid) Config() config.Debrid {
 func (r *RealDebrid) getClientProfile(client *request.Client) (*types.Profile, error) {
 	var data profileResponse
 
-	resp, err := r.doGetWithClient(client, fmt.Sprintf("%s/user", r.Host), nil, &data)
+	// One small request an hour, which must not wait behind a queue of polls.
+	ctx := request.WithPriority(context.Background(), utils.PriorityHigh)
+	resp, err := r.doGetWithClient(ctx, client, fmt.Sprintf("%s/user", r.Host), nil, &data)
 	if err != nil {
 		return nil, err
 	}
@@ -1465,16 +1486,27 @@ func (r *RealDebrid) getClientProfile(client *request.Client) (*types.Profile, e
 	return profile, nil
 }
 
+// GetProfile returns the account profile, asking RealDebrid at most once an hour.
+// When a refresh fails it returns the previous profile: a busy request budget
+// says nothing about the account.
 func (r *RealDebrid) GetProfile() (*types.Profile, error) {
-	if r.Profile != nil && time.Since(r.profileLastFetched) < profileCacheDuration {
-		return r.Profile, nil
+	r.profile.mu.Lock()
+	defer r.profile.mu.Unlock()
+
+	if r.profile.value != nil && time.Now().Before(r.profile.expiresAt) {
+		return r.profile.value, nil
 	}
 	profile, err := r.getClientProfile(r.client)
 	if err != nil {
-		return nil, err
+		if r.profile.value == nil {
+			return nil, err
+		}
+		r.logger.Debug().Err(err).Msg("Could not refresh the RealDebrid profile; keeping the previous one")
+		r.profile.expiresAt = time.Now().Add(profileRetryInterval)
+		return r.profile.value, nil
 	}
-	r.Profile = profile
-	r.profileLastFetched = time.Now()
+	r.profile.value = profile
+	r.profile.expiresAt = time.Now().Add(profileCacheDuration)
 	return profile, nil
 }
 
@@ -1526,7 +1558,7 @@ func (r *RealDebrid) syncAccount(acc *account.Account) error {
 	acc.Expiration = profile.Expiration
 
 	var trafficData TrafficResponse
-	trafficResp, err := r.doGetWithClient(acc.Client(), fmt.Sprintf("%s/traffic/details", r.Host), nil, &trafficData)
+	trafficResp, err := r.doGetWithClient(context.Background(), acc.Client(), fmt.Sprintf("%s/traffic/details", r.Host), nil, &trafficData)
 	if err != nil {
 		return nil
 	}
