@@ -1121,6 +1121,15 @@ func (r *RealDebrid) fetchDownloadLink(ctx context.Context, account *account.Acc
 	link := file.Link
 	// A reader is waiting for this link.
 	ctx = request.WithPriority(ctx, utils.PriorityHigh)
+	if link == "" {
+		// RealDebrid answers an empty link with HTTP 400, code 1 (missing
+		// parameter). A file recorded while its torrent was still downloading
+		// has no link yet, so read the current one instead.
+		var err error
+		if link, err = r.currentLink(ctx, id, file.Name); err != nil {
+			return emptyLink, err
+		}
+	}
 	if strings.HasPrefix(link, "https://real-debrid.com/d/") && len(link) > 39 {
 		link = link[0:39]
 	}
@@ -1211,6 +1220,22 @@ func (r *RealDebrid) fetchDownloadLink(ctx context.Context, account *account.Acc
 		ExpiresAt:    now.Add(r.autoExpiresLinksAfter),
 	}
 	return dl, nil
+}
+
+// currentLink reads the link of one file from the torrent itself.
+func (r *RealDebrid) currentLink(ctx context.Context, torrentID, filename string) (string, error) {
+	if torrentID == "" {
+		return "", fmt.Errorf("realdebrid: no link recorded for %q", filename)
+	}
+	torrent := &types.Torrent{Id: torrentID}
+	if err := r.updateTorrent(ctx, torrent); err != nil {
+		return "", fmt.Errorf("realdebrid: read the link of %q from torrent %s: %w", filename, torrentID, err)
+	}
+	link := torrent.Files[filename].Link
+	if link == "" {
+		return "", fmt.Errorf("realdebrid: torrent %s (%s) has no link for %q", torrentID, torrent.Status, filename)
+	}
+	return link, nil
 }
 
 // checkMintedFile validates the positional link-to-file mapping at the one

@@ -104,3 +104,42 @@ func TestProfileSurvivesAFailedRefresh(t *testing.T) {
 		t.Fatalf("sent %d requests, want the first one and a single refresh", got)
 	}
 }
+
+// An empty link is a missing parameter to RealDebrid: HTTP 400, code 1.
+func TestUnlockNeverSendsAnEmptyLink(t *testing.T) {
+	const link = "https://real-debrid.com/d/ABCDEFGHIJKLM"
+	for name, test := range map[string]struct {
+		links   string
+		wantErr bool
+	}{
+		"finished torrent":   {`["` + link + `"]`, false},
+		"no link exists yet": {`[]`, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var sent []string
+			client, _ := budgetClient(t, func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				if r.URL.Path == "/torrents/info/7" {
+					fmt.Fprintf(w, `{"id":"7","status":"downloaded","files":[{"id":1,"path":"/a.mkv","bytes":5,"selected":1}],"links":%s}`, test.links)
+					return
+				}
+				sent = append(sent, r.FormValue("link"))
+				if r.FormValue("link") == "" {
+					w.WriteHeader(http.StatusBadRequest)
+					fmt.Fprint(w, `{"error":"parameter_missing","error_code":1}`)
+					return
+				}
+				fmt.Fprintf(w, `{"download":"https://cdn.example/a.mkv","link":%q,"filename":"a.mkv","filesize":5}`, link)
+			})
+			got, err := client.GetDownloadLink(t.Context(), "7", &types.File{Id: "1", Name: "a.mkv", Size: 5})
+			if (err != nil) != test.wantErr {
+				t.Fatalf("GetDownloadLink() = %+v, %v", got, err)
+			}
+			for _, link := range sent {
+				if link == "" {
+					t.Fatal("sent an unlock without a link")
+				}
+			}
+		})
+	}
+}

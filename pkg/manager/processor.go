@@ -761,6 +761,9 @@ func (m *Manager) processQueuedTorrent(entry *storage.Entry) {
 	// Update placement progress
 	if placement := entry.GetActiveProvider(); placement != nil {
 		placement.Progress = entry.Progress
+		if debridTorrent.Status == debridTypes.TorrentStatusDownloaded {
+			fillPlacementLinks(placement, debridTorrent)
+		}
 	}
 
 	if err := m.queue.Update(entry); err != nil {
@@ -774,6 +777,16 @@ func (m *Manager) processQueuedTorrent(entry *storage.Entry) {
 		// action's snapshot refreshes.
 		actionEntry := *entry
 		go m.processAction(&actionEntry)
+	}
+}
+
+// fillPlacementLinks gives the placement's files the links that exist only since
+// the download finished. The file set stays as it is; the library sync owns it.
+func fillPlacementLinks(placement *storage.ProviderEntry, debridTorrent *debridTypes.Torrent) {
+	for name, file := range placement.Files {
+		if remote, ok := debridTorrent.Files[name]; ok && file != nil && remote.Link != "" {
+			file.Id, file.Link, file.Path = remote.Id, remote.Link, remote.Path
+		}
 	}
 }
 
