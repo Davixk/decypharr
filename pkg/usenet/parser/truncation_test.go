@@ -724,3 +724,60 @@ func TestZIP(t *testing.T) {
 		})
 	}
 }
+
+// Archives can also be cut into plain pieces, which have no headers of their own.
+func TestIncompletePlainPiecesOfAnArchiveAreRefused(t *testing.T) {
+	movie := payload(60000)
+	for name, whole := range map[string][]byte{
+		"movie.7z.%03d":  wireSevenZip(posted{"movie.mkv", movie}),
+		"movie.zip.%03d": wireZip(t, "movie.mkv", movie),
+		"movie.rar.%03d": wireRAR5(0, false, rarPart{name: "movie.mkv", size: len(movie), data: movie}),
+	} {
+		t.Run(name, func(t *testing.T) {
+			set := numbered(name, whole, 12000)
+			nzb, err := importWire(t, newWirePost(t, 1000, slices.Delete(set, 2, 3)...))
+			wantRefused(t, nzb, err, archive.ErrVolumes)
+		})
+	}
+}
+
+// These posts lack a part and nothing in them says so: the map adds up, and is
+// short. The parser cannot refuse them, so the content check of the import has to
+// (see TestImportRefusesShortPosts in package usenet). If one of them is refused
+// here some day, all the better.
+func TestShortMapsThatAddUp(t *testing.T) {
+	movie := payload(60000)
+	copy(movie, "\x1A\x45\xDF\xA3")
+	lacking := func(set []posted) []posted { return slices.Delete(set, 2, 3) }
+
+	// Method 0x81 comes without a usable size, and old volumes without a number.
+	bare := rarSet("movie.part%d.rar", wireRAR4, "movie.mkv", movie, 10000)
+	for i := range bare {
+		const header, endRecord = 20, 9 // the file header starts after the main one
+		data := bare[i].data[:len(bare[i].data)-endRecord]
+		data[header+25] = 0x81
+		end := header + int(binary.LittleEndian.Uint16(data[header+5:]))
+		binary.LittleEndian.PutUint16(data[header:], uint16(crc32.ChecksumIEEE(data[header+2:end])))
+		bare[i].data = data
+	}
+
+	for name, tc := range map[string]struct {
+		files []posted
+		size  int64
+	}{
+		"RAR4 without numbers and sizes": {lacking(bare), 50000},
+		"loose parts":                    {lacking(numbered("movie.part%d.mkv", movie, 12000)), 48000},
+		// Only the first piece is recognized, even in a complete post.
+		"loose pieces": {numbered("movie.mkv.%03d", movie, 12000), 12000},
+	} {
+		t.Run(name, func(t *testing.T) {
+			nzb, err := importWire(t, newWirePost(t, 1000, tc.files...))
+			if err != nil {
+				t.Fatalf("refused: %v", err)
+			}
+			if len(nzb.Files) != 1 || nzb.Files[0].Size != tc.size {
+				t.Fatalf("%d files, the first with %d bytes, want one with %d", len(nzb.Files), nzb.Files[0].Size, tc.size)
+			}
+		})
+	}
+}
