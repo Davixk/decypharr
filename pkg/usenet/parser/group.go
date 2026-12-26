@@ -257,8 +257,48 @@ func (p *NZBParser) groupProcessedFiles(allFiles []contentResult) map[string]*Fi
 		}
 		group.add(item)
 	}
+	for _, group := range groups {
+		group.chooseVolumes()
+	}
 
 	return groups
+}
+
+// chooseVolumes keeps one copy of every archive volume that was posted more than
+// once under its name: the first that is complete. Without one the group is
+// unusable. A set in which all volumes have the same name is left alone: then the
+// name does not say which volume it is.
+func (g *FileGroup) chooseVolumes() {
+	if !isArchive(g.Type) {
+		return
+	}
+	copies := make(map[string][]manifest.File)
+	for _, file := range g.Files {
+		name := strings.ToLower(file.Filename)
+		copies[name] = append(copies[name], file)
+	}
+	if len(copies) < 2 || len(copies) == len(g.Files) {
+		return
+	}
+	var kept []manifest.File
+	for _, file := range g.Files {
+		name := strings.ToLower(file.Filename)
+		posted := copies[name]
+		if len(posted) == 0 {
+			continue // chosen at the first copy
+		}
+		if len(posted) == 1 || volumeOrder(name) == math.MaxInt {
+			kept = append(kept, file)
+			continue
+		}
+		i := slices.IndexFunc(posted, func(f manifest.File) bool { return isWholeCopy(f.Segments, f.TotalSegments) })
+		if i < 0 {
+			g.unusable = fmt.Errorf("archive volume %q was posted %d times, and no copy is complete: %w", file.Filename, len(posted), archive.ErrVolumes)
+			return
+		}
+		kept, copies[name] = append(kept, posted[i]), nil
+	}
+	g.Files = kept
 }
 
 // splitPiece tells of which file a post is a piece, and which one, by a name like

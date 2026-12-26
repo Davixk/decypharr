@@ -4,8 +4,10 @@ import (
 	"cmp"
 	"errors"
 	"fmt"
+	"regexp"
 	"slices"
 	"sort"
+	"strconv"
 
 	"github.com/sirrobot01/decypharr/internal/crypto"
 	"github.com/sirrobot01/decypharr/pkg/storage"
@@ -131,6 +133,151 @@ func (l *segmentLayout) slice(offset, length, out int64) ([]storage.NZBSegment, 
 		return nil, fmt.Errorf("range [%d, %d] has a source gap (%d of %d bytes covered)", offset, end-1, outputPosition, length)
 	}
 	return result, nil
+}
+
+// chooseCopies returns the files with one article per number, where that can be
+// decided. Files that were posted once stay as they are.
+//
+// An NZB can list a number twice for two reasons. The file was posted again, so
+// there are two whole copies of it. Their articles must never be mixed: they can
+// differ in the size of the parts, or hold a new build of the archive. Or the
+// client got no answer to one article and sent it once more.
+//
+// The order of the list tells nothing: indexers merge both copies under one
+// subject and sort them by number and message ID.
+//
+// A file for which nothing decides keeps all its articles, and getNZBSegments
+// refuses it.
+func chooseCopies(files []manifest.File) []manifest.File {
+	files = slices.Clone(files)
+	for i := range files {
+		files[i].Segments = chooseCopy(files[i].Segments, files[i].TotalSegments)
+	}
+	return files
+}
+
+func chooseCopy(segments []manifest.Segment, total int) []manifest.Segment {
+	segments = slices.Clone(segments)
+	slices.SortStableFunc(segments, func(a, b manifest.Segment) int { return cmp.Compare(a.Number, b.Number) })
+	if !repeatsNumber(segments) {
+		return segments
+	}
+	for _, copies := range [][][]manifest.Segment{copiesByElement(segments), copiesByTime(segments)} {
+		for _, c := range copies {
+			if isWholeCopy(c, total) {
+				return c
+			}
+		}
+	}
+	return withoutRetries(segments)
+}
+
+func repeatsNumber(segments []manifest.Segment) bool {
+	seen := make(map[int]bool, len(segments))
+	for _, s := range segments {
+		if seen[s.Number] {
+			return true
+		}
+		seen[s.Number] = true
+	}
+	return false
+}
+
+// isWholeCopy reports whether segments, in order, are every article of a file.
+// total is how many the subject announces, or the highest number.
+func isWholeCopy(segments []manifest.Segment, total int) bool {
+	if len(segments) == 0 || len(segments) < total || segments[0].Number > 1 {
+		return false
+	}
+	for i, s := range segments {
+		if s.Number != segments[0].Number+i {
+			return false
+		}
+	}
+	return true
+}
+
+func copiesByElement(segments []manifest.Segment) [][]manifest.Segment {
+	var copies [][]manifest.Segment
+	for _, s := range segments {
+		for len(copies) <= s.Element {
+			copies = append(copies, nil)
+		}
+		copies[s.Element] = append(copies[s.Element], s)
+	}
+	return copies
+}
+
+// messageTimePattern finds the time in milliseconds that some clients put into a
+// message ID.
+var messageTimePattern = regexp.MustCompile(`(?:^|\D)(1\d{12})(?:\D|$)`)
+
+// copiesByTime tells copies apart by when their articles were posted, earliest
+// first: they lie between the longest pauses. It returns nil when the message IDs
+// do not tell the time, or when some copy took as long as one of those pauses. Then
+// a pause can lie within a copy.
+func copiesByTime(segments []manifest.Segment) [][]manifest.Segment {
+	at := make(map[string]int64, len(segments))
+	perNumber := make(map[int]int)
+	count := 0
+	for _, s := range segments {
+		m := messageTimePattern.FindStringSubmatch(s.MessageID)
+		if m == nil {
+			return nil
+		}
+		at[s.MessageID], _ = strconv.ParseInt(m[1], 10, 64)
+		perNumber[s.Number]++
+		count = max(count, perNumber[s.Number])
+	}
+	posted := slices.Clone(segments)
+	slices.SortStableFunc(posted, func(a, b manifest.Segment) int { return cmp.Compare(at[a.MessageID], at[b.MessageID]) })
+	pause := func(i int) int64 { return at[posted[i].MessageID] - at[posted[i-1].MessageID] }
+
+	cuts := make([]int, 0, len(posted))
+	for i := 1; i < len(posted); i++ {
+		cuts = append(cuts, i)
+	}
+	slices.SortStableFunc(cuts, func(a, b int) int { return cmp.Compare(pause(b), pause(a)) })
+	cuts = cuts[:count-1]
+	shortest := pause(cuts[len(cuts)-1])
+	slices.Sort(cuts)
+
+	var copies [][]manifest.Segment
+	start := 0
+	for _, end := range append(cuts, len(posted)) {
+		c := posted[start:end:end]
+		if at[c[len(c)-1].MessageID]-at[c[0].MessageID] >= shortest {
+			return nil
+		}
+		slices.SortStableFunc(c, func(a, b manifest.Segment) int { return cmp.Compare(a.Number, b.Number) })
+		copies = append(copies, c)
+		start = end
+	}
+	return copies
+}
+
+// withoutRetries drops the second of two articles with the same number, if it is
+// the same article once more. The encoded size says so: it depends on every byte, so
+// it differs from article to article. A client repeats single articles. Where many
+// are listed twice, or the sizes are only nominal, segments is returned as it is.
+func withoutRetries(segments []manifest.Segment) []manifest.Segment {
+	var kept []manifest.Segment
+	sizes := make(map[int64]bool)
+	for _, s := range segments {
+		if n := len(kept); n > 0 && kept[n-1].Number == s.Number {
+			if kept[n-1].Bytes != s.Bytes {
+				return segments
+			}
+			continue
+		}
+		kept = append(kept, s)
+		sizes[s.Bytes] = true
+	}
+	// The last article is shorter, so two sizes prove nothing.
+	if retries := len(segments) - len(kept); len(sizes) < 3 || retries > max(1, len(kept)/10) {
+		return segments
+	}
+	return kept
 }
 
 // getNZBSegments maps one posted file's articles to decoded byte ranges and

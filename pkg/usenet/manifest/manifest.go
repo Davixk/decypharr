@@ -54,6 +54,9 @@ type Segment struct {
 	Bytes     int64  `xml:"bytes,attr"`
 	Number    int    `xml:"number,attr"`
 	MessageID string `xml:",innerxml"`
+	// Element tells the <file> elements apart that were merged into one File
+	// because they share a subject. It is 0 in the first of them.
+	Element int `xml:"-"`
 }
 
 type rawFile struct {
@@ -156,7 +159,13 @@ func Decode(reader io.Reader) (*Manifest, error) {
 
 func appendRawFile(manifest *Manifest, fileBySubject map[string]int, raw rawFile) {
 	if index, ok := fileBySubject[raw.Subject]; ok {
-		manifest.Files[index].Segments = append(manifest.Files[index].Segments, raw.Segments...)
+		file := &manifest.Files[index]
+		if n := len(file.Segments); n > 0 {
+			for i := range raw.Segments {
+				raw.Segments[i].Element = file.Segments[n-1].Element + 1
+			}
+		}
+		file.Segments = append(file.Segments, raw.Segments...)
 		return
 	}
 	fileBySubject[raw.Subject] = len(manifest.Files)

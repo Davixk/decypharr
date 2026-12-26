@@ -119,7 +119,7 @@ func (p *NZBParser) Parse(ctx context.Context, filename string, content []byte) 
 	}
 	// Group files by base Name and type
 	recording, probes := p.recordProbes()
-	fileGroups, probeFailures := recording.groupFiles(ctx, raw.Files)
+	fileGroups, probeFailures := recording.groupFiles(ctx, chooseCopies(raw.Files))
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		// The probes stopped halfway, so the groups are neither complete nor
 		// evidence of anything.
