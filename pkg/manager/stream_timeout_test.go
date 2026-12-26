@@ -57,84 +57,98 @@ func (r *pacedReader) Read(p []byte) (int, error) {
 
 // --- Helper-level tests: streamProgressDeadline + streamProgressWriter ---
 
-// A reader that never delivers must trip the deadline within ~timeout, and the
-// stall must be attributable to ErrDebridReadStalled.
+// These run on virtual time, which moves only while every goroutine waits, so a
+// busy machine cannot use up a deadline and every duration is exact.
+
+// A reader that never delivers must trip the deadline after exactly timeout, and
+// the stall must be attributable to ErrDebridReadStalled.
 func TestStreamProgressDeadlineStallFires(t *testing.T) {
-	const timeout = 100 * time.Millisecond
-	deadline := newStreamProgressDeadline(context.Background(), timeout)
-	defer deadline.Close()
+	synctest.Test(t, func(t *testing.T) {
+		const timeout = 100 * time.Millisecond
+		deadline := newStreamProgressDeadline(context.Background(), timeout)
+		defer deadline.Close()
 
-	pw := streamProgressWriter{Writer: io.Discard, progress: deadline.Progress}
-	start := time.Now()
-	_, err := io.CopyBuffer(pw, stalledReader{ctx: deadline.Context}, make([]byte, 4096))
-	elapsed := time.Since(start)
+		pw := streamProgressWriter{Writer: io.Discard, progress: deadline.Progress}
+		start := time.Now()
+		_, err := io.CopyBuffer(pw, stalledReader{ctx: deadline.Context}, make([]byte, 4096))
+		elapsed := time.Since(start)
 
-	if err == nil {
-		t.Fatal("expected the copy to fail once the deadline fired")
-	}
-	stall := deadline.stallCause()
-	if stall == nil || !errors.Is(stall, ErrDebridReadStalled) {
-		t.Fatalf("stallCause = %v, want ErrDebridReadStalled", stall)
-	}
-	if elapsed > timeout*5 {
-		t.Fatalf("stall aborted after %s, want ~%s", elapsed, timeout)
-	}
+		if err == nil {
+			t.Fatal("expected the copy to fail once the deadline fired")
+		}
+		stall := deadline.stallCause()
+		if stall == nil || !errors.Is(stall, ErrDebridReadStalled) {
+			t.Fatalf("stallCause = %v, want ErrDebridReadStalled", stall)
+		}
+		if elapsed != timeout {
+			t.Fatalf("stall aborted after %s, want %s", elapsed, timeout)
+		}
+	})
 }
 
 // THE CRITICAL SAFETY TEST: a stream that keeps delivering a small chunk every
 // timeout/3 for several multiples of the timeout must complete and must never
 // trip the deadline. A slow-but-progressing read must not be killed.
 func TestStreamProgressDeadlineSlowButAliveNeverFires(t *testing.T) {
-	const timeout = 150 * time.Millisecond
-	deadline := newStreamProgressDeadline(context.Background(), timeout)
-	defer deadline.Close()
+	synctest.Test(t, func(t *testing.T) {
+		const timeout = 150 * time.Millisecond
+		deadline := newStreamProgressDeadline(context.Background(), timeout)
+		defer deadline.Close()
 
-	const chunks = 9 // ~3x the timeout at timeout/3 spacing
-	reader := &pacedReader{
-		ctx:       deadline.Context,
-		interval:  timeout / 3,
-		chunk:     []byte("hello"),
-		remaining: chunks,
-	}
-	var buf bytes.Buffer
-	pw := streamProgressWriter{Writer: &buf, progress: deadline.Progress}
-	n, err := io.CopyBuffer(pw, reader, make([]byte, 4096))
-	if err != nil {
-		t.Fatalf("slow-but-alive copy failed: %v (stall=%v)", err, deadline.stallCause())
-	}
-	if deadline.stallCause() != nil {
-		t.Fatalf("deadline tripped on a healthy slow stream: %v", deadline.stallCause())
-	}
-	if want := int64(chunks * len("hello")); n != want {
-		t.Fatalf("copied %d bytes, want %d", n, want)
-	}
+		const chunks = 9 // 3x the timeout at timeout/3 spacing
+		reader := &pacedReader{
+			ctx:       deadline.Context,
+			interval:  timeout / 3,
+			chunk:     []byte("hello"),
+			remaining: chunks,
+		}
+		var buf bytes.Buffer
+		pw := streamProgressWriter{Writer: &buf, progress: deadline.Progress}
+		start := time.Now()
+		n, err := io.CopyBuffer(pw, reader, make([]byte, 4096))
+		if err != nil {
+			t.Fatalf("slow-but-alive copy failed: %v (stall=%v)", err, deadline.stallCause())
+		}
+		if deadline.stallCause() != nil {
+			t.Fatalf("deadline tripped on a healthy slow stream: %v", deadline.stallCause())
+		}
+		if want := int64(chunks * len("hello")); n != want {
+			t.Fatalf("copied %d bytes, want %d", n, want)
+		}
+		// Three times the deadline: only the bytes kept it alive.
+		if took := time.Since(start); took != 3*timeout {
+			t.Fatalf("the copy took %s of virtual time, want %s", took, 3*timeout)
+		}
+	})
 }
 
 // A normal fast copy completes without error and, after Close, the single
 // watchdog goroutine has exited (no leak, timer stopped).
 func TestStreamProgressDeadlineHealthyCompletesAndCleansUp(t *testing.T) {
-	const timeout = 100 * time.Millisecond
-	deadline := newStreamProgressDeadline(context.Background(), timeout)
+	synctest.Test(t, func(t *testing.T) {
+		const timeout = 100 * time.Millisecond
+		deadline := newStreamProgressDeadline(context.Background(), timeout)
 
-	src := bytes.NewReader(bytes.Repeat([]byte("x"), 64*1024))
-	var buf bytes.Buffer
-	pw := streamProgressWriter{Writer: &buf, progress: deadline.Progress}
-	if _, err := io.CopyBuffer(pw, src, make([]byte, 4096)); err != nil {
-		t.Fatalf("healthy copy failed: %v", err)
-	}
-	if deadline.stallCause() != nil {
-		t.Fatalf("healthy copy tripped the deadline: %v", deadline.stallCause())
-	}
+		src := bytes.NewReader(bytes.Repeat([]byte("x"), 64*1024))
+		var buf bytes.Buffer
+		pw := streamProgressWriter{Writer: &buf, progress: deadline.Progress}
+		if _, err := io.CopyBuffer(pw, src, make([]byte, 4096)); err != nil {
+			t.Fatalf("healthy copy failed: %v", err)
+		}
+		if deadline.stallCause() != nil {
+			t.Fatalf("healthy copy tripped the deadline: %v", deadline.stallCause())
+		}
 
-	deadline.Close()
-	select {
-	case <-deadline.finished:
-		// good: the watchdog goroutine exited and stopped its timer
-	default:
-		t.Fatal("watchdog goroutine still running after Close")
-	}
-	// Close is idempotent.
-	deadline.Close()
+		deadline.Close()
+		select {
+		case <-deadline.finished:
+			// good: the watchdog goroutine exited and stopped its timer
+		default:
+			t.Fatal("watchdog goroutine still running after Close")
+		}
+		// Close is idempotent.
+		deadline.Close()
+	})
 }
 
 // A disabled deadline ("off"/0) allocates no watchdog, passes the parent context
@@ -194,38 +208,33 @@ func TestParseDebridReadTimeout(t *testing.T) {
 // --- Integration tests: streamHTTPURL end-to-end over a real HTTP server ---
 
 // A stalled upstream (headers, then zero body) is aborted with the distinct
-// stall sentinel within roughly the configured timeout.
+// stall sentinel after exactly the configured timeout of virtual time.
 func TestStreamHTTPURLStallReturnsSentinel(t *testing.T) {
-	release := make(chan struct{})
-	t.Cleanup(func() { close(release) })
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Length", "10")
-		w.WriteHeader(http.StatusOK)
-		if f, ok := w.(http.Flusher); ok {
-			f.Flush()
-		}
-		// Deliver zero body bytes, then hold the connection open until the
-		// client's request context is cancelled (deadline fire) or the test ends.
-		select {
-		case <-r.Context().Done():
-		case <-release:
-		}
-	}))
-	t.Cleanup(server.Close)
+	inBubble(t, func(t *testing.T) {
+		const idle = 150 * time.Millisecond
+		transport := servePipes(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Length", "10")
+			w.WriteHeader(http.StatusOK)
+			w.(http.Flusher).Flush()
+			// Deliver zero body bytes, then hold the connection open until the
+			// client's request context is cancelled (deadline fire) or the test ends.
+			<-r.Context().Done()
+		}))
 
-	m := &Manager{streamClient: server.Client(), config: &config.Config{DebridReadTimeout: "150ms"}}
-	file := &storage.File{Name: "video.mkv", Size: 10}
-	var body bytes.Buffer
-	start := time.Now()
-	err := m.streamHTTPURL(context.Background(), server.URL, "stall-provider", file, file.Name, 0, 9, false, &body, nil)
-	elapsed := time.Since(start)
+		m := &Manager{streamClient: &http.Client{Transport: transport}, config: &config.Config{DebridReadTimeout: idle.String()}}
+		file := &storage.File{Name: "video.mkv", Size: 10}
+		var body bytes.Buffer
+		start := time.Now()
+		err := m.streamHTTPURL(context.Background(), "http://upstream.invalid", "stall-provider", file, file.Name, 0, 9, false, &body, nil)
+		elapsed := time.Since(start)
 
-	if err == nil || !errors.Is(err, ErrDebridReadStalled) {
-		t.Fatalf("stream error = %v, want ErrDebridReadStalled", err)
-	}
-	if elapsed > 3*time.Second {
-		t.Fatalf("stall abort took %s, want ~150ms", elapsed)
-	}
+		if err == nil || !errors.Is(err, ErrDebridReadStalled) {
+			t.Fatalf("stream error = %v, want ErrDebridReadStalled", err)
+		}
+		if elapsed != idle {
+			t.Fatalf("stall abort took %s, want %s", elapsed, idle)
+		}
+	})
 }
 
 // A slow-but-progressing upstream (one byte every 40ms, whole transfer far
