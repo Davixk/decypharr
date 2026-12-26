@@ -2,11 +2,14 @@ package parser
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"fmt"
+	"maps"
 	"math"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -14,6 +17,7 @@ import (
 	"github.com/sirrobot01/decypharr/internal/nntp"
 	"github.com/sirrobot01/decypharr/internal/utils"
 	"github.com/sirrobot01/decypharr/pkg/storage"
+	"github.com/sirrobot01/decypharr/pkg/usenet/archive"
 	"github.com/sirrobot01/decypharr/pkg/usenet/manifest"
 	"github.com/sourcegraph/conc/iter"
 )
@@ -38,6 +42,7 @@ var (
 	extWithNumberPattern = regexp.MustCompile(`\.[^ "\.]*\.\d+$`)
 	partPattern          = regexp.MustCompile(`(?i)\.part\d+\.[^ "\.]*$`)
 	regularExtPattern    = regexp.MustCompile(`\.[^ "\.]*$`)
+	splitPiecePattern    = regexp.MustCompile(`^(.+)\.(\d{3}|[1-9]\d{3})$`)
 )
 
 type fileAnalysisResult struct {
@@ -51,6 +56,7 @@ type contentResult struct {
 	file            manifest.File
 	fileType        storage.NZBFileType
 	actualFilename  string
+	yencName        string // the name in the yEnc header, as posted
 	articleObserved bool
 	fileSize        int64 // decoded size of the part (from yEnc), if available
 	segmentSize     int64 // decoded size of a segment (from yEnc), if available
@@ -75,6 +81,10 @@ type FileGroup struct {
 	fileMeta        map[string]filePartMeta
 	Groups          map[string]struct{}
 	articleObserved bool
+	// split says that Files are the pieces of one plainly cut file, in order.
+	split bool
+	// unusable is why the group cannot give a whole file, known from its posts alone.
+	unusable error
 	// dropped holds, after processing, why files that could have been the
 	// release's content were left out.
 	dropped []error
@@ -152,7 +162,6 @@ func (p *NZBParser) groupFiles(ctx context.Context, files []manifest.File) (map[
 
 	unknownResults := p.batchDetectContentTypes(ctx, unknownFiles)
 
-	// Only detected, supported content proceeds to logical grouping.
 	var probeFailures probeFailureCounts
 	for _, result := range unknownResults {
 		if result.err != nil {
@@ -161,6 +170,11 @@ func (p *NZBParser) groupFiles(ctx context.Context, files []manifest.File) (map[
 				probeFailures.unread = result.err
 			}
 		}
+	}
+	splitFiles, unknownResults := takeSplitFiles(unknownResults)
+
+	// Only detected, supported content proceeds to logical grouping.
+	for _, result := range unknownResults {
 		if result.fileType != storage.NZBFileTypeUnknown && result.fileType != storage.NZBFileTypeIgnore {
 			allFiles = append(allFiles, result)
 		}
@@ -172,6 +186,12 @@ func (p *NZBParser) groupFiles(ctx context.Context, files []manifest.File) (map[
 	// Merge obfuscated RAR groups - when subjects are random strings,
 	// each RAR volume gets its own group. This merges them back together.
 	groups = p.mergeObfuscatedRarGroups(groups)
+
+	refuseUnorderedPieces(groups, unknownResults)
+	for _, group := range splitFiles {
+		// Other groups go by a base name, so a prefix keeps the two apart.
+		groups["split:"+group.ActualFilename] = group
+	}
 
 	return groups, probeFailures
 }
@@ -239,6 +259,136 @@ func (p *NZBParser) groupProcessedFiles(allFiles []contentResult) map[string]*Fi
 	}
 
 	return groups
+}
+
+// splitPiece tells of which file a post is a piece, and which one, by a name like
+// movie.mkv.001. The yEnc header and the subject can both have that name. One that
+// shows the type of the whole file is preferred.
+func splitPiece(r contentResult) (whole string, number int, ok bool) {
+	for _, name := range []string{r.yencName, r.file.Filename} {
+		m := splitPiecePattern.FindStringSubmatch(strings.Trim(name, `" -`))
+		if m == nil {
+			continue
+		}
+		n, _ := strconv.Atoi(m[2])
+		if utils.IsMediaFile(m[1]) {
+			return m[1], n, true
+		}
+		if !ok {
+			whole, number, ok = m[1], n, true
+		}
+	}
+	return whole, number, ok
+}
+
+// takeSplitFiles returns one group for every media file that was cut into numbered
+// pieces, and the results that belong to none. Only the first piece has a
+// signature, so the others cannot be told by their content. A set with a piece
+// missing still makes a group, which then refuses the post: the pieces that are
+// there must not pass for the file.
+func takeSplitFiles(results []contentResult) (groups []*FileGroup, rest []contentResult) {
+	type piece struct {
+		number int
+		at     int // in results
+		result contentResult
+	}
+	sets := make(map[string][]piece)
+	for i, r := range results {
+		if whole, number, ok := splitPiece(r); ok {
+			sets[whole] = append(sets[whole], piece{number, i, r})
+		}
+	}
+	taken := make([]bool, len(results))
+	for _, whole := range slices.Sorted(maps.Keys(sets)) {
+		set := sets[whole]
+		slices.SortStableFunc(set, func(a, b piece) int { return cmp.Compare(a.number, b.number) })
+		// An archive that was cut the same way has its own checks.
+		isSplit := !slices.ContainsFunc(set, func(p piece) bool {
+			return isArchive(p.result.fileType) || p.result.fileType == storage.NZBFileTypeIgnore
+		})
+		name := whole
+		if !utils.IsMediaFile(whole) {
+			// Any name can end with a number. These are pieces if the first one starts
+			// like media and no other does: then they would be files of their own.
+			first := set[0]
+			isSplit = isSplit && len(set) > 1 && first.number <= 1 && first.result.fileType == storage.NZBFileTypeMedia &&
+				!slices.ContainsFunc(set[1:], func(p piece) bool { return p.result.fileType == storage.NZBFileTypeMedia })
+			name += filepath.Ext(first.result.actualFilename)
+		}
+		if !isSplit {
+			continue
+		}
+
+		group := &FileGroup{
+			BaseName:       strings.TrimSuffix(name, filepath.Ext(name)),
+			ActualFilename: name,
+			Type:           storage.NZBFileTypeMedia,
+			fileMeta:       make(map[string]filePartMeta),
+			Groups:         make(map[string]struct{}),
+			split:          true,
+		}
+		next := min(set[0].number, 1) // some tools count from 0
+		for _, p := range set {
+			switch {
+			case group.unusable != nil:
+			case p.number < next:
+				group.unusable = fmt.Errorf("piece %03d of %q was posted twice: %w", p.number, name, archive.ErrVolumes)
+			case p.number > next:
+				group.unusable = fmt.Errorf("piece %03d of %q is missing: %w", next, name, archive.ErrVolumes)
+			}
+			next = p.number + 1
+			taken[p.at] = true
+			p.result.file.Number, p.result.actualFilename = p.number, name
+			group.add(p.result)
+		}
+		groups = append(groups, group)
+	}
+	for i, r := range results {
+		if !taken[i] {
+			rest = append(rest, r)
+		}
+	}
+	return groups, rest
+}
+
+// refuseUnorderedPieces marks media files that are probably the first piece of a
+// cut file whose other pieces have neither a signature nor a number. All pieces but
+// the last have the same size. The order of upload could give theirs, but unlike a
+// RAR volume or the header of a 7z, nothing in them confirms it, and a wrong order
+// would import as a file that breaks after the first piece.
+func refuseUnorderedPieces(groups map[string]*FileGroup, results []contentResult) {
+	unknown := make(map[int64]int)
+	for _, r := range results {
+		if r.fileType == storage.NZBFileTypeUnknown && r.err == nil && r.fileSize > 0 {
+			unknown[r.fileSize]++
+		}
+	}
+	for _, group := range groups {
+		if group.Type != storage.NZBFileTypeMedia {
+			continue
+		}
+		for _, file := range group.Files {
+			if n := unknown[group.fileMeta[fileMetaKey(file)].fileSize]; n > 0 {
+				group.unusable = fmt.Errorf("%q has the size of %d unnamed posts, like a piece of a cut file, and nothing tells their order: %w",
+					file.Filename, n, archive.ErrVolumes)
+			}
+		}
+	}
+}
+
+// checkPieces makes sure that every piece has all its articles. A loose file that
+// lacks its last ones ends early, but in a piece that would shift all that follows.
+func (g *FileGroup) checkPieces() error {
+	for _, file := range g.Files {
+		meta := g.fileMeta[fileMetaKey(file)]
+		if meta.fileSize <= 0 || meta.segmentSize <= 0 {
+			return fmt.Errorf("the size of piece %03d of %q is unknown: %w", file.Number, file.Filename, archive.ErrVolumes)
+		}
+		if want := (meta.fileSize + meta.segmentSize - 1) / meta.segmentSize; int64(len(file.Segments)) != want {
+			return fmt.Errorf("piece %03d of %q has %d of %d articles: %w", file.Number, file.Filename, len(file.Segments), want, archive.ErrVolumes)
+		}
+	}
+	return nil
 }
 
 // add puts a posted file and what content detection learned about it into
@@ -409,6 +559,7 @@ func (p *NZBParser) inspectFileByContent(ctx context.Context, file manifest.File
 		return result, fmt.Errorf("segment header for file %s contained no yEnc metadata", file.Filename)
 	}
 	result.actualFilename = data.Name
+	result.yencName = data.Name
 	result.articleObserved = true
 	result.fileSize = data.Size
 	result.segmentSize = decodedPartSize(data)

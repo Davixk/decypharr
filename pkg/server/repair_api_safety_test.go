@@ -7,10 +7,13 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	json "github.com/bytedance/sonic"
 
 	"github.com/sirrobot01/decypharr/internal/config"
+	"github.com/sirrobot01/decypharr/pkg/manager"
+	"github.com/sirrobot01/decypharr/pkg/storage"
 )
 
 // repairFixtureJSON is an operator config with every safety knob deliberately
@@ -483,5 +486,62 @@ func TestRepairConfigValidatesReconfirmInterval(t *testing.T) {
 	}
 	if got := readSavedRepairConfig(t, cfgFile); got.ReconfirmInterval != "12h" || got.MaxDeletionsPerRun != 5 {
 		t.Fatalf("saved = %+v, want the interval stored and the rest kept", got)
+	}
+}
+
+func TestHealthListFiltersByFinding(t *testing.T) {
+	config.Reset()
+	config.SetConfigPath(t.TempDir())
+	t.Cleanup(config.Reset)
+	mgr := manager.New()
+	t.Cleanup(func() { _ = mgr.Stop() })
+	finding := []storage.FileFinding{{FileName: "movie.mkv", InfoHash: "id", Reason: "size_mismatch:200/100", SeenAt: time.Unix(1_700_000_000, 0)}}
+	for _, h := range []*storage.EntryHealth{
+		{EntryName: "a full", Status: storage.HealthHealthy},
+		{EntryName: "b short", Status: storage.HealthHealthy, Findings: finding},
+		{EntryName: "c dead", Status: storage.HealthBroken},
+		{EntryName: "d short", Status: storage.HealthUnknown, Findings: finding},
+	} {
+		if err := mgr.Storage().SaveEntryHealth(h); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for query, want := range map[string]string{
+		"":                                      "a full,b short,c dead,d short",
+		"?finding=size_mismatch":                "b short,d short",
+		"?finding=size":                         "",
+		"?finding=size_mismatch&status=healthy": "b short",
+	} {
+		rec := httptest.NewRecorder()
+		(&Server{manager: mgr}).handleListEntryHealth(rec, httptest.NewRequest(http.MethodGet, "/api/repair/health"+query, nil))
+		var got []storage.EntryHealth
+		if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+			t.Fatal(err)
+		}
+		var names []string
+		for _, h := range got {
+			names = append(names, h.EntryName)
+			if strings.Contains(h.EntryName, "short") && (len(h.Findings) != 1 || h.Findings[0].Reason != finding[0].Reason) {
+				t.Errorf("%s: findings = %+v", h.EntryName, h.Findings)
+			}
+		}
+		if strings.Join(names, ",") != want {
+			t.Errorf("%q lists %q, want %q", query, names, want)
+		}
+	}
+}
+
+func TestVerifySizeRoundTripsThroughTheConfigAPI(t *testing.T) {
+	cfgFile := setupRepairConfigTest(t, repairFixtureJSON)
+	for _, body := range []string{`{"verify_size":true}`, `{"workers":8}`} {
+		if rec := patchRepairConfig(t, body); rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, body = %s", rec.Code, rec.Body.String())
+		}
+		if !config.Get().Repair.VerifySize || !readSavedRepairConfig(t, cfgFile).VerifySize {
+			t.Fatalf("verify_size is off after %s", body)
+		}
+	}
+	if (config.RepairConfig{VerifySize: true}).IsZero() {
+		t.Fatal("a config with verify_size alone counts as empty")
 	}
 }

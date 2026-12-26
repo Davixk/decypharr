@@ -38,6 +38,9 @@ func addTestNZB(t *testing.T, m *Manager, content []byte, importType ImportType)
 	return id, time.Since(start), err
 }
 
+// shortMatroska starts an MKV of 16 MiB.
+const shortMatroska = matroskaHead + "\x80\x18\x53\x80\x67\x01\x00\x00\x00\x01\x00\x00\x00"
+
 func zeroMovie() testutil.PostedFile {
 	return testutil.PostedFile{Name: "movie.mkv", Data: make([]byte, 9000)}
 }
@@ -62,6 +65,8 @@ func TestAddRefusesPayloadThatIsNotMediaAndLeavesNothing(t *testing.T) {
 		usenet.PayloadZeros:       make([]byte, 9000),
 		usenet.PayloadArchive:     append([]byte("Rar!\x1A\x07\x01\x00"), make([]byte, 9000)...),
 		usenet.PayloadNoContainer: bytes.Repeat([]byte{0xAB, 0x13}, 4500),
+		// The rest is there, but the MKV goes on after it.
+		usenet.PayloadSizeMismatch: append([]byte(shortMatroska), make([]byte, 9000)...),
 	} {
 		id, _, err := addTestNZB(t, m, server.Post(1000, testutil.PostedFile{Name: "movie.mkv", Data: data}), ImportTypeSABnzbd)
 		var invalid *usenet.InvalidPayloadError

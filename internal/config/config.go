@@ -227,6 +227,12 @@ type RepairConfig struct {
 	// costs one article per file.
 	VerifyContent bool `json:"verify_content,omitempty"`
 
+	// VerifySize makes CHECK compare every media file of an NZB to the size its
+	// container declares. It only reports: a short file stays healthy and is listed
+	// under EntryHealth.Findings, which no component acts on. It costs one article
+	// for an MKV and a few for an MP4 or AVI.
+	VerifySize bool `json:"verify_size,omitempty"`
+
 	// The repair feature is split into four independent, named components:
 	//
 	//   CHECK    — always runs when Enabled. Enumerates the whole hosted library
@@ -392,7 +398,7 @@ type RepairConfig struct {
 func (r RepairConfig) IsZero() bool {
 	return !r.Enabled && r.Source == "" && r.Schedule == "" && r.Workers == 0 &&
 		r.NNTPConnectionPercent == 0 && r.Strategy == "" && r.RecheckInterval == "" && r.ReconfirmInterval == "" && len(r.Arrs) == 0 &&
-		!r.AutoRepair && !r.SkipNZBRepair && !r.VerifyContent && r.StopSchedule == "" && r.MaxDeletionsPerRun == 0 &&
+		!r.AutoRepair && !r.SkipNZBRepair && !r.VerifyContent && !r.VerifySize && r.StopSchedule == "" && r.MaxDeletionsPerRun == 0 &&
 		r.MaxLivePrunesPerHour == 0 && r.LivePrunePercent == 0 &&
 		r.Repair == nil && !r.Prune && r.ArrDelete == nil && r.Regrab == nil &&
 		!r.ArrSearch && !r.ArrBlocklist

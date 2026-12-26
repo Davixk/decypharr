@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -13,6 +14,7 @@ import (
 	"testing"
 
 	"github.com/sirrobot01/decypharr/internal/config"
+	"github.com/sirrobot01/decypharr/internal/testutil"
 	"github.com/sirrobot01/decypharr/internal/testutil/nntpd"
 	"github.com/sirrobot01/decypharr/pkg/storage"
 )
@@ -579,5 +581,77 @@ func TestReparseJournalNames(t *testing.T) {
 	}
 	if err := ReadReparseJournal("reparse-nzb-gone.jsonl", read); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("missing journal: %v", err)
+	}
+}
+
+// A repair that cannot restore a file completely is still made, and says so.
+func TestReparseReportsTheDeclaredSize(t *testing.T) {
+	u, server := newNewsUsenet(t)
+	const articleSize = 200_000
+	movie := matroska(testMediaSize, filler(testMediaSize))
+	pieces := func(pattern string) []testutil.PostedFile {
+		var out []testutil.PostedFile
+		for part := range slices.Chunk(movie, 1_000_000) {
+			out = append(out, testutil.PostedFile{Name: fmt.Sprintf(pattern, len(out)+1), Data: part})
+		}
+		return out
+	}
+	farIndex := slices.Concat(testFtyp, box("free", filler(1_000_000)), testMoov, box("mdat", filler(testMediaSize)))
+	for name, tc := range map[string]struct {
+		files    []testutil.PostedFile
+		unread   string // an article that cannot be read
+		declared int
+		size     int
+		check    string
+	}{
+		"restored": {pieces("whole.mkv.%03d"), "", len(movie), len(movie), SizeCheckMatch},
+		"in part":  {slices.Delete(pieces("part.part%d.mkv"), 2, 3), "", len(movie), len(movie) - 1_000_000, SizeCheckShort},
+		"live":     {[]testutil.PostedFile{{Name: "live.mkv", Data: matroska(unknownMatroskaSize, movie)}}, "", 0, len(matroska(unknownMatroskaSize, movie)), SizeCheckUnknown},
+		"unread":   {[]testutil.PostedFile{{Name: "far.mp4", Data: farIndex}}, testutil.ArticleID("far.mp4", 6), 0, len(farIndex), SizeCheckUnknown},
+	} {
+		t.Run(name, func(t *testing.T) {
+			document := server.Post(articleSize, tc.files...)
+			parsed, groups, err := u.analyzer.Parse(t.Context(), "Release.nzb", document)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if parsed, err = u.analyzer.Process(t.Context(), parsed, groups); err != nil {
+				t.Fatal(err)
+			}
+			if tc.unread != "" {
+				server.Fail(tc.unread, 0, testutil.Reply("430 no such article"))
+			}
+			// What an old parser stored: only the start of the file.
+			parsed.Status = NZBStatusCompleted
+			file := &parsed.Files[0]
+			file.Segments = file.Segments[:3]
+			file.Size = 3 * articleSize
+			mustAddNZB(t, u.nzbStorage, parsed)
+
+			for _, dryRun := range []bool{true, false} {
+				result, err := u.Reparse(t.Context(), parsed.ID, document, ReparseOptions{DryRun: dryRun})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if want := map[bool]string{true: ReparseWouldRepair, false: ReparseRepaired}[dryRun]; result.Action != want || len(result.Files) != 1 {
+					t.Fatalf("action = %s (%q, %s) with %d files, want %s", result.Action, result.Reasons, result.Error, len(result.Files), want)
+				}
+				if f := result.Files[0]; f.DeclaredSize != int64(tc.declared) || f.NewSize != int64(tc.size) || f.SizeCheck != tc.check {
+					t.Fatalf("dry run %v: %d declared, %d new, %s; want %d, %d, %s", dryRun, f.DeclaredSize, f.NewSize, f.SizeCheck, tc.declared, tc.size, tc.check)
+				}
+				report, _ := json.Marshal(result.Files[0])
+				want := fmt.Sprintf(`"declared_size":%d,"new_size":%d,"size_check":%q}`, tc.declared, tc.size, tc.check)
+				if tc.declared == 0 {
+					want = fmt.Sprintf(`"new_size":%d,"size_check":%q}`, tc.size, tc.check)
+				}
+				if !strings.HasSuffix(string(report), want) || tc.declared == 0 && strings.Contains(string(report), "declared_size") {
+					t.Fatalf("reported as %s, want %s", report, want)
+				}
+			}
+			stored, err := u.GetNZB(parsed.ID)
+			if err != nil || stored.Files[0].Size != int64(tc.size) {
+				t.Fatalf("stored = %+v, %v; want the new map", stored, err)
+			}
+		})
 	}
 }

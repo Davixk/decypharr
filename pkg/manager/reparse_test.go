@@ -145,6 +145,9 @@ func projected(t *testing.T, dry, real *ReparseReport) {
 	if got, _ := json.MarshalIndent([]any{dry.ReparseCacheReport, dry.Results[0].ReparseExposure}, "", " "); !bytes.Equal(got, want) {
 		t.Errorf("the dry run reported\n%s\nthe real one\n%s", got, want)
 	}
+	if !reflect.DeepEqual(dry.Results[0].Files, real.Results[0].Files) {
+		t.Errorf("the dry run reported files %+v, the real one %+v", dry.Results[0].Files, real.Results[0].Files)
+	}
 }
 
 func uploadOf(document []byte) func() ([]byte, error) {
