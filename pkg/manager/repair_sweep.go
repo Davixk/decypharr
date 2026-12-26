@@ -209,6 +209,34 @@ type fileResult struct {
 	// probe (and any re-probe) is final, so the retry and gap logic still see
 	// the plain verdict reason.
 	caseVariant bool
+	// sizeChecked is set once the size check got an answer. short then holds what
+	// it found, if anything. Neither has a say in healthy or broken.
+	sizeChecked bool
+	short       *usenet.SizeMismatch
+}
+
+// recordFindings puts what the size check found on the health record. A file that
+// was not checked, or gave no answer, keeps its earlier finding: a repair that
+// changes the file drops the whole record.
+func recordFindings(h *storage.EntryHealth, item *storage.EntryItem, results []fileResult, at time.Time) {
+	earlier := h.Findings
+	h.Findings = nil
+	for _, res := range results {
+		infoHash := res.infoHash
+		if file := item.Files[res.name]; infoHash == "" && file != nil {
+			infoHash = file.InfoHash
+		}
+		switch {
+		case res.short != nil:
+			h.Findings = append(h.Findings, storage.FileFinding{FileName: res.name, InfoHash: infoHash, Reason: res.short.String(), SeenAt: at})
+		case !res.sizeChecked:
+			for _, f := range earlier {
+				if f.FileName == res.name && f.InfoHash == infoHash {
+					h.Findings = append(h.Findings, f)
+				}
+			}
+		}
+	}
 }
 
 // Sources of a storage.DeadObservation.
@@ -897,6 +925,7 @@ func (r *Repair) probeEntry(ctx context.Context, runID string, c *candidate, hea
 		r.applyRepairAttempt(h, attempt)
 	}
 	recordDeadObservations(h, c.item, results, h.LastCheckedAt)
+	recordFindings(h, c.item, results, h.LastCheckedAt)
 
 	r.updateHealth(c.name, func(stored *storage.EntryHealth) *storage.EntryHealth {
 		if stored == nil {
@@ -935,6 +964,7 @@ func (r *Repair) recordStructurallyEmptyEntry(h *storage.EntryHealth, item *stor
 	h.BrokenFiles = nil
 	h.BrokenCount = 0
 	h.DeadObservations = nil
+	h.Findings = nil
 	h.Fingerprint = storage.EntryItemRepairFingerprint(item)
 	h.LastCheckedAt = now
 	h.ProbeVersion = repairProbeVersion
@@ -1322,7 +1352,8 @@ func probeReasonIsRetryable(reason string) bool {
 		"provider_probe_error",
 		"unrestrict_link_error",
 		"usenet_probe_error",
-		"usenet_payload_indeterminate":
+		"usenet_payload_indeterminate",
+		reasonUsenetSizeIndeterminate:
 		return true
 	}
 	return false
@@ -1497,10 +1528,55 @@ func (r *Repair) probeNZBFile(ctx context.Context, entry *storage.Entry, name st
 			return res
 		}
 	}
-	if r.cfg().VerifyContent {
-		return r.verifySignature(ctx, entry, name, res)
-	}
 	res.healthy = true
+	if r.cfg().VerifyContent {
+		if res = r.verifySignature(ctx, entry, name, res); !res.healthy {
+			return res
+		}
+	}
+	if r.cfg().VerifySize {
+		return r.verifySize(ctx, entry, name, res)
+	}
+	return res
+}
+
+// reasonUsenetSizeIndeterminate: a read failed during the size check, so nothing is
+// known about the size.
+const reasonUsenetSizeIndeterminate = "usenet_size_indeterminate"
+
+// verifySize compares a file to the size its container declares, see
+// RepairConfig.VerifySize. It only reports. A short file plays in part and can be
+// repaired in place, so it stays healthy, and nothing here may condemn: even an
+// article that turns out to be gone is left to the checks above.
+func (r *Repair) verifySize(ctx context.Context, entry *storage.Entry, name string, res fileResult) fileResult {
+	probeCtx, cancel := context.WithTimeout(ctx, repairProbeReadTimeout)
+	defer cancel()
+
+	short, err := r.manager.usenet.CheckFileSize(probeCtx, entry.InfoHash, name)
+	if err != nil {
+		r.logger.Info().
+			Err(err).
+			Str("component", "CHECK").
+			Str("entry", res.entryName).
+			Str("file", name).
+			Str("infohash", entry.InfoHash).
+			Msg("CHECK: could not read the declared size of a file; checking again later")
+		res.healthy = false
+		res.reason = reasonUsenetSizeIndeterminate
+		return res
+	}
+	res.sizeChecked, res.short = true, short
+	if short != nil {
+		r.logger.Warn().
+			Str("component", "CHECK").
+			Str("entry", res.entryName).
+			Str("file", name).
+			Str("infohash", entry.InfoHash).
+			Str("reason", short.String()).
+			Int64("declared", short.Declared).
+			Int64("served", short.Served).
+			Msg("CHECK: file is shorter than its container declares; reported only, nothing acts on it")
+	}
 	return res
 }
 

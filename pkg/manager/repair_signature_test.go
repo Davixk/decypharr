@@ -2,11 +2,14 @@ package manager
 
 import (
 	"context"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/sirrobot01/decypharr/internal/config"
+	"github.com/sirrobot01/decypharr/pkg/arr"
 	"github.com/sirrobot01/decypharr/pkg/storage"
 )
 
@@ -133,4 +136,122 @@ func TestVerifyContentWithoutTheBytesIsNoPayloadVerdict(t *testing.T) {
 	f.server.mode.Store(newsDown)
 	f.sweep(t)
 	f.requireUntouched(t, "a sighting followed by an outage")
+}
+
+// shortMatroskaReason is the finding for shortMatroska in a file of 4096 bytes, the
+// size that all files of these fixtures have.
+const shortMatroskaReason = "size_mismatch:16777233/4096"
+
+// newReportOnlyFixture is a reconfirmFixture in which everything that deletes fails
+// the test, and whose file was seen dead long enough ago that one more sighting
+// would have it deleted.
+func newReportOnlyFixture(t *testing.T, name string) *reconfirmFixture {
+	t.Helper()
+	f := newReconfirmFixture(t, name)
+	forbidden := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		t.Errorf("the arr was called: %s %s", r.Method, r.URL)
+	}))
+	t.Cleanup(forbidden.Close)
+	f.m.arr.AddOrUpdate(arr.NewWithOptions("radarr", forbidden.URL, "test-token", arr.Options{}))
+	repair := &config.Get().Repair
+	repair.VerifySize = true
+	repair.Prune, repair.ArrDelete, repair.ArrSearch, repair.ArrBlocklist = true, new(bool), true, true
+	*repair.ArrDelete = true
+	f.server.head = func(string) string { return shortMatroska }
+
+	prior := &storage.EntryHealth{EntryName: f.name}
+	prior.ObserveDead(f.key, observedByCheck, time.Now().Add(-48*time.Hour))
+	if err := f.m.storage.SaveEntryHealth(prior); err != nil {
+		t.Fatal(err)
+	}
+	return f
+}
+
+// requireOnlyReported checks that the file is listed as short, and that nothing on
+// record could make a component act on it.
+func (f *reconfirmFixture) requireOnlyReported(t *testing.T, when string) {
+	t.Helper()
+	f.requireUntouched(t, when)
+	h := f.health(t)
+	if len(h.Findings) != 1 || h.Findings[0].Reason != shortMatroskaReason || h.Findings[0].FileName != "movie.mkv" ||
+		h.Findings[0].InfoHash != f.hash || h.Findings[0].SeenAt.IsZero() {
+		t.Fatalf("%s: findings = %+v, want %s", when, h.Findings, shortMatroskaReason)
+	}
+	if h.Status == storage.HealthBroken || len(h.BrokenFiles) != 0 || len(h.DeadObservations) != 0 {
+		t.Fatalf("%s: health = %s %+v %+v, want nothing that can be acted on", when, h.Status, h.BrokenFiles, h.DeadObservations)
+	}
+	entry, err := f.m.storage.Get(f.hash)
+	if err != nil || entry.Bad || len(entry.Files) != 1 || entry.Files["movie.mkv"].Deleted {
+		t.Fatalf("%s: entry = %+v, %v; want it unchanged", when, entry, err)
+	}
+	nzb, err := f.m.usenet.GetNZB(f.hash)
+	if err != nil || nzb.IsBad || nzb.Files[0].IsDeleted {
+		t.Fatalf("%s: NZB = %+v, %v; want it unmarked", when, nzb, err)
+	}
+}
+
+func TestVerifySizeOnlyReports(t *testing.T) {
+	for name, verifyContent := range map[string]bool{"alone": false, "with verify_content": true} {
+		t.Run(name, func(t *testing.T) {
+			f := newReportOnlyFixture(t, "Short")
+			config.Get().Repair.VerifyContent = verifyContent
+			for _, when := range []string{"first sweep", "second sweep"} {
+				run := f.sweep(t)
+				f.requireOnlyReported(t, when)
+				if h := f.health(t); h.Status != storage.HealthHealthy || h.FailureReason != "" {
+					t.Fatalf("%s: health = %s (%s), want healthy", when, h.Status, h.FailureReason)
+				}
+				if s := run.Stats; s.Deletions != 0 || s.AwaitingReconfirmation != 0 || s.Broken != 0 {
+					t.Fatalf("%s: stats = %+v", when, s)
+				}
+			}
+			// The manual path acts on stored records without a new probe.
+			if _, err := f.r.FixBroken(t.Context(), []string{f.name}, nil); err == nil || !strings.Contains(err.Error(), "no fixable broken entries") {
+				t.Fatalf("FixBroken = %v, want nothing to fix", err)
+			}
+			f.requireOnlyReported(t, "after FixBroken")
+		})
+	}
+}
+
+// A size that could not be read is neither a finding nor the end of one, and even an
+// article that is gone does not condemn from here.
+func TestVerifySizeWithoutAnAnswerIsRetried(t *testing.T) {
+	f := newReportOnlyFixture(t, "Unread")
+	f.sweep(t)
+	f.requireOnlyReported(t, "first sweep")
+
+	entry, err := f.m.storage.Get(f.hash)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, mode := range []int32{newsDown, newsBodyMissing} {
+		f.server.mode.Store(mode)
+		got := f.r.verifySize(t.Context(), entry, "movie.mkv", fileResult{name: "movie.mkv", healthy: true})
+		if got.healthy || got.broken || got.sizeChecked || got.reason != reasonUsenetSizeIndeterminate || !probeReasonIsRetryable(got.reason) {
+			t.Fatalf("mode %d: %+v, want no verdict", mode, got)
+		}
+	}
+	f.server.mode.Store(newsDown)
+	f.sweep(t)
+	f.requireOnlyReported(t, "an outage")
+	if h := f.health(t); h.Status != storage.HealthUnknown || !h.IsDue(time.Now().Add(repairIndeterminateRetry), 168*time.Hour) {
+		t.Fatalf("health = %s, next check %s; want an early retry", h.Status, h.NextCheckDueAt)
+	}
+
+	// An answer replaces the finding.
+	f.server.mode.Store(newsAlive)
+	f.server.head = func(string) string { return matroskaHead }
+	f.sweep(t)
+	if h := f.health(t); h.Status != storage.HealthHealthy || len(h.Findings) != 0 {
+		t.Fatalf("health = %s %+v, want it cleared", h.Status, h.Findings)
+	}
+}
+
+func TestVerifySizeIsOffByDefault(t *testing.T) {
+	m, r, _, server, _ := newLiveNZBFixture(t, "Off")
+	server.head = func(string) string { return shortMatroska }
+	if h := probeByName(t, m, r, "Off"); h.Status != storage.HealthHealthy || len(h.Findings) != 0 {
+		t.Fatalf("health = %s %+v, want healthy without findings", h.Status, h.Findings)
+	}
 }

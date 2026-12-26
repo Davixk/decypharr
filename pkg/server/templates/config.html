@@ -1650,6 +1650,12 @@
                                        id="repair.verify_content" name="repair.verify_content">
                                 <span class="label-text font-medium">Verify NZB content</span>
                             </label>
+                            <label class="label cursor-pointer justify-start gap-3"
+                                   title="CHECK also compares every media file of an NZB to the size its container declares and lists the files that are too short. It only reports: nothing is repaired or deleted for it. Downloads one to a few articles per file.">
+                                <input type="checkbox" class="checkbox checkbox-primary checkbox-sm"
+                                       id="repair.verify_size" name="repair.verify_size">
+                                <span class="label-text font-medium">Verify NZB file sizes (report only)</span>
+                            </label>
                         </div>
 
                         <!-- Repair actions -->

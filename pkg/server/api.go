@@ -1248,9 +1248,13 @@ func (s *Server) handleClearRepairRuns(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleListEntryHealth(w http.ResponseWriter, r *http.Request) {
 	statusFilter := strings.TrimSpace(r.URL.Query().Get("status"))
+	findingFilter := strings.TrimSpace(r.URL.Query().Get("finding"))
 	out := make([]*storage.EntryHealth, 0)
 	_ = s.manager.Storage().ForEachEntryHealth(func(state *storage.EntryHealth) error {
 		if statusFilter != "" && string(state.Status) != statusFilter {
+			return nil
+		}
+		if findingFilter != "" && !state.HasFinding(findingFilter) {
 			return nil
 		}
 		out = append(out, state)

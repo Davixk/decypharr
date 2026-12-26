@@ -5,8 +5,10 @@ import (
 	"encoding/hex"
 	"fmt"
 	"maps"
+	"slices"
 	"sort"
 	"strconv"
+	"strings"
 	"time"
 
 	json "github.com/bytedance/sonic"
@@ -367,6 +369,23 @@ type BrokenFile struct {
 	SourcePath string  `json:"source_path,omitempty"`
 }
 
+// FileFinding is something a CHECK noticed about a file that is not dead.
+type FileFinding struct {
+	FileName string `json:"file_name"`
+	InfoHash string `json:"info_hash,omitempty"`
+	// Reason is a code, with the evidence after a colon.
+	Reason string    `json:"reason"`
+	SeenAt time.Time `json:"seen_at"` // by the last check that got an answer
+}
+
+// HasFinding reports whether a file of the entry has a finding with this code.
+func (h *EntryHealth) HasFinding(code string) bool {
+	return slices.ContainsFunc(h.Findings, func(f FileFinding) bool {
+		found, _, _ := strings.Cut(f.Reason, ":")
+		return found == code
+	})
+}
+
 // EntryHealth is the source of truth for repair decisions. It is keyed by
 // EntryName (the folder-name shared across files of the same release) and is
 // updated live during a sweep — once when probing starts, once when it
@@ -380,6 +399,11 @@ type EntryHealth struct {
 	BrokenCount   int             `json:"broken_count"`
 	BrokenFiles   []BrokenFile    `json:"broken_files,omitempty"`
 	FailureReason string          `json:"failure_reason,omitempty"`
+
+	// Findings lists files that are playable but not as they should be. They are
+	// for reading only. PRUNE, ARR-DELETE and REPAIR work from Status and
+	// BrokenFiles, so a file that is only listed here is out of their reach.
+	Findings []FileFinding `json:"findings,omitempty"`
 
 	// ProbeVersion is the RepairProbeVersion of the CHECK probe that produced
 	// this verdict. Stamped by every probe write; read by IsDue, which treats

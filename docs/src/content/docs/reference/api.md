@@ -299,7 +299,7 @@ case-insensitive) applies to the group and torrent-file levels only.
 | GET | `/api/repair/runs` | Run history (last 100 retained). | — | Array of `RepairRun`. SAFE |
 | GET | `/api/repair/runs/{id}` | One run. `404` if unknown. | — | `RepairRun`. SAFE |
 | DELETE | `/api/repair/runs` | Clears the entire run history. No confirmation, no filter. | — | `200`. Metadata-destructive |
-| GET | `/api/repair/health` | All entry-health records, sorted by entry name. | — | Array of `EntryHealth`. SAFE |
+| GET | `/api/repair/health` | All entry-health records, sorted by entry name. `?status=` and `?finding=` filter, see below. | — | Array of `EntryHealth`. SAFE |
 | GET | `/api/repair/health/{name}` | One entry's health, incl. `broken_files`. `{name}` is URL-unescaped. `404` if unknown. | — | `EntryHealth`. SAFE |
 | POST | `/api/repair/health/{name}/check` | Re-probe one entry, then act if it probes broken. Does not take the singleton run lock; `400` if that entry is already being probed. Unlimited deletion budget. | **OPTIONAL** — `{"actions":{"repair":bool,"prune":bool,"regrab":bool}}`. **Absent body and no `?fix=true` ⇒ CHECK-only.** `?fix=true` with absent `actions` ⇒ the configured knobs; an all-false `actions` forces CHECK-only even with `?fix=true`. | `EntryHealth` ack with `status:"repairing"` (work runs in background). **DESTRUCTIVE** when `actions`/`?fix=true` select PRUNE or RE-GRAB |
 
@@ -335,6 +335,12 @@ curl -X POST -H "Authorization: Bearer TOKEN" -H "Content-Type: application/json
 
 `?status=<value>` on `GET /api/repair/health` filters by exact status string; an unknown value
 silently returns an empty list rather than erroring.
+
+`?finding=<code>` on the same endpoint returns the entries with such a finding, whatever their
+status. The only code is `size_mismatch`, which `repair.verify_size` records. Each item of
+`findings` is `{file_name,info_hash,reason,seen_at}`, for example with reason
+`size_mismatch:4294967296/3006477107`: the bytes the container declares, then the bytes served.
+Findings are for reading only: `fix`, `run` and every component ignore them.
 
 `RepairRun` shape: `{id,trigger,status,stage,started_at,updated_at,completed_at,error,cancel_reason,source,stats}`.
 `source` encodes the resolved components, e.g. `fix-broken:all:prune+regrab` or `managed:check-only`.

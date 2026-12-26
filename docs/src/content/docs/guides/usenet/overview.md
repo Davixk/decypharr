@@ -193,7 +193,8 @@ If the check takes more than 10 seconds, the NZB is accepted and fails in the hi
 instead. A read that fails is no verdict: the NZB stays queued and is tried again.
 
 To check NZBs that are already imported, enable
-[`verify_content`](/guides/repair/) for repair sweeps. It leaves out the size.
+[`verify_content`](/guides/repair/) for repair sweeps. It leaves out the size, which
+[`verify_size`](/guides/repair/) checks and only reports.
 
 ## Disk Buffer
 
