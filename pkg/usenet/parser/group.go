@@ -416,24 +416,27 @@ func refuseUnorderedPieces(groups map[string]*FileGroup, results []contentResult
 	}
 }
 
-// checkArticles makes sure that every piece of a cut file, and every file that has to
-// be exact, has as many articles as its declared size takes. Then all parts but the
-// last are full, the last one is the rest, and they add up to that size.
+// checkArticles makes sure that every file whose header was read has as many articles
+// as the size declared there takes. Then all parts but the last are full, the last one
+// is the rest, and they add up to that size. With an article less, the last one would
+// be mapped longer than it is.
 //
-// A loose file that lacks its last articles ends early, but in a piece that would
-// shift all that follows.
+// A file without a header of its own is sized like the reference, as it has the same
+// number of articles. A longer one that lacks just as many as it is longer passes for
+// that. The pieces of a cut file and files that have to be exact are never taken on trust.
 func (g *FileGroup) checkArticles() error {
 	for _, file := range g.Files {
-		if !g.split && !file.Exact {
+		meta := g.fileMeta[fileMetaKey(file)]
+		measured := meta.fileSize > 0 && meta.segmentSize > 0
+		if !measured && !g.split && !file.Exact {
 			continue
 		}
 		name := fmt.Sprintf("%q", file.Filename)
 		if g.split {
 			name = fmt.Sprintf("piece %03d of %q", file.Number, file.Filename)
 		}
-		meta := g.fileMeta[fileMetaKey(file)]
 		var err error
-		if meta.fileSize <= 0 || meta.segmentSize <= 0 {
+		if !measured {
 			err = fmt.Errorf("the size of %s is unknown", name)
 		} else if want := (meta.fileSize + meta.segmentSize - 1) / meta.segmentSize; int64(len(file.Segments)) != want {
 			err = fmt.Errorf("%s has %d of %d articles: its yEnc header declares %d bytes, in parts of %d", name, len(file.Segments), want, meta.fileSize, meta.segmentSize)

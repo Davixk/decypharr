@@ -547,8 +547,8 @@ func TestUndeclaredSizeIsAccepted(t *testing.T) {
 	}
 }
 
-// Posts whose map adds up although a part is missing. The parser imports every one
-// of them (see TestShortMapsThatAddUp in package parser).
+// Posts that lack a part. The map of most of them adds up, so that the parser imports
+// them (see TestShortMapsThatAddUp in package parser).
 func TestImportRefusesShortPosts(t *testing.T) {
 	u, server := newNewsUsenet(t)
 	const articleSize, partSize = 200_000, 3_000_000
@@ -584,8 +584,11 @@ func TestImportRefusesShortPosts(t *testing.T) {
 		articles := (len(movie) + articleSize - 1) / articleSize
 		from := bytes.Index(document, fmt.Appendf(nil, `<segment bytes="%d" number="%d"`, articleSize, articles-19))
 		nzb, err := addNZB(t, u, slices.Delete(document, from, bytes.Index(document, []byte("</segments>"))))
-		// The parser estimates the size of the last article it has.
-		wantSizeMismatch(t, u, nzb, err, len(movie), (articles-21)*articleSize+articleSize*97/100)
+		// Here the parser does tell, as the yEnc header declares the size of the post.
+		if want := fmt.Sprintf(`"tail.mkv" has %d of %d articles`, articles-20, articles); err == nil || !strings.Contains(err.Error(), want) || errors.Is(err, parser.ErrProbeInfrastructure) {
+			t.Fatalf("Process = %v, want a refusal that says %s", err, want)
+		}
+		wantStatus(t, u, nzb.ID, NZBStatusFailed)
 	})
 }
 

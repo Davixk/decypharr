@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"hash/crc32"
 	"html"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -934,6 +935,120 @@ func TestIncompleteSplitMediaIsRefused(t *testing.T) {
 			wantRefused(t, nzb, err, archive.ErrVolumes)
 		})
 	}
+}
+
+// unlist removes articles from the NZB. The server still has them.
+func (p *wirePost) unlist(t *testing.T, ids ...string) {
+	t.Helper()
+	for _, id := range ids {
+		segment := regexp.MustCompile(`<segment [^>]*>` + regexp.QuoteMeta(id) + `</segment>`)
+		if n := len(segment.FindAll(p.nzb, -1)); n != 1 {
+			t.Fatalf("the NZB lists %s %d times", id, n)
+		}
+		p.nzb = segment.ReplaceAll(p.nzb, nil)
+	}
+}
+
+// The header of a volume says how many articles it takes. With one less, the last one
+// used to be mapped longer than it is, and the film was served with wrong bytes.
+func TestFileThatLacksArticlesIsRefused(t *testing.T) {
+	set := func(volume rarWriter) []posted { // of 4 articles each, the last one of 2
+		return rarSet("movie.part%d.rar", volume, "movie.mkv", payload(8500), 1000)
+	}
+	id := func(volume int, parts ...int) (ids []string) {
+		for _, part := range parts {
+			ids = append(ids, partID(fmt.Sprintf("movie.part%d.rar", volume), part))
+		}
+		return ids
+	}
+	var everyLast []string
+	for volume := 1; volume <= 8; volume++ {
+		everyLast = append(everyLast, id(volume, 4)...)
+	}
+	everyLast = append(everyLast, id(9, 2)...)
+	for format, volume := range map[string]rarWriter{"RAR5": wireRAR5, "RAR4": wireRAR4} {
+		for name, tc := range map[string]struct {
+			unlisted []string
+			text     string
+		}{
+			"the last one":   {id(3, 4), `"movie.part3.rar" has 3 of 4 articles`},
+			"the last two":   {id(3, 3, 4), `"movie.part3.rar" has 2 of 4 articles`},
+			"the first one":  {id(3, 1), `"movie.part3.rar" has 3 of 4 articles`},
+			"of the first":   {id(1, 4), `"movie.part1.rar" has 3 of 4 articles`},
+			"of the last":    {id(9, 2), `"movie.part9.rar" has 1 of 2 articles`},
+			"of all volumes": {everyLast, `"movie.part1.rar" has 3 of 4 articles`},
+		} {
+			t.Run(format+" "+name, func(t *testing.T) {
+				p := newWirePost(t, 300, set(volume)...)
+				p.unlist(t, tc.unlisted...)
+				nzb, err := importWire(t, p)
+				wantRefused(t, nzb, err, archive.ErrVolumes)
+				if !strings.Contains(err.Error(), tc.text) {
+					t.Fatalf("error %q does not say %q", err, tc.text)
+				}
+			})
+		}
+	}
+	for name, part := range map[string]int{"loose file, the last one": 10, "loose file, the first one": 1} {
+		t.Run(name, func(t *testing.T) {
+			p := newWirePost(t, 300, posted{"movie.mkv", payload(2900)}, extraVideo)
+			p.unlist(t, partID("movie.mkv", part))
+			nzb, err := importWire(t, p)
+			wantRefused(t, nzb, err, nil)
+			if text := `"movie.mkv" has 9 of 10 articles`; !strings.Contains(err.Error(), text) {
+				t.Fatalf("error %q does not say %q", err, text)
+			}
+		})
+	}
+}
+
+// A file with as many articles as the largest one is not measured: that would cost an
+// article per volume. So one that is longer, and lacks what it is longer by, looks like
+// the others. An archive still tells, as its file is too short then. Loose parts do not,
+// and are left to the content check of the import.
+func TestLongerFileThatLacksArticlesLooksWhole(t *testing.T) {
+	data := payload(9300)
+	chunks := [][]byte{data[:1000], data[1000:2000], data[2000:3300]} // the third has an article more
+	for part := range slices.Chunk(data[3300:], 1000) {
+		chunks = append(chunks, part)
+	}
+	for format, volume := range map[string]rarWriter{"RAR5": wireRAR5, "RAR4": wireRAR4} {
+		t.Run(format, func(t *testing.T) {
+			var set []posted
+			for n, part := range chunks {
+				more := n < len(chunks)-1
+				set = append(set, posted{fmt.Sprintf("movie.part%d.rar", n+1), volume(n, more, rarPart{"movie.mkv", len(data), part, n > 0, more})})
+			}
+			p := newWirePost(t, 300, set...)
+			p.unlist(t, partID("movie.part3.rar", 5))
+			nzb, err := importWire(t, p)
+			wantRefused(t, nzb, err, archive.ErrVolumes)
+		})
+	}
+	t.Run("loose parts", func(t *testing.T) {
+		var set []posted
+		for n, part := range chunks {
+			set = append(set, posted{fmt.Sprintf("movie.part%d.mkv", n+1), part})
+		}
+		p := newWirePost(t, 300, set...)
+		p.unlist(t, partID("movie.part3.mkv", 5))
+		for part := 1; part <= 4; part++ {
+			p.failAfter(1000, replyMissing, partID("movie.part3.mkv", part)) // counts
+		}
+		nzb, err := importWire(t, p)
+		if err != nil {
+			t.Fatalf("refused: %v", err)
+		}
+		if len(nzb.Files) != 1 || nzb.Files[0].Size != int64(len(data)-300) {
+			t.Fatalf("%d files, the first with %d bytes, want one with %d", len(nzb.Files), nzb.Files[0].Size, len(data)-300)
+		}
+		for part := 1; part <= 4; part++ {
+			fault, _ := p.server.faults.Load(partID("movie.part3.mkv", part))
+			if n := fault.(*articleFault).fetches.Load(); n != 0 {
+				t.Errorf("article %d of the volume was read %d times", part, n)
+			}
+		}
+	})
 }
 
 // The articles of a piece decide whether it is gone or only out of reach.

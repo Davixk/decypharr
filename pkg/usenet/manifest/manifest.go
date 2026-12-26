@@ -46,8 +46,9 @@ type File struct {
 	BaseFilename  string
 	TotalSegments int
 	Bytes         int64
-	// Exact refuses the file unless its articles add up to exactly the size that its
-	// yEnc header declares. An import is more lenient, see parser.getNZBSegments.
+	// Exact has the parser read a header of this file, so that its articles must add up
+	// to exactly the size declared there. An import only checks the files whose header
+	// it reads anyway.
 	Exact bool
 }
 
