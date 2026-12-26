@@ -29,6 +29,12 @@ type importedPost struct {
 
 func importPost(t *testing.T, dir, password string) *importedPost {
 	t.Helper()
+	return importPostWith(t, dir, password, func(*config.Config) {})
+}
+
+// importPostWith lets a test prepare the config and the state directory first.
+func importPostWith(t *testing.T, dir, password string, prepare func(*config.Config)) *importedPost {
+	t.Helper()
 	server, err := nntpd.New(nntpd.Config{})
 	if err != nil {
 		t.Fatal(err)
@@ -44,6 +50,7 @@ func importPost(t *testing.T, dir, password string) *importedPost {
 	cfg := config.Get()
 	cfg.Usenet.DiskBufferPath = filepath.Join(t.TempDir(), "streams")
 	cfg.Usenet.Providers = []config.UsenetProvider{{Host: host, Port: port, MaxConnections: 8}}
+	prepare(cfg)
 	if p.u, err = New(); err != nil {
 		t.Fatal(err)
 	}
@@ -479,6 +486,10 @@ func TestReparseSources(t *testing.T) {
 	old := p.storeOldEncryptedMap(t)
 	document := p.document
 	p.document = nil
+	// Entries from before the archive have none there.
+	if err := p.u.archive.remove(p.id); err != nil {
+		t.Fatal(err)
+	}
 	p.reparse(t, ReparseOptions{}, ReparseNoSource)
 
 	// Such names were also used for empty marker files.

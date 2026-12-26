@@ -242,6 +242,7 @@ type Usenet struct {
 	analyzer                 *parser.NZBParser // Shared by every Parse and Process, so its article memory is bounded once
 	logger                   zerolog.Logger
 	metadataDir              string
+	archive                  nzbArchive
 	nzbStorage               *NZBStorage   // File-based NZB metadata storage
 	maxConnections           int           // Connections allocated per streaming file
 	processingMaxConnections int           // Connections allocated per file for parsing and NZB downloads
@@ -369,6 +370,8 @@ func (u *Usenet) runLifecycleTestHook(operation, nzoID string) {
 	}
 }
 
+const nzbSourceDirName = "nzbs"
+
 // New creates a new usenet instance
 func New() (*Usenet, error) {
 	cfg := config.Get()
@@ -378,7 +381,7 @@ func New() (*Usenet, error) {
 	}
 	_logger := logger.New("usenet")
 
-	metadataDir := filepath.Join(config.GetMainPath(), "usenet", "nzbs")
+	metadataDir := filepath.Join(config.GetMainPath(), "usenet", nzbSourceDirName)
 	if err := os.MkdirAll(metadataDir, 0755); err != nil {
 		return nil, fmt.Errorf("failed to create metadata dir: %w", err)
 	}
@@ -434,6 +437,7 @@ func New() (*Usenet, error) {
 		analyzer:                 parser.NewParserWithBudget(client, processingMaxConns, usenetConfig.ParseMemoryBytes(), _logger.With().Str("component", "parser").Logger()),
 		logger:                   _logger,
 		metadataDir:              metadataDir,
+		archive:                  nzbArchive{dir: filepath.Join(config.GetMainPath(), "usenet", NZBArchiveDir), keep: usenetConfig.KeepsNZBs()},
 		maxConnections:           maxConns,
 		processingMaxConnections: processingMaxConns,
 		prefetchSize:             prefetchSize,
@@ -443,6 +447,8 @@ func New() (*Usenet, error) {
 		failedFiles:              xsync.NewMap[string, error](),
 		preparedSizes:            xsync.NewMap[string, int64](),
 	}
+
+	u.logNZBArchiveSize()
 
 	// clean streams dir
 	u.initStreamsDir(cfg.Usenet.DiskBufferPath)
@@ -2088,8 +2094,12 @@ func generationPathToken(generation string) string {
 	return fmt.Sprintf("%x", sum[:12])
 }
 
+func generationArtifactPath(dir, id, generation, suffix string) string {
+	return filepath.Join(dir, id+"."+generationPathToken(generation)+suffix)
+}
+
 func (u *Usenet) generationArtifactPath(id, generation, suffix string) string {
-	return filepath.Join(u.metadataDir, id+"."+generationPathToken(generation)+suffix)
+	return generationArtifactPath(u.metadataDir, id, generation, suffix)
 }
 
 func (u *Usenet) removeGenerationSourceArtifacts(id, generation string) {
@@ -2290,11 +2300,12 @@ func (u *Usenet) markAsCompleted(nzb *storage.NZB) error {
 
 	// The parsed segment map (.meta) is the only artifact needed for streaming
 	// and repair, so the raw .nzb source file is dead weight once the NZB
-	// completes — delete it (and its processing marker) immediately. Path is
-	// cleared so a later Delete()/watch scan ignores the now-absent file; with
-	// the source gone there is nothing for ClaimNewNZBs to re-import, so no
-	// .processed marker is needed.
+	// completes — archive it, in case that map turns out to be wrong, and delete
+	// it (and its processing marker) immediately. Path is cleared so a later
+	// Delete()/watch scan ignores the now-absent file; with the source gone there
+	// is nothing for ClaimNewNZBs to re-import, so no .processed marker is needed.
 	if nzb.Path != "" {
+		u.archiveImported(nzb)
 		if err := os.Remove(nzb.Path); err != nil && !os.IsNotExist(err) {
 			u.logger.Warn().Err(err).Str("path", nzb.Path).Msg("Failed to delete NZB source file after completion")
 		}
@@ -2382,6 +2393,10 @@ func (u *Usenet) delete(nzoID, generation string) error {
 
 	nzb, err := u.nzbStorage.GetNZBHeader(nzoID)
 	if err != nil {
+		if errors.Is(err, ErrNZBNotFound) {
+			// The entry goes away, whatever became of its metadata.
+			u.removeArchived(nzoID)
+		}
 		if generation != "" && errors.Is(err, ErrNZBNotFound) {
 			// Generation-qualified cleanup is intentionally idempotent. A retry
 			// after a crash may observe that its exact resource was already
@@ -2423,6 +2438,7 @@ func (u *Usenet) delete(nzoID, generation string) error {
 	if err := u.nzbStorage.deleteNZBWithLifecycleHeld(nzoID, generation); err != nil {
 		return fmt.Errorf("failed to delete NZB from storage: %w", err)
 	}
+	u.removeArchived(nzoID)
 	u.clearNZBHotCaches(nzoID)
 	return nil
 }

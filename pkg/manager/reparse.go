@@ -356,7 +356,7 @@ func (m *Manager) reparseOne(ctx context.Context, id string, req ReparseRequest,
 		return result
 	case errors.Is(err, errReparseDeferred):
 		result.ReparseResult = *reparsed
-		result.Action, result.FailedMarks = ReparseDeferred, nil
+		result.Action, result.FailedMarks, result.Document = ReparseDeferred, nil, nil
 		result.Reasons = append(result.Reasons, err.Error())
 		return result
 	case err != nil:
@@ -364,7 +364,7 @@ func (m *Manager) reparseOne(ctx context.Context, id string, req ReparseRequest,
 	}
 	result.ReparseResult = *reparsed
 	// The report outlives a whole batch. It must not hold every segment map.
-	result.NZB, result.Changed = nil, nil
+	result.NZB, result.Changed, result.Document = nil, nil, nil
 
 	at := time.Now()
 	apply := func(entry *storage.Entry, _ bool) { applyReparsedNZB(entry, reparsed, at) }
@@ -388,6 +388,7 @@ func (m *Manager) reparseOne(ctx context.Context, id string, req ReparseRequest,
 		}
 		return fail(errors.Join(fmt.Errorf("undone, the entry could not be updated: %w", err), undoErr))
 	}
+	m.usenet.ArchiveReparsed(id, reparsed)
 	return result
 }
 

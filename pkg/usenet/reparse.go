@@ -90,6 +90,8 @@ type ReparseResult struct {
 	Renamed bool         `json:"-"` // the set of file names changed
 	// Changed holds the index in NZB.Files of every file whose bytes changed.
 	Changed map[int]bool `json:"-"`
+	// Document is the NZB that was parsed, see ArchiveReparsed.
+	Document []byte `json:"-"`
 }
 
 // ReparseFile is a file that differs. A side is nil when it lacks the file.
@@ -151,6 +153,7 @@ func (u *Usenet) Reparse(ctx context.Context, id string, upload []byte, opts Rep
 			return &ReparseResult{Action: ReparseNoSource}, nil
 		}
 	}
+	result.Document = content
 	parsed, err := u.parseAgain(ctx, stored, content)
 	if err != nil {
 		result.Action, result.Error = ReparseParseError, err.Error()
@@ -448,28 +451,20 @@ func compareMessageIDs(stored, parsed *storage.NZB, content []byte) *ReparseMess
 	return out
 }
 
-// findNZBSource returns the raw NZB of a stored one if it is still on disk.
-// Imports delete it when they complete, but older versions kept it under the
-// release name.
+// findNZBSource returns the raw NZB of a stored one if it is still on disk, and the
+// name of its file.
 func (u *Usenet) findNZBSource(nzb *storage.NZB) ([]byte, string) {
-	var paths []string
+	paths := nzbFilePaths(u.metadataDir, u.archive, nzb)
 	if nzb.Path != "" {
-		paths = append(paths, nzb.Path, nzb.Path+".processed")
-	}
-	if nzb.Generation != "" {
-		paths = append(paths, u.generationArtifactPath(nzb.ID, nzb.Generation, ".source"), u.generationArtifactPath(nzb.ID, nzb.Generation, ".queued"))
-	}
-	for _, name := range []string{nzb.ID, nzb.Name} {
-		if name == "" || strings.ContainsAny(name, `/\`) {
-			continue
-		}
-		path := filepath.Join(u.metadataDir, strings.TrimSuffix(name, ".nzb")+".nzb")
-		paths = append(paths, path, path+".processed")
+		paths = append([]string{nzb.Path, nzb.Path + ".processed"}, paths...)
 	}
 	for _, path := range paths {
-		// Some of these names were also used for empty marker files.
-		if content, err := os.ReadFile(path); err == nil && validateNZB(content) == nil {
+		content, err := ReadNZBFile(path)
+		if err == nil {
 			return content, filepath.Base(path)
+		}
+		if strings.HasSuffix(path, NZBArchiveExtension) && !errors.Is(err, os.ErrNotExist) {
+			u.logger.Warn().Err(err).Str("path", path).Msg("Failed to read an archived NZB")
 		}
 	}
 	return nil, ""

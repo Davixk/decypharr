@@ -157,6 +157,7 @@ Array of Debrid services:
 | `availability_sample_percent` | int    | % of segments to check during repairs (1-100) | `10`             |
 | `import_availability_sample_percent` | int | % of segments to check when adding an NZB (1-100) | `1`         |
 | `disk_buffer_path`            | string | Disk buffer location            | `{main_path}/usenet/streams` |
+| `keep_nzbs`                   | bool   | Keep the NZB of every import, compressed, until its entry is deleted. See [NZB Archive](/guides/usenet/overview/#nzb-archive) | `true` |
 
 ### Provider Fields
 

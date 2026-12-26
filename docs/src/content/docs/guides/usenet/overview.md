@@ -205,6 +205,28 @@ To check NZBs that are already imported, enable
 
 Streams use disk buffer for assembly. Ensure sufficient disk space.
 
+## NZB Archive
+
+```json
+{
+  "usenet": {
+    "keep_nzbs": true
+  }
+}
+```
+
+Decypharr serves an entry from a segment map that it made from the NZB. If that map
+turns out to be wrong, repairing it takes the NZB again, and indexers drop old ones.
+Every successful import therefore keeps its NZB, compressed with zstd, as
+`{main_path}/usenet/nzb-archive/<nzo_id>.nzb.zst`. A repair that is given an NZB keeps
+that one instead.
+
+- An archived NZB is deleted together with its entry, and never before
+- `false` archives nothing new. What is already archived stays, and repairs use it
+- The number of archived NZBs and their size are logged at startup
+- Changing this setting restarts Decypharr. The environment variable is
+  `DECYPHARR_USENET__KEEP_NZBS`
+
 ## Repair
 
 ```json
