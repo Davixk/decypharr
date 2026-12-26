@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -167,6 +168,10 @@ func TestReparseRepairsAnEncryptedEntryInPlace(t *testing.T) {
 	if len(result.Files) != 1 || !slices.Equal(result.Files[0].Changes, []string{"encrypted", "segments"}) || !slices.Equal(result.FailedMarks, []string{name}) {
 		t.Errorf("differences = %+v, failed marks %q", result.Files, result.FailedMarks)
 	}
+	// It names no article, so it goes with the old map, as it always has.
+	if want := []ReparseMark{{Name: name, Mark: ReparseMarkDroppedUnverified}}; !reflect.DeepEqual(result.Marks, want) {
+		t.Errorf("marks = %+v, want %+v", result.Marks, want)
+	}
 	if !bytes.Equal(p.metaLocked(t), old) || len(journalFiles(t)) != 0 {
 		t.Fatal("a dry run wrote metadata or a journal")
 	}
@@ -236,6 +241,186 @@ func TestReparseRepairsAnEncryptedEntryInPlace(t *testing.T) {
 	}
 	if _, err := p.u.RestoreReparsed(record, true, false); !errors.Is(err, ErrNZBNotFound) {
 		t.Errorf("restore of a deleted NZB = %v, want ErrNZBNotFound", err)
+	}
+}
+
+// markDead records that no provider had one article of a file, as a read does.
+func (p *importedPost) markDead(t *testing.T, name string, segment int) {
+	t.Helper()
+	nzb, err := p.u.GetNZB(p.id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	messageID := nzb.Files[nzb.ResolveFile(name)].Segments[segment].MessageID
+	if _, err := p.u.nzbStorage.markFilePermanentlyFailedWithLifecycleHeld(p.id, "", name, "430 no such article", messageID); err != nil {
+		t.Fatal(err)
+	}
+	p.u.clearNZBHotCaches(p.id)
+}
+
+// A new map does not bring a missing article back.
+func TestReparseKeepsAMarkWhoseArticleIsStillInTheMap(t *testing.T) {
+	p := importPost(t, "7z-aes-tail", "secret")
+	p.storeOldEncryptedMap(t)
+	const name = "Release.mkv"
+	p.markDead(t, name, 2)
+	old := p.metaLocked(t)
+	want := []ReparseMark{{Name: name, Mark: ReparseMarkKept}}
+	for _, tc := range []struct {
+		opts   ReparseOptions
+		action string
+	}{{ReparseOptions{DryRun: true}, ReparseWouldRepair}, {ReparseOptions{}, ReparseRepaired}, {ReparseOptions{}, ReparseUnchanged}} {
+		result := p.reparse(t, tc.opts, tc.action)
+		if !reflect.DeepEqual(result.Marks, want) || len(result.FailedMarks) != 0 {
+			t.Errorf("%s: marks = %+v, cleared %q, want %+v", tc.action, result.Marks, result.FailedMarks, want)
+		}
+		if tc.opts.DryRun && !bytes.Equal(p.metaLocked(t), old) {
+			t.Fatal("a dry run wrote metadata")
+		}
+	}
+	nzb, err := p.u.GetNZB(p.id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	file := nzb.Files[0]
+	evidence := []storage.NZBFailedArticle{{MessageID: file.Segments[2].MessageID, Segment: 2}}
+	if !file.IsEncrypted || !file.IsDeleted || !reflect.DeepEqual(file.FailedArticles, evidence) {
+		t.Errorf("encrypted = %v, marked = %v, evidence = %+v, want the new map with the mark and %+v", file.IsEncrypted, file.IsDeleted, file.FailedArticles, evidence)
+	}
+	if !nzb.IsBad || nzb.Status != NZBStatusFailed || nzb.FailMessage != "430 no such article" {
+		t.Errorf("the only file is dead, but the NZB has bad = %v, status %q, message %q", nzb.IsBad, nzb.Status, nzb.FailMessage)
+	}
+	if err := p.u.Stream(t.Context(), p.id, name, 0, 99, &bytes.Buffer{}); err == nil {
+		t.Error("the marked file is served")
+	}
+}
+
+// The repair replaced the piece that was missing.
+func TestReparseDropsAMarkWhoseArticleLeftTheMap(t *testing.T) {
+	p := importPost(t, "7z-aes-tail", "secret")
+	const name = "Release.mkv"
+	p.change(t, func(nzb *storage.NZB) { nzb.Files[0].Segments[2].MessageID = "other@post" })
+	p.markDead(t, name, 2)
+	result := p.reparse(t, ReparseOptions{AllowDifferentPost: true}, ReparseRepaired)
+	if want := []ReparseMark{{Name: name, Mark: ReparseMarkDropped}}; !reflect.DeepEqual(result.Marks, want) || !slices.Equal(result.FailedMarks, []string{name}) {
+		t.Errorf("marks = %+v, cleared %q, want %+v", result.Marks, result.FailedMarks, want)
+	}
+	nzb, err := p.u.GetNZB(p.id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if nzb.Files[0].IsDeleted || len(nzb.Files[0].FailedArticles) != 0 || nzb.IsBad || nzb.Status != NZBStatusCompleted || nzb.FailMessage != "" {
+		t.Errorf("the failure is still recorded: %+v", nzb)
+	}
+	if served := p.serve(t, name, 30014); !bytes.HasPrefix(served, ebmlMagic) {
+		t.Errorf("served %x..., want the magic of an MKV", served[:8])
+	}
+}
+
+// One dead file does not condemn the others, before a repair or after it.
+func TestReparseKeepsAMarkOnOneFileOfSeveral(t *testing.T) {
+	p := importPost(t, "7z-aes-tail", "secret")
+	const dead, changed = "Extra.mkv", "Release.mkv"
+	p.change(t, func(nzb *storage.NZB) {
+		nzb.Files = append(nzb.Files, storage.NZBFile{Name: dead, InternalPath: dead, Size: 1, Segments: []storage.NZBSegment{{Number: 1, MessageID: "extra@post", Bytes: 1}}})
+	})
+	parsed, err := decodeNZB(p.metaLocked(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.storeOldEncryptedMap(t)
+	p.markDead(t, dead, 0)
+
+	var result ReparseResult
+	if err := p.u.replaceFilesWithLifecycleHeld(p.id, parsed, nil, ReparseOptions{}, &result); err != nil || result.Action != ReparseRepaired {
+		t.Fatalf("action %q, reasons %q, %v", result.Action, result.Reasons, err)
+	}
+	if want := []ReparseMark{{Name: dead, Mark: ReparseMarkKept}}; !reflect.DeepEqual(result.Marks, want) || len(result.Files) != 1 || result.Files[0].Name != changed {
+		t.Errorf("marks = %+v, files %+v, want %+v and a change to %q", result.Marks, result.Files, want, changed)
+	}
+	// The entry follows this one. Reading the metadata withdraws a partial failure.
+	if result.NZB.IsBad || result.NZB.Status != NZBStatusCompleted {
+		t.Errorf("one dead file condemned the NZB: bad = %v, status %q", result.NZB.IsBad, result.NZB.Status)
+	}
+	nzb, err := p.u.GetNZB(p.id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if count, _ := countDeadFiles(nzb); count != 1 || !nzb.Files[nzb.ResolveFile(dead)].IsDeleted || nzb.IsBad || nzb.Status != NZBStatusCompleted || nzb.FailMessage == "" {
+		t.Errorf("%d dead files, bad = %v, status %q, message %q", count, nzb.IsBad, nzb.Status, nzb.FailMessage)
+	}
+	if served := p.serve(t, changed, 30014); !bytes.HasPrefix(served, ebmlMagic) {
+		t.Errorf("served %x..., want the magic of an MKV", served[:8])
+	}
+}
+
+func TestCarryFailedMarksFollowsTheArticle(t *testing.T) {
+	file := func(name string, ids ...string) storage.NZBFile {
+		f := storage.NZBFile{Name: name}
+		for _, id := range ids {
+			f.Segments = append(f.Segments, storage.NZBSegment{MessageID: id})
+		}
+		return f
+	}
+	marked := func(f storage.NZBFile, failed ...string) storage.NZBFile {
+		f.IsDeleted = true
+		for _, id := range failed {
+			recordFailedArticle(&f, id)
+		}
+		return f
+	}
+	type files = []storage.NZBFile
+	for _, tc := range []struct {
+		name           string
+		stored, parsed files
+		want           files // parsed afterwards
+		marks          []ReparseMark
+	}{
+		{"at another position",
+			files{marked(file("a", "1", "2"), "2")}, files{file("a", "0", "1", "<2>")},
+			files{marked(file("a", "0", "1", "<2>"), "<2>")},
+			[]ReparseMark{{Name: "a", Mark: "kept"}}},
+		{"one of two articles left",
+			files{marked(file("a", "1", "2"), "1", "2")}, files{file("a", "3", "2")},
+			files{marked(file("a", "3", "2"), "2")},
+			[]ReparseMark{{Name: "a", Mark: "kept"}}},
+		{"none left",
+			files{marked(file("a", "1", "2"), "1")}, files{file("a", "3", "2")},
+			files{file("a", "3", "2")},
+			[]ReparseMark{{Name: "a", Mark: "dropped"}}},
+		{"no article recorded",
+			files{marked(file("a", "1", "2"))}, files{file("a", "2", "1")},
+			files{file("a", "2", "1")},
+			[]ReparseMark{{Name: "a", Mark: "dropped_unverified"}}},
+		{"now in another file",
+			files{marked(file("a", "1", "2"), "2"), file("b", "3")}, files{file("a", "1"), file("b", "2", "3")},
+			files{file("a", "1"), marked(file("b", "2", "3"), "2")},
+			[]ReparseMark{{Name: "a", Mark: "kept", CarriedBy: []string{"b"}}}},
+		// b was not found dead, and still is not.
+		{"shared with another file",
+			files{marked(file("a", "1", "2"), "2"), file("b", "2", "3")}, files{file("a", "2", "1"), file("b", "2", "3")},
+			files{marked(file("a", "2", "1"), "2"), file("b", "2", "3")},
+			[]ReparseMark{{Name: "a", Mark: "kept"}}},
+		{"file renamed",
+			files{marked(file("old", "1"), "1")}, files{file("new", "1")},
+			files{marked(file("new", "1"), "1")},
+			[]ReparseMark{{Name: "old", Mark: "kept", CarriedBy: []string{"new"}}}},
+		{"file removed",
+			files{file("a", "1"), marked(file("b", "2"), "2")}, files{file("a", "1")},
+			files{file("a", "1")},
+			[]ReparseMark{{Name: "b", Mark: "dropped"}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stored, parsed := &storage.NZB{Files: tc.stored}, &storage.NZB{Files: tc.parsed}
+			var result ReparseResult
+			compareReparsed(stored, parsed, &result)
+			if marks := carryFailedMarks(stored, parsed, result.newIndex); !reflect.DeepEqual(marks, tc.marks) {
+				t.Errorf("marks = %+v, want %+v", marks, tc.marks)
+			}
+			if !reflect.DeepEqual(parsed.Files, tc.want) {
+				t.Errorf("new map = %+v, want %+v", parsed.Files, tc.want)
+			}
+		})
 	}
 }
 

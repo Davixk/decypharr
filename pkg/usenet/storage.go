@@ -57,7 +57,8 @@ var (
 	// all; internal/nntp explicitly excludes connection, timeout, server-busy,
 	// authentication, permission and no-available-connection failures. A
 	// provider outage therefore cannot set this flag, which is what makes the
-	// subset safe to act on.
+	// subset safe to act on. A reparse only carries an existing flag over to the
+	// new map (see carryFailedMarks).
 	ErrFilePermanentlyFailed = errors.New("usenet file permanently failed: articles missing on provider")
 )
 

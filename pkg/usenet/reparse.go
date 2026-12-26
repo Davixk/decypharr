@@ -37,6 +37,9 @@ import (
 //     (AllowDifferentPost). IDs that only the new parse has are fine: older parsers
 //     dropped volumes that they could not place, and the file ended early.
 //
+// WHAT IT DOES NOT CURE: a missing article. A permanent-failure mark whose
+// recorded article is still in the new map stays, see carryFailedMarks.
+//
 // REVERSIBILITY. The caller gets the stored bytes before they are replaced and
 // journals them, see ReparseJournal.
 
@@ -53,6 +56,15 @@ const (
 const (
 	reasonDifferentPost   = "different post (message-ids differ)"
 	reasonRecoversVolumes = "recovers_dropped_volumes"
+)
+
+// What a reparse does with a permanent-failure mark.
+const (
+	ReparseMarkKept    = "kept"    // its article is still in the map, so the hole is too
+	ReparseMarkDropped = "dropped" // the new map uses none of its articles
+	// Dropped because the map changed. The mark is older than the record of its
+	// articles, so nothing shows that the repair cured the file.
+	ReparseMarkDroppedUnverified = "dropped_unverified"
 )
 
 // ReparseOptions selects what Reparse may do.
@@ -85,11 +97,24 @@ type ReparseResult struct {
 	MessageIDs *ReparseMessageIDs `json:"message_ids,omitempty"`
 	// FailedMarks are the files whose permanent-failure mark a repair clears.
 	FailedMarks []string `json:"failed_marks,omitempty"`
+	// Marks says for every file with a permanent-failure mark what becomes of it.
+	Marks []ReparseMark `json:"marks,omitempty"`
 
 	NZB     *storage.NZB `json:"-"` // what was written, or would be
 	Renamed bool         `json:"-"` // the set of file names changed
 	// Changed holds the index in NZB.Files of every file whose bytes changed.
 	Changed map[int]bool `json:"-"`
+
+	newIndex []int // per stored file, the index of the same file in the new map, or -1
+}
+
+// ReparseMark is the outcome of the permanent-failure mark of one stored file.
+type ReparseMark struct {
+	Name string `json:"name"`
+	Mark string `json:"mark"` // one of the ReparseMark constants
+	// CarriedBy lists the files of the new map that have a kept mark now. It is
+	// empty while that is only the file itself, under the same name.
+	CarriedBy []string `json:"carried_by,omitempty"`
 }
 
 // ReparseFile is a file that differs. A side is nil when it lacks the file.
@@ -203,6 +228,11 @@ func (u *Usenet) replaceFilesWithLifecycleHeld(id string, parsed *storage.NZB, c
 	differentPost := !result.MessageIDs.samePost()
 	if len(result.Files) == 0 {
 		result.Action = ReparseUnchanged
+		for i := range stored.Files {
+			if stored.Files[i].IsDeleted {
+				result.Marks = append(result.Marks, ReparseMark{Name: stored.FileIDs()[i], Mark: ReparseMarkKept})
+			}
+		}
 		return nil
 	}
 	result.Reasons = nameConflicts
@@ -216,9 +246,10 @@ func (u *Usenet) replaceFilesWithLifecycleHeld(id string, parsed *storage.NZB, c
 		result.Action = ReparseConflict
 		return nil
 	}
-	for i, file := range stored.Files {
-		if file.IsDeleted {
-			result.FailedMarks = append(result.FailedMarks, stored.FileIDs()[i])
+	result.Marks = carryFailedMarks(stored, parsed, result.newIndex)
+	for _, mark := range result.Marks {
+		if mark.Mark != ReparseMarkKept {
+			result.FailedMarks = append(result.FailedMarks, mark.Name)
 		}
 	}
 	stored.Files = parsed.Files
@@ -227,7 +258,13 @@ func (u *Usenet) replaceFilesWithLifecycleHeld(id string, parsed *storage.NZB, c
 		stored.TotalSize += file.Size
 	}
 	stored.Password = parsed.Password
-	stored.Status, stored.IsBad, stored.FailMessage = NZBStatusCompleted, false, ""
+	stored.Status, stored.IsBad = NZBStatusCompleted, false
+	switch dead, total := countDeadFiles(stored); dead {
+	case 0:
+		stored.FailMessage = ""
+	case total:
+		stored.Status, stored.IsBad = NZBStatusFailed, true
+	}
 	if opts.DryRun {
 		result.Action, result.NZB = ReparseWouldRepair, stored
 		return nil
@@ -255,6 +292,53 @@ func (u *Usenet) replaceFilesWithLifecycleHeld(id string, parsed *storage.NZB, c
 	return nil
 }
 
+// carryFailedMarks takes the permanent-failure marks of stored over to parsed, as
+// far as the new map still needs an article that caused them. No provider had
+// that article, and another map does not bring it back. The mark goes to the same
+// file, or, if that no longer uses the article, to the files that do. newIndex is
+// that of ReparseResult.
+func carryFailedMarks(stored, parsed *storage.NZB, newIndex []int) []ReparseMark {
+	var marks []ReparseMark
+	oldIDs, newIDs := stored.FileIDs(), parsed.FileIDs()
+	for i := range stored.Files {
+		if !stored.Files[i].IsDeleted {
+			continue
+		}
+		mark := ReparseMark{Name: oldIDs[i], Mark: ReparseMarkDropped}
+		if len(stored.Files[i].FailedArticles) == 0 {
+			mark.Mark = ReparseMarkDroppedUnverified
+		}
+		carry := func(at int, messageID string) bool {
+			file := &parsed.Files[at]
+			segment := slices.IndexFunc(file.Segments, func(s storage.NZBSegment) bool { return bareMessageID(s.MessageID) == messageID })
+			if segment < 0 {
+				return false
+			}
+			file.IsDeleted = true
+			recordFailedArticle(file, file.Segments[segment].MessageID)
+			mark.Mark = ReparseMarkKept
+			if !slices.Contains(mark.CarriedBy, newIDs[at]) {
+				mark.CarriedBy = append(mark.CarriedBy, newIDs[at])
+			}
+			return true
+		}
+		for _, article := range stored.Files[i].FailedArticles {
+			messageID := bareMessageID(article.MessageID)
+			if at := newIndex[i]; at >= 0 && carry(at, messageID) {
+				continue
+			}
+			for at := range parsed.Files {
+				carry(at, messageID)
+			}
+		}
+		if slices.Equal(mark.CarriedBy, []string{mark.Name}) {
+			mark.CarriedBy = nil
+		}
+		marks = append(marks, mark)
+	}
+	return marks
+}
+
 // compareReparsed fills in how the files of parsed differ and returns every
 // change to the set of file names. It puts the parsed files in the stored order:
 // files that share a name are told apart by their position (see NZB.FileIDs).
@@ -278,16 +362,19 @@ func compareReparsed(stored, parsed *storage.NZB, result *ReparseResult) (confli
 
 	oldIDs, newIDs := stored.FileIDs(), parsed.FileIDs()
 	result.Changed = map[int]bool{}
+	result.newIndex = make([]int, len(match))
 	next := 0
 	for i, j := range match {
 		before := &stored.Files[i]
 		if j < 0 {
+			result.newIndex[i] = -1
 			result.Files = append(result.Files, ReparseFile{Name: oldIDs[i], Changes: []string{"removed"}, Stored: reparseFileState(before)})
 			conflicts = append(conflicts, fmt.Sprintf("would remove %q", oldIDs[i]))
 			continue
 		}
 		at := next
 		next++
+		result.newIndex[i] = at
 		after := &parsed.Files[at]
 		changes, served := reparseChanges(before, after)
 		if oldIDs[i] != newIDs[at] {

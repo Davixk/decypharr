@@ -301,6 +301,52 @@ func TestReparseNZBsRepairsInPlace(t *testing.T) {
 	}
 }
 
+// The article that condemned the entry is still in the new map. The map is repaired,
+// but the entry must not look healthy.
+func TestReparseNZBsLeavesAnEntryBadWhileItsArticleIsMissing(t *testing.T) {
+	m, entry, document, _ := newReparseFixture(t)
+	id := entry.InfoHash
+	store := m.usenet.NZBStorage()
+	nzb, err := store.GetNZB(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nzb.Files[0].FailedArticles = []storage.NZBFailedArticle{{MessageID: nzb.Files[0].Segments[1].MessageID, Segment: 1}}
+	nzb.IsBad, nzb.Status, nzb.FailMessage = true, usenet.NZBStatusFailed, "430 no such article"
+	if err := store.DeleteNZB(id); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.AddNZB(nzb); err != nil {
+		t.Fatal(err)
+	}
+
+	req := ReparseRequest{IDs: []string{id}, Uploads: map[string]func() ([]byte, error){id: uploadOf(document)}, DryRun: true}
+	dry, err := m.ReparseNZBs(t.Context(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.DryRun = false
+	report, err := m.ReparseNZBs(t.Context(), req)
+	if err != nil || report.Counts[usenet.ReparseRepaired] != 1 {
+		t.Fatalf("repair: %+v, %v", report, err)
+	}
+	projected(t, dry, report)
+	for _, result := range []ReparseResult{dry.Results[0], report.Results[0]} {
+		if data, _ := json.Marshal(result); !bytes.Contains(data, []byte(`"marks":[{"name":"Release.mkv","mark":"kept"}]`)) || bytes.Contains(data, []byte("failed_marks")) {
+			t.Errorf("report = %s, want the mark as kept", data)
+		}
+	}
+	for source, get := range map[string]func(string) (*storage.Entry, error){"main": m.storage.Get, "queue": m.storage.GetQueued} {
+		got, err := get(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !got.Bad || got.LastError == "" || got.Size != reparsedSize {
+			t.Errorf("%s row: bad = %v, error %q, size %d, want the new size on an entry that is still bad", source, got.Bad, got.LastError, got.Size)
+		}
+	}
+}
+
 // Force changes the names, so the entry has to follow.
 func TestReparseNZBsAppliesForcedNames(t *testing.T) {
 	m, entry, document, _ := newReparseFixture(t)
