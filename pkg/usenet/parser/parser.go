@@ -234,7 +234,7 @@ func (p *NZBParser) Process(ctx context.Context, nzb *storage.NZB, groups map[st
 // that caused it can affect the other files as well.
 func (p *NZBParser) addFiles(nzb *storage.NZB, files []storage.NZBFile) (*storage.NZB, error) {
 	for i := range files {
-		if err := checkSegmentMap(&files[i]); err != nil {
+		if err := CheckSegmentMap(&files[i]); err != nil {
 			return nil, err
 		}
 	}

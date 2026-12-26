@@ -227,6 +227,20 @@ that one instead.
 - Changing this setting restarts Decypharr. The environment variable is
   `DECYPHARR_USENET__KEEP_NZBS`
 
+## Backups
+
+`db/` and `usenet/meta/` are the only record of what your usenet entries consist of.
+Back them up together with `config.json` and `usenet/nzb-archive/`, from a filesystem
+snapshot. `state-verify` checks such a copy without a network and without writing to it:
+
+```sh
+docker run --rm --entrypoint state-verify -v /backup/decypharr:/state:ro <image> /state
+```
+
+It exits with 1 if a record, a metadata file or an archived NZB cannot be decoded, or if
+an entry has no metadata, and with 2 if it could not check. `-json` prints every detail.
+It needs free space for a copy of `db/` in `/tmp`, or in the directory given by `-tmp`.
+
 ## Repair
 
 ```json

@@ -15,13 +15,13 @@ import (
 // errSegmentMap means that the segments of a file do not add up to the file.
 var errSegmentMap = errors.New("inconsistent segment map")
 
-// checkSegmentMap checks that the segments of a file cover it from its first
+// CheckSegmentMap checks that the segments of a file cover it from its first
 // byte to its last, in order, without a gap or an overlap.
 //
 // The segments of an encrypted file hold its ciphertext, which ends with a full
 // AES block. They end up to 15 bytes after the file, and those bytes are needed:
 // without them the last block decrypts to garbage.
-func checkSegmentMap(file *storage.NZBFile) error {
+func CheckSegmentMap(file *storage.NZBFile) error {
 	fail := func(format string, args ...any) error {
 		return fmt.Errorf("%w of %q: %s", errSegmentMap, file.Name, fmt.Sprintf(format, args...))
 	}
