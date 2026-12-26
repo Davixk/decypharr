@@ -770,3 +770,50 @@ func TestDeclaredSizeOfLargeFiles(t *testing.T) {
 		})
 	}
 }
+
+// A report must not call a file complete that may lack something, so what cannot be
+// proven is unknown.
+func TestCheckSizeForReports(t *testing.T) {
+	content := filler(testMediaSize)
+	garbage := filler(5000)
+	fragments := slices.Concat(testFtyp, testMoov)
+	for range 20 {
+		fragments = slices.Concat(fragments, box("moof", garbage), box("mdat", garbage))
+	}
+	check := func(t *testing.T, name string, data []byte, wantDeclared int, want string) {
+		t.Helper()
+		source := &sparseFile{size: int64(len(data)), headers: map[int64][]byte{0: data}}
+		p := &payloadReader{source: source, file: &storage.NZBFile{Name: name}, size: source.size, head: data[:min(len(data), payloadHeadBytes)]}
+		declared, got, err := p.checkSize(t.Context())
+		if err != nil || got != want || declared != int64(wantDeclared) {
+			t.Errorf("%s: %d %s %v, want %d %s", name, declared, got, err, wantDeclared, want)
+		}
+	}
+	for name, full := range sizedContainers() {
+		check(t, name, full, len(full), SizeCheckMatch)
+		// Even one byte counts here. The last box or chunk is where it is missed.
+		if name != "odd avi.avi" { // its last byte is only padding
+			check(t, name+" without its last byte", full[:len(full)-1], len(full), SizeCheckShort)
+		}
+	}
+	avi := riff("AVI ", content[1:])
+	check(t, "avi without padding", avi[:len(avi)-1], len(avi)-1, SizeCheckMatch)
+	mkv := matroska(testMediaSize, content)
+	check(t, "mkv with trailing bytes", append(mkv, garbage...), len(mkv), SizeCheckMatch)
+
+	movie := slices.Concat(testFtyp, box("mdat", content), testMoov)
+	hole := slices.Concat(movie[:100000], movie[110000:]) // less than the index has
+	for name, data := range map[string][]byte{
+		"hole before the index":  hole,
+		"index lost":             movie[:len(movie)-len(testMoov)],
+		"trailing bytes in mp4":  append(movie, garbage...),
+		"box without a size":     slices.Concat(testFtyp, testMoov, openBox("mdat", content)),
+		"too many fragments":     fragments,
+		"avi with something new": append(riff("AVI ", content), garbage...),
+		"live mkv":               matroska(unknownMatroskaSize, content),
+		"live avi":               slices.Concat([]byte("RIFF\xFF\xFF\xFF\xFFAVI "), content),
+		"not a container":        mediaFile(""),
+	} {
+		check(t, name, data, 0, SizeCheckUnknown)
+	}
+}

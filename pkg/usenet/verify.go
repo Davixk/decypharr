@@ -229,6 +229,9 @@ type payloadReader struct {
 	head    []byte // what was read of the first payloadHeadBytes
 	headErr error  // why head is short
 	reads   int    // spent on headers behind the head
+	// unproven is set when the file has all that declaredSize found, but may still
+	// lack something that it could not see.
+	unproven bool
 }
 
 // openPayload reads the head of a file. It returns nil for a file that is not
@@ -315,6 +318,28 @@ func (u *Usenet) sizeMismatch(ctx context.Context, p *payloadReader) (*SizeMisma
 	return nil, nil
 }
 
+// Values of ReparseFile.SizeCheck.
+const (
+	SizeCheckMatch   = "match"   // all that the container declares is there
+	SizeCheckShort   = "short"   // the container goes on after the end of the file
+	SizeCheckUnknown = "unknown" // the container does not tell, or could not be read
+)
+
+// checkSize is sizeMismatch for a report. Nothing depends on the answer, so it
+// tolerates no missing byte, and it says so when there is no proof either way.
+func (p *payloadReader) checkSize(ctx context.Context) (declared int64, check string, err error) {
+	declared, err = p.declaredSize(ctx)
+	switch {
+	case err != nil || declared <= 0:
+		return 0, SizeCheckUnknown, err
+	case declared > p.size:
+		return declared, SizeCheckShort, nil
+	case p.unproven:
+		return 0, SizeCheckUnknown, nil
+	}
+	return declared, SizeCheckMatch, nil
+}
+
 // declaredSize returns where the container of the file ends by its own account,
 // or 0 when it does not say. A container that is followed by something else ends
 // before the file does.
@@ -386,9 +411,12 @@ var isoBoxes = map[string]bool{
 }
 
 // isoSize adds up the boxes of the top level. Only a box of a known type may end
-// after the file: bytes that trail the last box can look like any other.
+// after the file: bytes that trail the last box can look like any other. They can
+// also be the rest of a box after a hole, so only a walk over the index that ends
+// with the file proves it complete.
 func (p *payloadReader) isoSize(ctx context.Context) (int64, error) {
-	at := int64(0)
+	p.unproven = true
+	at, hasIndex := int64(0), false
 	for at < p.size {
 		b, err := p.header(ctx, at, 16)
 		if err != nil {
@@ -411,8 +439,10 @@ func (p *payloadReader) isoSize(ctx context.Context) (int64, error) {
 		if end > p.size && !isoBoxes[string(b[4:8])] {
 			return at, nil
 		}
+		hasIndex = hasIndex || string(b[4:8]) == "moov"
 		at = end
 	}
+	p.unproven = !hasIndex
 	return at, nil
 }
 
@@ -432,8 +462,11 @@ func (p *payloadReader) aviSize(ctx context.Context) (int64, error) {
 		if length == math.MaxUint32 { // never filled in, as in a live recording
 			return 0, nil
 		}
-		at += 8 + int64(length) + int64(length&1)
+		if at += 8 + int64(length); at != p.size { // some leave out the last padding
+			at += int64(length & 1)
+		}
 	}
+	p.unproven = at < p.size // trailing bytes, or the next chunk after a hole
 	return at, nil
 }
 
@@ -497,8 +530,8 @@ func (u *Usenet) openStoredPayload(ctx context.Context, nzoID, filename string) 
 }
 
 // verifyNZBPayload checks every media file of a processed NZB. One file that is
-// not media, or not all there, refuses the release. Failed reads carry the parser's classification:
-// as long as one of them got no answer, the NZB stays retryable.
+// not media, or not all there, refuses the release. Failed reads carry the parser's
+// classification: as long as one of them got no answer, the NZB stays retryable.
 func (u *Usenet) verifyNZBPayload(ctx context.Context, nzb *storage.NZB) error {
 	var files []*storage.NZBFile
 	for i := range nzb.Files {

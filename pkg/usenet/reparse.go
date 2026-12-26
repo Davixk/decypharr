@@ -2,6 +2,7 @@ package usenet
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
@@ -16,6 +17,7 @@ import (
 	"github.com/sirrobot01/decypharr/pkg/storage"
 	"github.com/sirrobot01/decypharr/pkg/usenet/manifest"
 	"github.com/sirrobot01/decypharr/pkg/usenet/parser"
+	"github.com/sourcegraph/conc/iter"
 )
 
 // Repairing an imported NZB in place.
@@ -36,6 +38,11 @@ import (
 //     post under the same release name. Writing it is a re-grab, not a repair
 //     (AllowDifferentPost). IDs that only the new parse has are fine: older parsers
 //     dropped volumes that they could not place, and the file ended early.
+//
+// A NEW MAP CAN STILL BE SHORT, when the post itself lacks a part. The import
+// refuses such a post, but a repair does not: the stored map is no better. Every file
+// that differs is reported with the size that its container declares instead, so the
+// operator can tell which repairs restore a file and which do so only in part.
 //
 // REVERSIBILITY. The caller gets the stored bytes before they are replaced and
 // journals them, see ReparseJournal.
@@ -98,6 +105,12 @@ type ReparseFile struct {
 	Changes []string          `json:"changes"`
 	Stored  *ReparseFileState `json:"stored,omitempty"`
 	Parsed  *ReparseFileState `json:"parsed,omitempty"`
+
+	// These compare the new map to its container. They are absent for a file that
+	// the new parse lacks. DeclaredSize is absent when SizeCheck is unknown.
+	DeclaredSize int64  `json:"declared_size,omitempty"`
+	NewSize      int64  `json:"new_size,omitempty"`
+	SizeCheck    string `json:"size_check,omitempty"` // match, short or unknown
 }
 
 // ReparseFileState describes one version of a file.
@@ -158,9 +171,54 @@ func (u *Usenet) Reparse(ctx context.Context, id string, upload []byte, opts Rep
 		return result, nil
 	}
 
+	sizes := u.checkReparsedSizes(ctx, stored, parsed) // reads articles, so not under the lock
+
 	unlock := u.lockNZBLifecycle(id)
 	defer unlock()
-	return result, u.replaceFilesWithLifecycleHeld(id, parsed, content, opts, result)
+	return result, u.replaceFilesWithLifecycleHeld(id, parsed, sizes, content, opts, result)
+}
+
+// reparsedSize is the answer of payloadReader.checkSize.
+type reparsedSize struct {
+	declared int64
+	check    string
+}
+
+// checkReparsedSizes compares the files of parsed that differ from stored to the
+// sizes their containers declare. The result goes by segmentHash. A failed read is
+// no reason to keep the old map, so it only leaves the answer unknown.
+func (u *Usenet) checkReparsedSizes(ctx context.Context, stored, parsed *storage.NZB) map[string]reparsedSize {
+	same := make(map[int]bool)
+	for i, j := range matchReparsed(stored, parsed) {
+		if j >= 0 && stored.Files[i].Name == parsed.Files[j].Name {
+			changes, _ := reparseChanges(&stored.Files[i], &parsed.Files[j])
+			same[j] = len(changes) == 0
+		}
+	}
+	var files []*storage.NZBFile
+	for j := range parsed.Files {
+		if !same[j] {
+			files = append(files, &parsed.Files[j])
+		}
+	}
+	mapper := iter.Mapper[*storage.NZBFile, reparsedSize]{MaxGoroutines: max(u.processingMaxConnections, 1)}
+	answers := mapper.Map(files, func(file **storage.NZBFile) reparsedSize {
+		size := reparsedSize{check: SizeCheckUnknown}
+		p, cleanup, err := u.openPayload(ctx, *file)
+		defer cleanup()
+		if err == nil && p != nil {
+			size.declared, size.check, err = p.checkSize(ctx)
+		}
+		if err != nil {
+			u.logger.Warn().Err(err).Str("nzb_id", stored.ID).Str("file", (*file).Name).Msg("Could not read the declared size of a file that was parsed again")
+		}
+		return size
+	})
+	sizes := make(map[string]reparsedSize, len(files))
+	for i, file := range files {
+		sizes[segmentHash(file)] = answers[i]
+	}
+	return sizes
 }
 
 // parseAgain parses content under the identity of stored. It writes nothing.
@@ -181,7 +239,7 @@ func (u *Usenet) parseAgain(ctx context.Context, stored *storage.NZB, content []
 	return u.analyzer.Process(ctx, parsed, groups)
 }
 
-func (u *Usenet) replaceFilesWithLifecycleHeld(id string, parsed *storage.NZB, content []byte, opts ReparseOptions, result *ReparseResult) error {
+func (u *Usenet) replaceFilesWithLifecycleHeld(id string, parsed *storage.NZB, sizes map[string]reparsedSize, content []byte, opts ReparseOptions, result *ReparseResult) error {
 	s := u.nzbStorage
 	// Parsing took a while, so what counts is what is stored now.
 	s.mu.RLock()
@@ -199,6 +257,13 @@ func (u *Usenet) replaceFilesWithLifecycleHeld(id string, parsed *storage.NZB, c
 	}
 
 	nameConflicts := compareReparsed(stored, parsed, result)
+	for i := range result.Files {
+		if file := &result.Files[i]; file.Parsed != nil {
+			size := sizes[file.Parsed.SegmentHash]
+			file.DeclaredSize, file.NewSize = size.declared, file.Parsed.Size
+			file.SizeCheck = cmp.Or(size.check, SizeCheckUnknown)
+		}
+	}
 	result.MessageIDs = compareMessageIDs(stored, parsed, content)
 	differentPost := !result.MessageIDs.samePost()
 	if len(result.Files) == 0 {
