@@ -82,6 +82,7 @@ func TestDecodePreservesCurrentNZBSemantics(t *testing.T) {
 			t.Fatalf("second segment %d = %#v", index, segment)
 		}
 	}
+	assertElements(t, got, map[string]int{"second-3@example": 1})
 }
 
 func TestDecodeRejectsInvalidInput(t *testing.T) {
@@ -116,6 +117,26 @@ func TestDecodeMatchesLegacyContract(t *testing.T) {
 <file poster="second" date="3" subject="opaque-without-extension">
 <groups><group>c</group></groups><segments><segment bytes="5" number="3">three@example</segment></segments>
 </file></nzb>`,
+		"three-elements": `<?xml version="1.0" encoding="UTF-8"?>
+<nzb xmlns="http://www.newzbin.com/DTD/2003/nzb">
+<file poster="p" date="1" subject="&quot;same.bin&quot; [1/1] yEnc (1/2)">
+<groups><group>a</group></groups><segments>
+<segment bytes="10" number="1">first-1@example</segment>
+<segment bytes="10" number="2">first-2@example</segment>
+</segments></file>
+<file poster="p" date="2" subject="&quot;same.bin&quot; [1/1] yEnc (1/2)">
+<groups><group>a</group></groups><segments>
+<segment bytes="10" number="1">second-1@example</segment>
+<segment bytes="10" number="2">second-2@example</segment>
+</segments></file>
+<file poster="p" date="3" subject="&quot;same.bin&quot; [1/1] yEnc (1/2)">
+<groups><group>a</group></groups><segments>
+<segment bytes="10" number="1">third-1@example</segment>
+</segments></file></nzb>`,
+	}
+	elements := map[string]map[string]int{
+		"duplicates-and-inner-xml": {"four@example": 1},
+		"three-elements":           {"second-1@example": 1, "second-2@example": 1, "third-1@example": 2},
 	}
 	for name, source := range fixtures {
 		t.Run(name, func(t *testing.T) {
@@ -123,6 +144,7 @@ func TestDecodeMatchesLegacyContract(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			assertElements(t, got, elements[name])
 			want := decodeLegacy(t, source)
 			if !reflect.DeepEqual(got, want) {
 				t.Fatalf("streaming manifest differs from compatibility contract\ngot:  %#v\nwant: %#v", got, want)
@@ -143,6 +165,9 @@ func TestDecodeMatchesLegacyCommittedCorpus(t *testing.T) {
 	if len(paths) == 0 {
 		t.Fatal("committed NZB corpus is missing from testdata")
 	}
+	elements := map[string]map[string]int{
+		"merged-subjects.nzb": {"merged-3@example": 1},
+	}
 	for _, path := range paths {
 		t.Run(filepath.Base(path), func(t *testing.T) {
 			source, err := os.ReadFile(path)
@@ -153,6 +178,7 @@ func TestDecodeMatchesLegacyCommittedCorpus(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			assertElements(t, got, elements[filepath.Base(path)])
 			if want := decodeLegacy(t, string(source)); !reflect.DeepEqual(got, want) {
 				t.Fatalf("streaming manifest differs from the compatibility parser\ngot:  %#v\nwant: %#v", got, want)
 			}
@@ -273,11 +299,38 @@ func TestDecodeMatchesLegacyLocalCorpus(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			takeElements(got) // no expected values for a corpus that is not committed
 			want := decodeLegacy(t, string(source))
 			if !reflect.DeepEqual(got, want) {
 				t.Fatal("streaming manifest differs from the compatibility parser")
 			}
 		})
+	}
+}
+
+// takeElements returns the segments that came from a later <file> element of
+// their subject, by message ID, and zeroes Element in the manifest. The legacy
+// parser has no such field, so what is left is what it defines.
+func takeElements(m *Manifest) map[string]int {
+	elements := make(map[string]int)
+	for _, file := range m.Files {
+		for i := range file.Segments {
+			if segment := &file.Segments[i]; segment.Element != 0 {
+				elements[segment.MessageID] = segment.Element
+				segment.Element = 0
+			}
+		}
+	}
+	return elements
+}
+
+// assertElements takes the elements out of the manifest and compares them.
+// A segment that want does not name must come from element 0.
+func assertElements(t *testing.T, m *Manifest, want map[string]int) {
+	t.Helper()
+	got := takeElements(m)
+	if len(got) != len(want) || len(want) > 0 && !reflect.DeepEqual(got, want) {
+		t.Errorf("elements = %v, want %v", got, want)
 	}
 }
 
@@ -307,10 +360,11 @@ func decodeLegacy(t *testing.T, source string) *Manifest {
 			segments[segmentIndex] = Segment{
 				Bytes:  int64(legacySegment.Bytes),
 				Number: legacySegment.Number,
-				// The one deliberate divergence from the legacy parser: it
+				// The one deliberate divergence from what the legacy parser defines: it
 				// hands back the raw innerxml, so a pretty-printed NZB gives
 				// ids padded with newlines and indentation. Decode trims them.
-				// Everything else must still match exactly.
+				// Everything else must still match exactly. Element is ours alone
+				// and is asserted by assertElements.
 				MessageID: strings.TrimSpace(legacySegment.Id),
 			}
 		}
