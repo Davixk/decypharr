@@ -1272,8 +1272,10 @@ func TestStoredManifest(t *testing.T) {
 		"an empty message ID":        {files: []storage.NZBFile{file("a.mkv", media, "a1", "-2", "a3")}, err: "lacks an article"},
 		"a volume without its start": {files: []storage.NZBFile{file("1.mkv", rar, "a1", "a2", "b2", "b3")}, err: "lacks an article"},
 		"a file without its start":   {files: []storage.NZBFile{file("a.mkv", media, "a2", "a3")}, err: "lacks an article"},
-		"files out of order":         {files: []storage.NZBFile{file("2.mkv", rar, "b2", "b3", "c1"), file("1.mkv", rar, "a1", "b1", "b2")}, err: "does not tell"},
-		"volumes out of order":       {files: []storage.NZBFile{file("1.mkv", rar, "a1", "b1", "c1"), file("2.mkv", rar, "b1", "d1")}, err: "does not tell"},
+		"files out of order":         {files: []storage.NZBFile{file("2.mkv", rar, "b2", "b3", "c1"), file("1.mkv", rar, "a1", "b1", "b2")}, err: "does not tell which volume"},
+		"an article of another file": {files: []storage.NZBFile{file("b.mkv", media, "b1", "b2"), file("a.mkv", media, "a1", "b2")}, err: "does not tell which volume"},
+		"files in reverse":           {files: []storage.NZBFile{file("2.mkv", rar, "b1", "b2"), file("1.mkv", rar, "a1", "b1")}, err: "does not tell the order"},
+		"volumes out of order":       {files: []storage.NZBFile{file("1.mkv", rar, "a1", "b1", "c1"), file("2.mkv", rar, "b1", "d1")}, err: "does not tell the order"},
 		"no articles":                {files: []storage.NZBFile{file("a.mkv", media)}, err: "no articles"},
 	} {
 		t.Run(name, func(t *testing.T) {
