@@ -13,9 +13,9 @@ import (
 	"github.com/sirrobot01/decypharr/internal/testutil/nntpd"
 )
 
-// newStreamTestUsenet imports a post of one plain file and returns it with its
+// newBufferTestUsenet imports a post of one plain file and returns it with its
 // NZB id and name.
-func newStreamTestUsenet(t *testing.T, configure func(*config.Usenet)) (u *Usenet, id, name string, content []byte) {
+func newBufferTestUsenet(t *testing.T, configure func(*config.Usenet)) (u *Usenet, id, name string, content []byte) {
 	t.Helper()
 	server, err := nntpd.New(nntpd.Config{})
 	if err != nil {
@@ -58,7 +58,7 @@ func TestStreamsUseTheDiskOnlyWhenAsked(t *testing.T) {
 	for _, enabled := range []bool{false, true} {
 		t.Run(fmt.Sprintf("disk_buffer=%v", enabled), func(t *testing.T) {
 			folder := filepath.Join(t.TempDir(), "streams")
-			u, id, name, content := newStreamTestUsenet(t, func(cfg *config.Usenet) {
+			u, id, name, content := newBufferTestUsenet(t, func(cfg *config.Usenet) {
 				cfg.DiskBufferPath = folder
 				cfg.DiskBuffer = enabled
 			})
@@ -94,7 +94,7 @@ func TestLeftoverBuffersAreRemoved(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	newStreamTestUsenet(t, func(cfg *config.Usenet) { cfg.DiskBufferPath = folder })
+	newBufferTestUsenet(t, func(cfg *config.Usenet) { cfg.DiskBufferPath = folder })
 	if _, err := os.Stat(filepath.Dir(left)); !os.IsNotExist(err) {
 		t.Errorf("the leftover buffer is still there (%v)", err)
 	}
@@ -108,7 +108,7 @@ type fullDisk struct{}
 func (fullDisk) Write([]byte) (int, error) { return 0, syscall.ENOSPC }
 
 func TestFullDiskDoesNotMarkTheFileFailed(t *testing.T) {
-	u, id, name, content := newStreamTestUsenet(t, func(*config.Usenet) {})
+	u, id, name, content := newBufferTestUsenet(t, func(*config.Usenet) {})
 	stored, err := u.GetNZB(id)
 	if err != nil {
 		t.Fatal(err)

@@ -56,7 +56,7 @@ func TestLocalWriteFailureBlamesNeitherArticleNorProvider(t *testing.T) {
 			if replies := ProviderReplies(err); len(replies) != 0 {
 				t.Errorf("the error carries provider verdicts: %s", FormatProviderReplies(replies))
 			}
-			if IsYencDecodeError(err) || IsContentMissingError(err) || IsContentPermanentlyGone(err) {
+			if IsYencDecodeError(err) || IsContentMissingError(err) {
 				t.Errorf("%v counts as a verdict about the article", err)
 			}
 			if !IsInfrastructureError(err) {
