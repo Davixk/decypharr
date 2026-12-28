@@ -82,6 +82,9 @@ func (s *NewsServer) Close() {
 func ArticleID(name string, part int) string { return fmt.Sprintf("%s-%d@post", name, part) }
 
 // Post publishes files in articles of articleSize bytes and returns their NZB.
+//
+// The message IDs come from the file names, and the parser caches articles by ID. So
+// other data for the same parser needs another name.
 func (s *NewsServer) Post(articleSize int, files ...PostedFile) []byte {
 	var nzb strings.Builder
 	nzb.WriteString(`<nzb xmlns="http://www.newzbin.com/DTD/2003/nzb">`)

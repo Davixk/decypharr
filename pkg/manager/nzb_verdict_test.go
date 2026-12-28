@@ -68,7 +68,9 @@ func TestAddRefusesPayloadThatIsNotMediaAndLeavesNothing(t *testing.T) {
 		// The rest is there, but the MKV goes on after it.
 		usenet.PayloadSizeMismatch: append([]byte(shortMatroska), make([]byte, 9000)...),
 	} {
-		id, _, err := addTestNZB(t, m, server.Post(1000, testutil.PostedFile{Name: "movie.mkv", Data: data}), ImportTypeSABnzbd)
+		// One name each, or the parser reads the articles of the class before.
+		file := testutil.PostedFile{Name: string(class) + ".mkv", Data: data}
+		id, _, err := addTestNZB(t, m, server.Post(1000, file), ImportTypeSABnzbd)
 		var invalid *usenet.InvalidPayloadError
 		if id != "" || !errors.As(err, &invalid) || invalid.Class != class {
 			t.Fatalf("AddNewNZB = %q, %v; want a refusal for %s", id, err, class)

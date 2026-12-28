@@ -347,7 +347,8 @@ func TestAddFilePayloadThatIsNotMediaIsRefusedAtAddTime(t *testing.T) {
 	s, m := newSABTestHarnessAt(t, server.Host, server.Port)
 	for class, head := range map[string]string{"zeros": "", "archive_signature": "PK\x03\x04", "no_container": "\xAB\x13\x37"} {
 		data := append([]byte(head), make([]byte, 9000)...)
-		recorder := postNZBFile(t, s, "movie.nzb", server.Post(1000, testutil.PostedFile{Name: "movie.mkv", Data: data}))
+		// One name each, or the parser reads the articles of the class before.
+		recorder := postNZBFile(t, s, "movie.nzb", server.Post(1000, testutil.PostedFile{Name: class + ".mkv", Data: data}))
 		if recorder.Code != http.StatusUnprocessableEntity {
 			t.Fatalf("%s: addfile status = %d, want 422; body=%q", class, recorder.Code, recorder.Body.String())
 		}
