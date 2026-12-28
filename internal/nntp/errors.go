@@ -32,6 +32,10 @@ const (
 	// ErrorTypeShortBody: the provider served the article, but it decoded to
 	// fewer bytes than the segment map promises.
 	ErrorTypeShortBody
+	// ErrorTypeLocalWrite: the caller's writer refused bytes the provider had
+	// delivered, for example because the disk is full. It says nothing about the
+	// article or the provider.
+	ErrorTypeLocalWrite
 )
 
 // Error represents an NNTP-specific error
@@ -64,7 +68,7 @@ func (e *Error) Is(target error) bool {
 // IsRetryable returns true if the error might be resolved by retrying
 func (e *Error) IsRetryable() bool {
 	switch e.Type {
-	case ErrorTypeConnection, ErrorTypeTimeout, ErrorTypeServerBusy:
+	case ErrorTypeConnection, ErrorTypeTimeout, ErrorTypeServerBusy, ErrorTypeLocalWrite:
 		return true
 	case ErrorTypeArticleNotFound, ErrorTypeGroupNotFound, ErrorTypePermissionDenied, ErrorTypeAuthentication:
 		return false
@@ -115,6 +119,8 @@ func (et ErrorType) String() string {
 		return "NO_AVAILABLE_CONNECTION"
 	case ErrorTypeShortBody:
 		return "SHORT_BODY"
+	case ErrorTypeLocalWrite:
+		return "LOCAL_WRITE"
 	default:
 		return "UNKNOWN"
 	}
@@ -176,7 +182,19 @@ func NewShortBodyError(got, want int64) *Error {
 	}
 }
 
+// writerError tags an error of the destination of a body copy, which the copy
+// loop alone can tell from one of the source. Untagged, a full disk looks like a
+// decode failure, and a closed cache like a broken connection.
+type writerError struct{ err error }
+
+func (e *writerError) Error() string { return e.err.Error() }
+func (e *writerError) Unwrap() error { return e.err }
+
 func classifyTransferError(message string, err error) *Error {
+	var local *writerError
+	if errors.As(err, &local) {
+		return &Error{Type: ErrorTypeLocalWrite, Message: "storing the article body failed", Err: local.err}
+	}
 	wrapped := fmt.Errorf("%s: %w", message, err)
 	switch {
 	case isTimeoutLike(err):
@@ -253,7 +271,7 @@ func classifyNNTPError(code int, message string) *Error {
 // by a fresh, unused one, so those are poolable too.
 //
 // Everything else — yEnc decode failures, mid-body cache-write errors
-// (io.ErrShortWrite), and unclassified errors — may leave unread BODY bytes
+// (ErrorTypeLocalWrite), and unclassified errors — may leave unread BODY bytes
 // buffered on the wire. Pooling such a connection would hand the next borrower
 // leftover article data in place of a status line, corrupting framing and
 // cascading misclassified errors, so the safe default is to close it.
@@ -324,9 +342,10 @@ func IsContentMissingError(err error) bool {
 // IsInfrastructureError reports whether err represents a failure of the NNTP
 // substrate itself — connectivity, timeouts, busy servers, authentication or
 // permission rejections, or the inability to acquire any provider connection —
-// rather than a verdict about a specific article. Article-not-found (430/423)
-// deliberately returns false: that is the genuine "content is missing" verdict
-// and must never be conflated with a collapsed substrate.
+// or of our own storage for what it delivered (ErrorTypeLocalWrite), rather than
+// a verdict about a specific article. Article-not-found (430/423) deliberately
+// returns false: that is the genuine "content is missing" verdict and must never
+// be conflated with a collapsed substrate.
 func IsInfrastructureError(err error) bool {
 	var nntpErr *Error
 	if !errors.As(err, &nntpErr) {
@@ -338,7 +357,8 @@ func IsInfrastructureError(err error) bool {
 		ErrorTypeServerBusy,
 		ErrorTypeAuthentication,
 		ErrorTypePermissionDenied,
-		ErrorTypeNoAvailableConnection:
+		ErrorTypeNoAvailableConnection,
+		ErrorTypeLocalWrite:
 		return true
 	default:
 		return false
@@ -350,6 +370,13 @@ func IsInfrastructureError(err error) bool {
 func IsYencDecodeError(err error) bool {
 	var nntpErr *Error
 	return errors.As(err, &nntpErr) && nntpErr.Type == ErrorTypeYencDecode
+}
+
+// IsLocalWriteError reports whether storing an article failed on our side. The
+// provider delivered it, so neither the provider nor the article is to blame.
+func IsLocalWriteError(err error) bool {
+	var nntpErr *Error
+	return errors.As(err, &nntpErr) && nntpErr.Type == ErrorTypeLocalWrite
 }
 
 func IsAuthenticationError(err error) bool {
