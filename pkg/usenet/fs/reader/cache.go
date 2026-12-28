@@ -1,12 +1,14 @@
 package reader
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -17,7 +19,18 @@ import (
 	"github.com/sirrobot01/decypharr/internal/buffer"
 )
 
-// SegmentCache is a usenet-segment-aware view over a buffer.Buffer.
+// segmentStore holds the bytes of a SegmentCache: a *segmentMemory, or with the
+// disk tier a *buffer.Buffer.
+type segmentStore interface {
+	ReadAt(p []byte, off int64) (int, error)
+	WriteAt(p []byte, off int64) (int, error)
+	Discard(off, length int64) error
+	Close() error
+}
+
+// SegmentCache is a usenet-segment-aware view over a segmentStore. By default that
+// is a segmentMemory, which keeps a segment only until it was read. The rest of
+// this comment is about the optional disk tier.
 //
 // The storage layer is the buffer: it owns the sparse disk file, the
 // in-RAM block cache, the page-cache discipline, the hole punching, and
@@ -46,10 +59,20 @@ type SegmentCache struct {
 	pinCounts  []atomic.Int32
 	errors     []atomic.Pointer[error]
 	accessTime []atomic.Int64
+	// consumed: read to its end since it was downloaded. All streams of a file
+	// share one reader, so a single offset cannot say what is behind all of them.
+	consumed []atomic.Bool
+
+	positions positions
 
 	// Storage layer.
-	buf      *buffer.Buffer
-	diskPath string // remembered for RemoveAll on Close
+	buf      segmentStore
+	disk     *buffer.Buffer // buf, with the disk tier
+	memory   *segmentMemory // buf, without it
+	diskPath string         // remembered for RemoveAll on Close
+	// releasePartial: a failed download gives its bytes back at once. Otherwise
+	// they stay until the slot is written again.
+	releasePartial bool
 
 	// Hard-disk budget. The sliding-window sweeper does the routine eviction
 	// work; drainOverBudget is the backstop if pinned-segment count or burst
@@ -119,8 +142,9 @@ const (
 	bufferMemorySize = 32 << 20
 )
 
-// NewSegmentCache creates a new segment cache backed by a freshly-created
-// buffer.Buffer on a sparse disk file under config.DiskPath (or a temp dir).
+// NewSegmentCache creates a new segment cache in memory or, with
+// config.DiskBuffer, backed by a freshly-created buffer.Buffer on a sparse disk
+// file under config.DiskPath (or a temp dir).
 func NewSegmentCache(
 	ctx context.Context,
 	segments []SegmentMeta,
@@ -135,6 +159,45 @@ func NewSegmentCache(
 	totalSize := int64(0)
 	if len(offsets) > 0 {
 		totalSize = offsets[len(offsets)-1]
+	}
+
+	sc := &SegmentCache{
+		segments:    segments,
+		segCount:    segCount,
+		segOffsets:  offsets,
+		totalSize:   totalSize,
+		segLengths:  make([]atomic.Int64, segCount),
+		states:      make([]atomic.Uint32, segCount),
+		pinCounts:   make([]atomic.Int32, segCount),
+		errors:      make([]atomic.Pointer[error], segCount),
+		accessTime:  make([]atomic.Int64, segCount),
+		consumed:    make([]atomic.Bool, segCount),
+		positions:   positions{ahead: config.PrefetchAhead},
+		evictSignal: make(chan struct{}, 1),
+		ctx:         ctx,
+		cancel:      cancel,
+		logger:      logger.With().Str("component", "cache").Logger(),
+		stats:       stats,
+	}
+	for i := range numShards {
+		sc.shardCond[i] = sync.NewCond(&sc.shardMu[i])
+	}
+
+	if !config.DiskBuffer {
+		pool := config.memoryPool
+		if pool == nil {
+			pool = usenetMemoryPool()
+		}
+		window := config.window
+		if window <= 0 {
+			window, _ = config.memoryWindow(segments)
+		}
+		sc.memory = newSegmentMemory(pool, sc, window)
+		sc.buf = sc.memory
+		sc.releasePartial = true
+		sc.sweepWg.Add(1)
+		go sc.sweepLoop()
+		return sc, nil
 	}
 
 	// Resolve a fresh per-cache disk directory. We own it for the cache's
@@ -160,22 +223,24 @@ func NewSegmentCache(
 		}
 	}
 
-	// sc is referenced by the buffer's OnEvict closure; assigned just below
-	// before any read/write can trigger a pool-driven punch.
-	var sc *SegmentCache
+	pool := config.pool
+	if pool == nil {
+		pool = usenetBufferPool()
+	}
 
-	buf, err := usenetBufferPool().NewBuffer(buffer.Config{
+	// The pool can ask for disk as soon as it knows the buffer, which is before
+	// the cache has it.
+	var ready atomic.Bool
+
+	buf, err := pool.NewBuffer(buffer.Config{
 		MemorySize: bufferMemorySize,
 		DiskPath:   filepath.Join(diskPath, "segments.bin"),
 		TotalSize:  totalSize,
-		// Only fires if the usenet pool is given a disk limit (off by default —
-		// usenet bounds disk via its own sliding-window sweep). If a pool-driven
-		// punch ever does happen, mark the covered segments Empty so they
-		// re-fetch instead of pointing at a hole.
-		OnEvict: func(off, length int64) {
-			if sc != nil {
-				sc.onBufferEvict(off, length)
+		Reclaim: func(want int64, active bool) int64 {
+			if !ready.Load() {
+				return 0
 			}
+			return sc.reclaim(sc.segmentsOnDisk(), want, active)
 		},
 	})
 	if err != nil {
@@ -184,29 +249,11 @@ func NewSegmentCache(
 		return nil, fmt.Errorf("create buffer: %w", err)
 	}
 
-	sc = &SegmentCache{
-		segments:    segments,
-		segCount:    segCount,
-		segOffsets:  offsets,
-		totalSize:   totalSize,
-		segLengths:  make([]atomic.Int64, segCount),
-		states:      make([]atomic.Uint32, segCount),
-		pinCounts:   make([]atomic.Int32, segCount),
-		errors:      make([]atomic.Pointer[error], segCount),
-		accessTime:  make([]atomic.Int64, segCount),
-		buf:         buf,
-		diskPath:    diskPath,
-		maxDisk:     config.MaxDisk,
-		evictSignal: make(chan struct{}, 1),
-		ctx:         ctx,
-		cancel:      cancel,
-		logger:      logger.With().Str("component", "cache").Logger(),
-		stats:       stats,
-	}
-
-	for i := range numShards {
-		sc.shardCond[i] = sync.NewCond(&sc.shardMu[i])
-	}
+	sc.buf, sc.disk = buf, buf
+	sc.diskPath = diskPath
+	sc.maxDisk = config.MaxDisk
+	sc.releasePartial = pool.Stats().DiskLimit > 0
+	ready.Store(true)
 
 	// Hard-budget backstop. The sliding-window sweeper does the routine
 	// eviction work — see sweepLoop.
@@ -393,6 +440,7 @@ func (sc *SegmentCache) Put(segIdx int, data []byte) error {
 
 	sc.curDisk.Add(int64(len(data)))
 	sc.segLengths[segIdx].Store(int64(len(data)))
+	sc.consumed[segIdx].Store(false)
 	sc.states[segIdx].Store(uint32(StateOnDisk))
 	sc.touchSegment(segIdx)
 	sc.wakeWaiters(segIdx)
@@ -436,7 +484,7 @@ func (sc *SegmentCache) StreamWriter(segIdx int) segmentWriter {
 // the segment's reserved offset. Writes that exceed maxBytes are silently
 // dropped (the decoder may include some trailing padding).
 type bufferStreamWriter struct {
-	buf       *buffer.Buffer
+	buf       segmentStore
 	offset    int64
 	dataStart int64
 	maxBytes  int64
@@ -469,18 +517,29 @@ func (w *bufferStreamWriter) Write(p []byte) (int, error) {
 	remaining := w.maxBytes - w.written
 	writeLen := min(int64(len(p)), remaining)
 
-	n, err := w.buf.WriteAt(p[:writeLen], w.offset+w.written)
-	if err != nil {
-		return consumed + n, err
+	// Never write into the next segment, should the stored map promise more bytes
+	// than it has room for.
+	room := w.cache.segOffsets[w.segIdx+1] - w.offset - w.written
+	if fit := min(writeLen, room); fit > 0 {
+		if n, err := w.buf.WriteAt(p[:fit], w.offset+w.written); err != nil {
+			return consumed + n, err
+		}
 	}
-	w.written += int64(n)
+	w.written += writeLen
 	return consumed + len(p), nil
 }
 
-// Discard is a no-op for the buffer writer: the buffer slot is fixed-offset
-// and gets overwritten in place on the next attempt, so there's nothing
-// to release on a failed/partial write.
-func (w *bufferStreamWriter) Discard() {}
+// Discard needs to do nothing by default: the buffer slot is fixed-offset and
+// gets overwritten in place on the next attempt. But the bytes of a segment that
+// never gets there belong to no segment, so nothing would evict them. Where that
+// matters they are released here, while the slot is still Fetching and thus ours.
+func (w *bufferStreamWriter) Discard() {
+	if !w.cache.releasePartial {
+		return
+	}
+	slot := w.cache.segOffsets[w.segIdx+1] - w.offset
+	_ = w.buf.Discard(w.offset, min(w.maxBytes, slot))
+}
 
 func (w *bufferStreamWriter) BytesWritten() int64 { return w.written }
 
@@ -492,6 +551,7 @@ func (w *bufferStreamWriter) Finalize() {
 	}
 	w.cache.curDisk.Add(w.written)
 	w.cache.segLengths[w.segIdx].Store(w.written)
+	w.cache.consumed[w.segIdx].Store(false)
 	w.cache.states[w.segIdx].Store(uint32(StateOnDisk))
 	w.cache.touchSegment(w.segIdx)
 	w.cache.wakeWaiters(w.segIdx)
@@ -831,32 +891,23 @@ func (sc *SegmentCache) findEvictableBatch(maxN int) []int {
 }
 
 // MarkConsumed records that bytes in [off, off+length) have been delivered
-// to a client. Monotonic high-water mark used by the sliding-window
-// evictor; backward seeks don't lower it because the back-window already
-// absorbs them.
+// to a client: per segment, and as the monotonic high-water mark used by the
+// sliding-window evictor; backward seeks don't lower it because the back-window
+// already absorbs them.
 func (sc *SegmentCache) MarkConsumed(off, length int64) {
 	if length <= 0 {
 		return
 	}
 	end := off + length
+	for idx := sc.binarySearchSegment(off); idx < sc.segCount && sc.segOffsets[idx+1] <= end; idx++ {
+		sc.consumed[idx].Store(true)
+	}
 	for {
 		cur := sc.maxConsumedOff.Load()
 		if end <= cur {
 			return
 		}
 		if sc.maxConsumedOff.CompareAndSwap(cur, end) {
-			// Plumb the cursor into the buffer's eviction policy: blocks
-			// behind the consumed offset are safe to evict (we're done
-			// with them), blocks ahead are the active window the reader
-			// will still hit. Cheap atomic store, no buffer lock.
-			//
-			// Skip the back-window margin (we keep some history pinned at
-			// the SegmentCache level for scrub-back); the buffer can be
-			// stricter — anything we've explicitly consumed past is fair
-			// game for promotion to evict.
-			if sc.buf != nil {
-				sc.buf.SetReadHead(end)
-			}
 			return
 		}
 	}
@@ -872,7 +923,11 @@ func (sc *SegmentCache) sweepLoop() {
 		case <-sc.ctx.Done():
 			return
 		case <-ticker.C:
-			sc.sweepWindow()
+			if sc.memory != nil {
+				sc.releaseAbandoned()
+			} else {
+				sc.sweepWindow()
+			}
 		}
 	}
 }
@@ -934,7 +989,9 @@ func (sc *SegmentCache) sweepWindow() {
 // Discard, so a reader could re-download the segment in the gap and have its
 // bytes punched right back out — leaving the slot OnDisk but unreadable and the
 // "segment N still missing after re-fetch" wedge.
-func (sc *SegmentCache) evictBatch(indices []int) {
+//
+// Returns the bytes released.
+func (sc *SegmentCache) evictBatch(indices []int) (freed int64) {
 	type rng struct {
 		off  int64
 		size int64
@@ -951,6 +1008,14 @@ func (sc *SegmentCache) evictBatch(indices []int) {
 		if !sc.states[idx].CompareAndSwap(uint32(StateOnDisk), uint32(StateEvicting)) {
 			continue
 		}
+		// A reader pins first and looks at the state second. One that pinned after
+		// the check above may still have seen OnDisk, and would read the hole. One
+		// that is not visible here will see Evicting.
+		if sc.pinCounts[idx].Load() > 0 {
+			sc.states[idx].Store(uint32(StateOnDisk))
+			sc.wakeWaiters(idx)
+			continue
+		}
 		size := sc.segLengths[idx].Load()
 		if size <= 0 {
 			size = sc.segments[idx].Bytes
@@ -959,12 +1024,13 @@ func (sc *SegmentCache) evictBatch(indices []int) {
 			}
 		}
 		sc.curDisk.Add(-size)
+		freed += size
 		sc.stats.Evictions.Add(1)
 		pieces = append(pieces, rng{sc.segOffsets[idx], size})
 		evicted = append(evicted, idx)
 	}
 	if len(pieces) == 0 {
-		return
+		return 0
 	}
 
 	sort.Slice(pieces, func(a, b int) bool { return pieces[a].off < pieces[b].off })
@@ -995,37 +1061,127 @@ func (sc *SegmentCache) evictBatch(indices []int) {
 		sc.states[idx].Store(uint32(StateEmpty))
 		sc.wakeWaiters(idx)
 	}
+	return freed
 }
 
-// onBufferEvict is invoked by the buffer pool after it punches a hole behind
-// the read head (only when the usenet pool is configured with a disk limit —
-// off by default). It marks every segment fully inside the reclaimed range
-// Empty so a later read re-fetches it rather than reading a hole. Segments that
-// only partially overlap are left alone; the pool only punches present ranges,
-// so a partial overlap means the segment straddles the back-window boundary and
-// should be kept.
-func (sc *SegmentCache) onBufferEvict(off, length int64) {
-	end := off + length
-	startIdx, endIdx := sc.SegmentsForRange(off, length)
-	for idx := startIdx; idx <= endIdx && idx < sc.segCount; idx++ {
-		segStart := sc.segOffsets[idx]
-		segEnd := sc.segOffsets[idx+1]
-		if segStart < off || segEnd > end {
-			continue // not fully contained
-		}
-		if sc.pinCounts[idx].Load() > 0 {
-			continue
-		}
-		if !sc.states[idx].CompareAndSwap(uint32(StateOnDisk), uint32(StateEmpty)) {
-			continue
-		}
-		size := sc.segLengths[idx].Load()
-		if size <= 0 {
-			size = segEnd - segStart
-		}
-		sc.curDisk.Add(-size)
-		sc.stats.Evictions.Add(1)
+// markReading records where the stream behind ctx is. In memory, that is when
+// segments go that were read and that no stream needs any more. The caller calls
+// the returned function when the read is done.
+func (sc *SegmentCache) markReading(ctx context.Context, off, length int64) (done func()) {
+	first, last := sc.SegmentsForRange(off, length)
+	if sc.positions.move(ctx, first, last) && sc.memory != nil {
+		sc.releaseRead()
+		sc.memory.pool.notify()
 	}
+	return func() { sc.positions.touch(ctx) }
+}
+
+func (sc *SegmentCache) releaseRead() {
+	needed := sc.positions.snapshot()
+	var batch []int
+	for _, idx := range sc.memory.held() {
+		if sc.consumed[idx].Load() && !needed.contains(idx) {
+			batch = append(batch, idx)
+		}
+	}
+	sc.evictBatch(batch)
+}
+
+// releaseAbandoned frees memory that was read ahead for a stream that is gone.
+func (sc *SegmentCache) releaseAbandoned() {
+	needed := sc.positions.snapshot()
+	cutoff := time.Now().Add(-segmentMinRetentionAge).UnixNano()
+	var batch []int
+	for _, idx := range sc.memory.held() {
+		if !needed.contains(idx) && sc.accessTime[idx].Load() <= cutoff {
+			batch = append(batch, idx)
+		}
+	}
+	sc.evictBatch(batch)
+}
+
+// admit makes room for a segment that a reader waits for. It always succeeds.
+func (sc *SegmentCache) admit(ctx context.Context, segIdx int) (release func()) {
+	switch {
+	case sc.memory != nil:
+		release, _ = sc.memory.admit(ctx, segIdx, true)
+	case sc.disk != nil:
+		release, _ = sc.disk.ReserveDisk(sc.segments[segIdx].Bytes, true)
+	default:
+		release = func() {}
+	}
+	return release
+}
+
+// admitPrefetch makes room for a segment of the read-ahead, but not at the cost of
+// what a reader needs next. In memory it waits until a reader has moved on. The
+// disk tier gives up under its limit, and the next read asks again.
+func (sc *SegmentCache) admitPrefetch(ctx context.Context, segIdx int) (release func(), ok bool) {
+	switch {
+	case sc.memory != nil:
+		return sc.memory.admit(ctx, segIdx, false)
+	case sc.disk != nil:
+		return sc.disk.ReserveDisk(sc.segments[segIdx].Bytes, false)
+	default:
+		return func() {}, true
+	}
+}
+
+func (sc *SegmentCache) segmentsOnDisk() []int {
+	var segments []int
+	for _, r := range sc.disk.Present(0, sc.totalSize) {
+		first, last := sc.SegmentsForRange(r.Off, r.Size)
+		for idx := first; idx <= last; idx++ {
+			segments = append(segments, idx)
+		}
+	}
+	return segments
+}
+
+// reclaim evicts about want bytes of the given segments. First the ones that were
+// read and then those no stream is heading for, left behind by a seek or by a
+// stream that ended, each oldest first. With active set, the rest follows, starting
+// with what is needed last. Pinned segments always stay.
+func (sc *SegmentCache) reclaim(segments []int, want int64, active bool) int64 {
+	sc.evictMu.Lock()
+	defer sc.evictMu.Unlock()
+
+	var consumed, stray, upcoming []evictionCandidate
+	needed := sc.positions.snapshot()
+	for _, idx := range segments {
+		if sc.pinCounts[idx].Load() > 0 || SegmentState(sc.states[idx].Load()) != StateOnDisk {
+			continue
+		}
+		c := evictionCandidate{idx, sc.accessTime[idx].Load()}
+		switch {
+		case needed.contains(idx):
+			upcoming = append(upcoming, c)
+		case sc.consumed[idx].Load():
+			consumed = append(consumed, c)
+		default:
+			stray = append(stray, c)
+		}
+	}
+	oldestFirst := func(a, b evictionCandidate) int {
+		return cmp.Or(cmp.Compare(a.t, b.t), cmp.Compare(a.idx, b.idx))
+	}
+	slices.SortFunc(consumed, oldestFirst)
+	slices.SortFunc(stray, oldestFirst)
+	order := append(consumed, stray...)
+	if active {
+		slices.SortFunc(upcoming, func(a, b evictionCandidate) int { return cmp.Compare(b.idx, a.idx) })
+		order = append(order, upcoming...)
+	}
+
+	var batch []int
+	for _, c := range order {
+		if want <= 0 {
+			break
+		}
+		batch = append(batch, c.idx)
+		want -= sc.SegmentDataSize(c.idx)
+	}
+	return sc.evictBatch(batch)
 }
 
 // SegmentsForRange returns the segment indices covering [offset, offset+length).

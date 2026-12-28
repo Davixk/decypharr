@@ -204,17 +204,39 @@ To check NZBs that are already imported, enable
 [`verify_content`](/guides/repair/) for repair sweeps. It leaves out the size, which
 [`verify_size`](/guides/repair/) checks and only reports.
 
-## Disk Buffer
+## Stream Buffer
+
+Streams are buffered in RAM and nowhere else. An article is kept from its download
+until it was read. When the buffer is full, downloads wait for the player.
+
+Each stream gets one article per connection (`max_connections`) plus `read_ahead`,
+but at most 128MB, or `read_ahead` if that is larger. With the defaults and articles
+of 750KB, that is about 27MB. `buffer_memory` limits all streams together. Streams
+that find no room lose their read-ahead, but keep playing.
+
+A seek back downloads again what was already read. A cache in front of Decypharr
+saves that, such as the VFS cache of rclone or the DFS cache.
+
+### Disk Tier
+
+Without such a cache, a disk tier can keep up to 256MB for each open file:
 
 ```json
 {
   "usenet": {
-    "disk_buffer_path": "/cache/usenet/streams"
+    "disk_buffer": true,
+    "disk_buffer_path": "/cache/usenet/streams",
+    "buffer_disk_limit": "4GB"
   }
 }
 ```
 
-Streams use disk buffer for assembly. Ensure sufficient disk space.
+It writes almost everything that is streamed to this path. To spare an SSD, use a
+tmpfs. The content is throwaway: Decypharr empties the folder at every start.
+
+`buffer_disk_limit` limits all open files together. Make the tmpfs larger than that,
+because the filesystem needs some more space than the limit. A quarter more is
+plenty. The limit in force is in the log at startup, as `Usenet stream buffers`.
 
 ## NZB Archive
 
@@ -326,7 +348,6 @@ Full Usenet config with optimal settings:
     "read_timeout": "30s",
     "processing_timeout": "15m",
     "availability_sample_percent": 5,
-    "disk_buffer_path": "/cache/usenet",
     "skip_repair": false
   }
 }

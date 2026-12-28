@@ -137,7 +137,7 @@ Array of Debrid services:
     "processing_timeout": "10m",
     "availability_sample_percent": 10,
     "import_availability_sample_percent": 1,
-    "disk_buffer_path": "/cache/usenet/streams"
+    "buffer_memory": "512MB"
   }
 }
 ```
@@ -156,7 +156,10 @@ Array of Debrid services:
 | `parse_memory`                | string | Max RAM for downloaded articles while parsing and processing NZBs, across all concurrent imports. An import that finds no room waits. Minimum `64MB` | `256MB` |
 | `availability_sample_percent` | int    | % of segments to check during repairs (1-100) | `10`             |
 | `import_availability_sample_percent` | int | % of segments to check when adding an NZB (1-100) | `1`         |
-| `disk_buffer_path`            | string | Disk buffer location            | `{main_path}/usenet/streams` |
+| `buffer_memory`               | string | Max RAM for the streaming buffers of all open files together. `"0"` = no limit | `512MB` |
+| `disk_buffer`                 | bool   | Add a disk tier to the streaming buffers. See [Stream Buffer](/guides/usenet/overview/#stream-buffer) | `false` |
+| `disk_buffer_path`            | string | Location of the disk tier. Emptied at every start. Only used with `disk_buffer` | `{main_path}/usenet/streams` |
+| `buffer_disk_limit`           | string | Max disk space for the streaming buffers of all open files together. Only used with `disk_buffer`. Empty or `"0"` = no common limit, only 256MB for each open file | `""` |
 | `keep_nzbs`                   | bool   | Keep the NZB of every import, compressed, until its entry is deleted. See [NZB Archive](/guides/usenet/overview/#nzb-archive) | `true` |
 
 ### Provider Fields

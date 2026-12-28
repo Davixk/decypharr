@@ -84,6 +84,9 @@ type prefetchScope struct {
 // tests can shrink it.
 var prefetchLingerDuration = 2 * time.Second
 
+// prefetchQueueDepth is how many segments can wait to be read ahead.
+const prefetchQueueDepth = 256
+
 // prefetchJob is one segment download shared by all request scopes interested
 // in it. A stale canceled pointer may remain buffered in prefetchCh; workers
 // validate it against prefetchJobs before doing any work.
@@ -140,7 +143,7 @@ func newSegmentFetcher(
 		stats:          stats,
 		semaphore:      make(chan struct{}, maxConns),
 		inFlight:       make(map[int]*fetchPromise),
-		prefetchCh:     make(chan *prefetchJob, 256), // Buffer for prefetch hints
+		prefetchCh:     make(chan *prefetchJob, prefetchQueueDepth), // Buffer for prefetch hints
 		prefetchJobs:   make(map[int]*prefetchJob),
 		prefetchScopes: make(map[<-chan struct{}]*prefetchScope),
 		ctx:            ctx,
@@ -167,6 +170,17 @@ func newSegmentFetcher(
 // Fetch downloads a segment synchronously, with deduplication.
 // Multiple goroutines calling Fetch for the same segment will share the download.
 func (sf *SegmentFetcher) Fetch(ctx context.Context, segIdx int) error {
+	return sf.fetch(ctx, segIdx, nil)
+}
+
+// fetch is Fetch with room for the segment that was admitted before, or nil. The
+// download takes release over and calls it at its end. If none starts, fetch does.
+func (sf *SegmentFetcher) fetch(ctx context.Context, segIdx int, release func()) error {
+	defer func() {
+		if release != nil {
+			release()
+		}
+	}()
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -235,14 +249,18 @@ func (sf *SegmentFetcher) Fetch(ctx context.Context, segIdx int) error {
 		sf.fetchWg.Add(1)
 		sf.inFlightMu.Unlock()
 
-		go sf.runFetch(segIdx, promise)
+		go sf.runFetch(segIdx, promise, release)
+		release = nil
 		return sf.waitForFetch(ctx, promise)
 	}
 }
 
-func (sf *SegmentFetcher) runFetch(segIdx int, promise *fetchPromise) {
+func (sf *SegmentFetcher) runFetch(segIdx int, promise *fetchPromise, release func()) {
 	defer sf.fetchWg.Done()
-	err := sf.doFetch(promise.ctx, segIdx)
+	err := sf.doFetch(promise.ctx, segIdx, release)
+	if release != nil {
+		release()
+	}
 	promise.cancel()
 
 	sf.inFlightMu.Lock()
@@ -285,7 +303,7 @@ func (sf *SegmentFetcher) releaseFetchInterest(promise *fetchPromise) {
 }
 
 // doFetch performs the actual NNTP download.
-func (sf *SegmentFetcher) doFetch(ctx context.Context, segIdx int) error {
+func (sf *SegmentFetcher) doFetch(ctx context.Context, segIdx int, admitted func()) error {
 	seg := sf.cache.GetSegment(segIdx)
 	if seg == nil {
 		return ErrSegmentNotFound
@@ -310,7 +328,7 @@ func (sf *SegmentFetcher) doFetch(ctx context.Context, segIdx int) error {
 			if err := sf.cache.WaitForEvictionRelease(ctx, segIdx); err != nil {
 				return err
 			}
-			return sf.doFetch(ctx, segIdx)
+			return sf.doFetch(ctx, segIdx, admitted)
 		}
 	}
 
@@ -336,6 +354,10 @@ func (sf *SegmentFetcher) doFetch(ctx context.Context, segIdx int) error {
 	case <-sf.ctx.Done():
 		sf.cache.ReleaseFetching(segIdx)
 		return sf.ctx.Err()
+	}
+
+	if admitted == nil {
+		defer sf.cache.admit(ctx, segIdx)()
 	}
 
 	messageID := seg.MessageID
@@ -588,12 +610,18 @@ func (sf *SegmentFetcher) prefetchOne(job *prefetchJob) {
 		return
 	}
 
+	release, ok := sf.cache.admitPrefetch(ctx, segIdx)
+	if !ok {
+		sf.stats.PrefetchMisses.Add(1)
+		return
+	}
+
 	fetchCtx := ctx
 	cancel := context.CancelFunc(func() {})
 	if timeout := sf.config.DownloadTimeout; timeout > 0 {
 		fetchCtx, cancel = context.WithTimeout(ctx, timeout)
 	}
-	err := sf.Fetch(fetchCtx, segIdx)
+	err := sf.fetch(fetchCtx, segIdx, release)
 	cancel()
 
 	if err != nil && err != context.Canceled && err != context.DeadlineExceeded {

@@ -125,11 +125,19 @@ type Config struct {
 	// behind the read head to reclaim disk (DiskLimit pressure). It reports
 	// the byte range [off, off+length) that was released so the caller can
 	// keep its own persisted metadata in sync — DFS removes the range from
-	// info.Rs, usenet marks the covered segments Empty. It is NOT called for
+	// info.Rs. It is NOT called for
 	// caller-initiated Discard (the caller already knows). Called off the
 	// read/write path with no buffer lock held; must not call back into the
 	// buffer in a way that blocks.
 	OnEvict func(off, length int64)
+
+	// Reclaim, if non-nil, replaces the pool's punch behind the read head (and
+	// with it OnEvict): the owner picks what to Discard when the pool needs disk.
+	// For owners whose reads can race a punch, because they pin ranges instead of
+	// publishing a read head. It frees about want bytes and returns how many it
+	// freed. Unless active is set, it leaves alone what a reader is about to need.
+	// Called with no buffer lock held.
+	Reclaim func(want int64, active bool) int64
 }
 
 // Buffer is the public type. Methods are safe for concurrent use.
@@ -639,6 +647,19 @@ func (b *Buffer) discard(off, length int64) int64 {
 	return removed
 }
 
+// reclaimDisk frees disk for the pool, through the owner if it wants to choose.
+func (b *Buffer) reclaimDisk(want, backWindow int64) int64 {
+	if b.cfg.Reclaim != nil {
+		return b.cfg.Reclaim(want, false)
+	}
+	return b.punchBehindWindow(backWindow)
+}
+
+// ReserveDisk admits n bytes that are about to be written. See Pool.reserveDisk.
+func (b *Buffer) ReserveDisk(n int64, force bool) (release func(), ok bool) {
+	return b.pool.reserveDisk(n, force)
+}
+
 // punchBehindWindow reclaims disk by punching every present range below
 // readHead-backWindow. Invoked by the owning Pool when it is over its
 // DiskLimit. Fires onEvict for each reclaimed range so the owner can update
@@ -859,9 +880,9 @@ func (b *Buffer) Close() error {
 // cache is pure write-order LRU. Pass 0 to clear (no disk punching). Cheap,
 // atomic, no lock.
 //
-// Driven from the streaming cursor: usenet's SegmentCache.MarkConsumed and
-// DFS's ReadAtContext both call this as playback advances, so eviction never
-// fights the data the reader is about to ask for.
+// Driven from the streaming cursor: DFS's ReadAtContext calls this as playback
+// advances, so eviction never fights the data the reader is about to ask for.
+// Usenet's SegmentCache pins segments instead and sets Config.Reclaim.
 //
 // Contract for backstop safety (DiskLimit > 0): publish a read head that
 // covers the offset you are about to read BEFORE issuing that read. The disk
@@ -875,10 +896,9 @@ func (b *Buffer) SetReadHead(off int64) {
 	if off < 0 {
 		off = 0
 	}
-	// Plain store, not monotonic: usenet feeds an already-monotonic consumed
-	// cursor, while DFS feeds its actual read position so a real seek-back
-	// pulls the frontier back and re-protects the region now being read,
-	// instead of letting the disk backstop punch right behind a seek.
+	// Plain store, not monotonic: DFS feeds its actual read position so a real
+	// seek-back pulls the frontier back and re-protects the region now being
+	// read, instead of letting the disk backstop punch right behind a seek.
 	b.readHead.Store(off)
 }
 

@@ -174,6 +174,8 @@ func (vf *File) getOrCreateStreamingReader() *reader.StreamingReader {
 		readerConfig.MaxConnections = vf.maxConcurrent
 		readerConfig.PrefetchAhead = reader.PrefetchAheadSegments(vf.prefetchSize, segments)
 		readerConfig.DiskPath = cfg.Usenet.DiskBufferPath
+		readerConfig.DiskBuffer = cfg.Usenet.DiskBuffer
+		readerConfig.ReadAhead = vf.prefetchSize
 		if vf.downloadTimeoutSet {
 			readerConfig.DownloadTimeout = vf.downloadTimeout
 		}
@@ -192,6 +194,8 @@ func (vf *File) getOrCreateStreamingReader() *reader.StreamingReader {
 				reader.WithPrefetchAhead(readerConfig.PrefetchAhead),
 				reader.WithDiskPath(readerConfig.DiskPath),
 				reader.WithDownloadTimeout(readerConfig.DownloadTimeout),
+				reader.WithDiskBuffer(readerConfig.DiskBuffer),
+				reader.WithReadAhead(readerConfig.ReadAhead),
 			)
 		} else {
 			r, err = reader.NewStreamingReader(
@@ -203,6 +207,8 @@ func (vf *File) getOrCreateStreamingReader() *reader.StreamingReader {
 				reader.WithPrefetchAhead(readerConfig.PrefetchAhead),
 				reader.WithDiskPath(readerConfig.DiskPath),
 				reader.WithDownloadTimeout(readerConfig.DownloadTimeout),
+				reader.WithDiskBuffer(readerConfig.DiskBuffer),
+				reader.WithReadAhead(readerConfig.ReadAhead),
 			)
 		}
 
@@ -277,6 +283,8 @@ func (vf *File) newReaderForRange(start, end int64) (io.ReadCloser, error) {
 	readerConfig.MaxConnections = vf.maxConcurrent
 	readerConfig.PrefetchAhead = reader.PrefetchAheadSegments(vf.prefetchSize, segments)
 	readerConfig.DiskPath = cfg.Usenet.DiskBufferPath
+	readerConfig.DiskBuffer = cfg.Usenet.DiskBuffer
+	readerConfig.ReadAhead = vf.prefetchSize
 	if vf.downloadTimeoutSet {
 		readerConfig.DownloadTimeout = vf.downloadTimeout
 	}
@@ -295,6 +303,8 @@ func (vf *File) newReaderForRange(start, end int64) (io.ReadCloser, error) {
 			reader.WithPrefetchAhead(readerConfig.PrefetchAhead),
 			reader.WithDiskPath(readerConfig.DiskPath),
 			reader.WithDownloadTimeout(readerConfig.DownloadTimeout),
+			reader.WithDiskBuffer(readerConfig.DiskBuffer),
+			reader.WithReadAhead(readerConfig.ReadAhead),
 		)
 	} else {
 		r, err = reader.NewStreamingReader(
@@ -306,6 +316,8 @@ func (vf *File) newReaderForRange(start, end int64) (io.ReadCloser, error) {
 			reader.WithPrefetchAhead(readerConfig.PrefetchAhead),
 			reader.WithDiskPath(readerConfig.DiskPath),
 			reader.WithDownloadTimeout(readerConfig.DownloadTimeout),
+			reader.WithDiskBuffer(readerConfig.DiskBuffer),
+			reader.WithReadAhead(readerConfig.ReadAhead),
 		)
 	}
 

@@ -96,10 +96,10 @@ func (c *Connection) copyBodyWithIdleDeadline(dst io.Writer, src io.Reader, idle
 			nw, ew := dst.Write(buf[:nr])
 			total += int64(nw)
 			if ew != nil {
-				return total, ew
+				return total, &writerError{ew}
 			}
 			if nw != nr {
-				return total, io.ErrShortWrite
+				return total, &writerError{io.ErrShortWrite}
 			}
 		}
 		if er != nil {

@@ -91,6 +91,10 @@ func NewStreamingReader(
 		opt(&config)
 	}
 
+	if !config.DiskBuffer {
+		config.window, config.PrefetchAhead = config.memoryWindow(segments)
+	}
+
 	ctx, cancel := context.WithCancel(ctx)
 	logger := zerolog.Nop() // Use logger from config if available
 
@@ -168,6 +172,12 @@ func (sr *StreamingReader) ReadAtContext(ctx context.Context, p []byte, off int6
 	}
 
 	sr.stats.Reads.Add(1)
+	from := off
+	if sr.encryption.Enabled {
+		// The block before the first one is its IV, and can be in another segment.
+		from = max(off/crypto.BlockSize-1, 0) * crypto.BlockSize
+	}
+	defer sr.cache.markReading(ctx, from, min(off+int64(len(p)), sr.totalSize)-from)()
 
 	if sr.encryption.Enabled {
 		return sr.readAtEncrypted(ctx, p, off)

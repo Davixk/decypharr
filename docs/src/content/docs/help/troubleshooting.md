@@ -335,17 +335,17 @@ docker stats decypharr
 
 ### High memory usage
 
-**Usenet streams use disk buffer**. Check:
+**Usenet streams are buffered in RAM**. Lower the limit for all streams together, or
+the window of each one:
 
 ```json
 {
   "usenet": {
-    "disk_buffer_path": "/cache/usenet"
+    "buffer_memory": "256MB",
+    "read_ahead": "8MB"
   }
 }
 ```
-
-Ensure sufficient disk space.
 
 For Rclone:
 

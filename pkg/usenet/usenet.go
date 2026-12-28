@@ -23,6 +23,7 @@ import (
 	"github.com/sirrobot01/decypharr/internal/utils"
 	"github.com/sirrobot01/decypharr/pkg/storage"
 	"github.com/sirrobot01/decypharr/pkg/usenet/fs"
+	"github.com/sirrobot01/decypharr/pkg/usenet/fs/reader"
 	"github.com/sirrobot01/decypharr/pkg/usenet/parser"
 	"github.com/sirrobot01/decypharr/pkg/usenet/types"
 )
@@ -451,7 +452,8 @@ func New() (*Usenet, error) {
 	u.logNZBArchiveSize()
 
 	// clean streams dir
-	u.initStreamsDir(cfg.Usenet.DiskBufferPath)
+	u.initStreamsDir(cfg.Usenet.DiskBufferPath, cfg.Usenet.DiskBuffer)
+	configureStreamBuffers(usenetConfig, _logger)
 
 	// Start background cleanup for idle sessions
 	go u.cleanupIdleFS()
@@ -459,7 +461,39 @@ func New() (*Usenet, error) {
 	return u, nil
 }
 
-func (u *Usenet) initStreamsDir(streamsDir string) {
+// configureStreamBuffers applies the buffer limits and logs the ones in force. A
+// disk limit that is not what the operator believes shows only once the disk is
+// full.
+func configureStreamBuffers(cfg config.Usenet, log zerolog.Logger) {
+	if _, err := cfg.BufferDiskLimitBytes(); err != nil && cfg.DiskBuffer {
+		log.Error().Err(err).Msg("Usenet stream buffers have NO common disk limit")
+	}
+	limits := reader.ConfigureBuffers(cfg)
+	size := func(n int64) string {
+		if n == 0 {
+			return "none"
+		}
+		return utils.FormatSize(n)
+	}
+	event := log.Info().
+		Bool("disk_buffer", cfg.DiskBuffer).
+		Str("memory_limit", size(limits.MemoryBudget))
+	if cfg.DiskBuffer {
+		event = event.Str("path", cfg.DiskBufferPath).Str("disk_limit", size(limits.DiskLimit))
+	}
+	event.Msg("Usenet stream buffers")
+}
+
+// initStreamsDir empties the folder of the disk tier. Without the tier it only
+// removes what an earlier run with it left there.
+func (u *Usenet) initStreamsDir(streamsDir string, enabled bool) {
+	if !enabled {
+		leftovers, _ := filepath.Glob(filepath.Join(streamsDir, "cache-*", "segments.bin"))
+		for _, file := range leftovers {
+			_ = os.RemoveAll(filepath.Dir(file))
+		}
+		return
+	}
 	if err := os.RemoveAll(streamsDir); err != nil && !os.IsNotExist(err) {
 		return
 	}

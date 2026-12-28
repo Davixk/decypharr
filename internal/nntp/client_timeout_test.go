@@ -269,9 +269,9 @@ func TestRaceForConnectionReturnsBeforeBlockedLoserHandshake(t *testing.T) {
 }
 
 // TestMidBodyWriteFailureDoesNotPoolPoisonedConnection reproduces the framing
-// corruption scenario: a cache-write failure mid-BODY is classified as a yEnc
-// decode error, which previously fell into ExecuteWithFailover's default
-// branch and POOLED the connection with unread body bytes still buffered. The
+// corruption scenario: a cache-write failure mid-BODY previously fell into
+// ExecuteWithFailover's default branch and POOLED the connection with unread
+// body bytes still buffered. The
 // next borrower would then read leftover article data instead of a status
 // line. The failing connection must be closed; the follow-up request must
 // arrive on a NEW connection and decode cleanly.
@@ -305,8 +305,8 @@ func TestMidBodyWriteFailureDoesNotPoolPoisonedConnection(t *testing.T) {
 		return streamErr
 	})
 	var nntpErr *Error
-	if !errors.As(err, &nntpErr) || nntpErr.Type != ErrorTypeYencDecode {
-		t.Fatalf("mid-body write failure classified as %v, want yEnc decode error", err)
+	if !errors.As(err, &nntpErr) || nntpErr.Type != ErrorTypeLocalWrite {
+		t.Fatalf("mid-body write failure classified as %v, want a local write error", err)
 	}
 	if got := len(pool.slots); got != 0 {
 		t.Fatalf("checked-out slots after mid-body failure = %d, want 0", got)
