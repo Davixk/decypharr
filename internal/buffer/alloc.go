@@ -33,6 +33,14 @@ func releaseBlock(p *[]byte) {
 	}
 }
 
+// Alloc returns zeroed memory outside the Go heap (where the platform has mmap),
+// for callers that keep large pieces of data for a short time. Free hands it back
+// to the system at once. Nothing may use the memory after that.
+func Alloc(size int) *[]byte { return mmapAlloc(size) }
+
+// Free releases memory from Alloc.
+func Free(p *[]byte) { munmapBlock(p) }
+
 // maxReuseBlocks caps how many freed blocks a blockAllocator keeps on hand
 // for reuse. The free list exists only to absorb steady-state churn —
 // where every eviction is immediately followed by a load of the next block

@@ -1,6 +1,8 @@
 package buffer
 
 import (
+	"cmp"
+	"slices"
 	"sync"
 	"sync/atomic"
 )
@@ -21,8 +23,11 @@ import (
 // Buffer's read head (keeping a BackWindow of recent history) until the total
 // is back under the limit. This is what bounds a cache directory even when a
 // single huge file is being streamed and never closed — the case whole-file
-// eviction can't handle. DiskLimit == 0 disables the disk backstop entirely
-// (usenet relies on its own playback-aware sliding window instead).
+// eviction can't handle. DiskLimit == 0 disables the disk backstop entirely.
+//
+// The worker only reacts to a breach. An owner that must stay under the limit,
+// because the filesystem ends there, reserves room before it writes: see
+// Buffer.ReserveDisk.
 type Pool struct {
 	name       string
 	memBudget  atomic.Int64 // RAM ceiling across Buffers; 0 = unlimited
@@ -32,11 +37,15 @@ type Pool struct {
 	memInUse  atomic.Int64 // sum of resident block RAM across Buffers
 	diskInUse atomic.Int64 // sum of on-disk present bytes across Buffers
 
+	reserveMu    sync.Mutex   // serializes admission, so two callers cannot take the same room
+	diskReserved atomic.Int64 // admitted by reserveDisk and not released yet
+
 	mu      sync.RWMutex
 	buffers map[*Buffer]struct{}
 
 	evictSig chan struct{}
 	stopCh   chan struct{}
+	worker   sync.Once
 	wg       sync.WaitGroup
 	closed   atomic.Bool
 
@@ -78,12 +87,6 @@ type PoolStats struct {
 // NewPool creates a Pool. If DiskLimit > 0 it starts a background worker that
 // reclaims disk by punching behind read heads when the limit is breached.
 func NewPool(cfg PoolConfig) *Pool {
-	if cfg.MemoryBudget < 0 {
-		cfg.MemoryBudget = 0
-	}
-	if cfg.DiskLimit < 0 {
-		cfg.DiskLimit = 0
-	}
 	if cfg.BackWindow < 0 {
 		cfg.BackWindow = 0
 	}
@@ -94,13 +97,22 @@ func NewPool(cfg PoolConfig) *Pool {
 		evictSig:   make(chan struct{}, 1),
 		stopCh:     make(chan struct{}),
 	}
-	p.memBudget.Store(cfg.MemoryBudget)
-	p.diskLimit.Store(cfg.DiskLimit)
-	if cfg.DiskLimit > 0 {
-		p.wg.Add(1)
-		go p.diskEvictLoop()
-	}
+	p.SetLimits(cfg.MemoryBudget, cfg.DiskLimit)
 	return p
+}
+
+// SetLimits replaces the RAM budget and the disk limit. 0 = unlimited. What is
+// already over a lowered limit goes away with the next writes. Not safe to call
+// concurrently with Close.
+func (p *Pool) SetLimits(memoryBudget, diskLimit int64) {
+	p.memBudget.Store(max(memoryBudget, 0))
+	p.diskLimit.Store(max(diskLimit, 0))
+	if diskLimit > 0 {
+		p.worker.Do(func() {
+			p.wg.Add(1)
+			go p.diskEvictLoop()
+		})
+	}
 }
 
 // NewBuffer creates a Buffer bound to this pool. Its RAM and disk usage count
@@ -146,10 +158,8 @@ func (p *Pool) Close() error {
 	if !p.closed.CompareAndSwap(false, true) {
 		return nil
 	}
-	if p.diskLimit.Load() > 0 {
-		close(p.stopCh)
-		p.wg.Wait()
-	}
+	close(p.stopCh)
+	p.wg.Wait()
 	p.mu.Lock()
 	bufs := make([]*Buffer, 0, len(p.buffers))
 	for b := range p.buffers {
@@ -243,7 +253,7 @@ func (p *Pool) reclaimDisk() {
 		}
 		var reclaimed int64
 		for _, b := range bufs {
-			reclaimed += b.punchBehindWindow(p.backWindow)
+			reclaimed += b.reclaimDisk(p.diskInUse.Load()-limit, p.backWindow)
 			if p.diskInUse.Load() <= limit {
 				return
 			}
@@ -254,5 +264,71 @@ func (p *Pool) reclaimDisk() {
 			// bounded overshoot and stop until the next signal.
 			return
 		}
+	}
+}
+
+// reserveDisk admits n bytes that are about to be written, so that the pool stays
+// under DiskLimit instead of being brought back under it. Whatever is over is
+// reclaimed first, through Config.Reclaim, from the Buffers with the most on disk.
+//
+// Without force it gives up when only data that readers are about to need is left.
+// With force it takes that too, and admits the bytes even if nothing is left to
+// take, because everything is being read or written right now: a reader waits for
+// them, and it may hold the very data another one would have to wait for.
+//
+// release returns the reservation once the bytes are written. Until then they can
+// count twice, which errs on the side of the limit.
+func (p *Pool) reserveDisk(n int64, force bool) (release func(), ok bool) {
+	limit := p.diskLimit.Load()
+	if limit <= 0 || n <= 0 {
+		return func() {}, true
+	}
+	p.reserveMu.Lock()
+	defer p.reserveMu.Unlock()
+
+	over := func() int64 { return p.diskInUse.Load() + p.diskReserved.Load() + n - limit }
+	if over() > 0 {
+		// Take some more than needed. Neighbouring ranges are then punched as one,
+		// and only whole pages of a punched range go back to the filesystem.
+		p.reclaimFor(over, limit/16, false)
+	}
+	if force && over() > 0 {
+		p.reclaimFor(over, 0, true)
+	}
+	if over() > 0 && !force {
+		return nil, false
+	}
+	p.diskReserved.Add(n)
+	return sync.OnceFunc(func() { p.diskReserved.Add(-n) }), true
+}
+
+// reclaimFor asks the Buffers for over()+extra bytes until over() is satisfied or
+// they have nothing left to give.
+func (p *Pool) reclaimFor(over func() int64, extra int64, active bool) {
+	type candidate struct {
+		b     *Buffer
+		bytes int64
+	}
+	p.mu.RLock()
+	bufs := make([]candidate, 0, len(p.buffers))
+	for b := range p.buffers {
+		if b.cfg.Reclaim != nil {
+			bufs = append(bufs, candidate{b, b.diskBytes.Load()})
+		}
+	}
+	p.mu.RUnlock()
+	slices.SortFunc(bufs, func(x, y candidate) int { return cmp.Compare(y.bytes, x.bytes) })
+
+	want := over() + extra
+	for _, c := range bufs {
+		if want <= 0 {
+			return
+		}
+		freed := c.b.cfg.Reclaim(want, active)
+		if freed > 0 {
+			p.statsPunches.Add(1)
+			p.statsReclaimed.Add(freed)
+		}
+		want -= freed
 	}
 }
