@@ -59,13 +59,26 @@ type Usenet struct {
 	// Availability check sampling
 	AvailabilitySamplePercent       int    `json:"availability_sample_percent,omitempty"`        // Percentage of segments to check during repair (1-100, default: 10)
 	ImportAvailabilitySamplePercent int    `json:"import_availability_sample_percent,omitempty"` // Percentage of segments to check when adding an NZB (1-100, default: 1)
-	DiskBufferPath                  string `json:"disk_buffer_path,omitempty"`                   // Path for disk buffer storage (empty = main_path/usenet/streams)
+	DiskBufferPath                  string `json:"disk_buffer_path,omitempty"`                   // Path for disk buffer storage (empty = main_path/usenet/streams). Only used with DiskBuffer
+
+	// DiskBuffer adds a disk tier under DiskBufferPath to the streaming buffers.
+	// By default they live in RAM only: a segment is kept from its download until
+	// it was read, and the read-ahead waits while its window is full. The disk tier
+	// saves downloads on a seek back, up to 256MB per file. It is for setups
+	// without a cache in front, such as rclone's VFS cache.
+	DiskBuffer bool `json:"disk_buffer,omitempty"`
 
 	// BufferMemory caps the total RAM the usenet streaming buffers hold across
 	// all open streams, e.g. "512MB". Per-stream buffers stay generous for
 	// smooth playback; this bounds the aggregate so many concurrent streams
 	// can't OOM. Empty = default (512MB); "0" disables the cap.
 	BufferMemory string `json:"buffer_memory,omitempty"`
+
+	// BufferDiskLimit caps what the streaming buffers of all open files together
+	// may occupy with DiskBuffer, e.g. "4GB". Meant for a filesystem of fixed
+	// size, such as a tmpfs, which must be larger than the limit. Empty or "0" =
+	// no common cap, only the 256MB of each open file.
+	BufferDiskLimit string `json:"buffer_disk_limit,omitempty"`
 
 	// ParseMemory caps the total RAM that parsing and processing NZBs may use
 	// for downloaded articles, across all concurrent imports. An import that
@@ -85,6 +98,22 @@ func (u Usenet) BufferMemoryBytes() int64 {
 		return 512 << 20
 	}
 	return n
+}
+
+// BufferDiskLimitBytes resolves the common disk cap of the streaming buffers.
+// 0 = no cap, also for a setting that cannot be read, which returns an error.
+func (u Usenet) BufferDiskLimitBytes() (int64, error) {
+	if u.BufferDiskLimit == "" {
+		return 0, nil
+	}
+	n, err := ParseSize(u.BufferDiskLimit)
+	if err != nil {
+		return 0, fmt.Errorf("invalid usenet.buffer_disk_limit %q: %w", u.BufferDiskLimit, err)
+	}
+	if n < 0 {
+		return 0, fmt.Errorf("invalid usenet.buffer_disk_limit %q: negative", u.BufferDiskLimit)
+	}
+	return n, nil
 }
 
 const (

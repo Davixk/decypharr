@@ -13,6 +13,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/sirrobot01/decypharr/internal/buffer"
 	"github.com/sirrobot01/decypharr/pkg/storage"
 )
 
@@ -122,6 +123,21 @@ type Config struct {
 
 	// RetryDelay is the delay between retry attempts (default: 1s).
 	RetryDelay time.Duration
+
+	// DiskBuffer adds the disk tier: up to MaxDisk per file under DiskPath, for
+	// what does not fit in RAM and for what was read already. Without it, segments
+	// live in RAM only, from their download until they were read.
+	DiskBuffer bool
+
+	// ReadAhead is the configured read-ahead in bytes. Without a disk tier it sets
+	// the size of the memory window, and with it PrefetchAhead (see memoryWindow).
+	// 0 derives the window from PrefetchAhead.
+	ReadAhead int64
+
+	// Overrides of the shared pools and of the window, for tests.
+	pool       *buffer.Pool
+	memoryPool *memoryPool
+	window     int64
 }
 
 // DefaultConfig returns a ReaderConfig with sensible defaults.
@@ -150,7 +166,7 @@ func PrefetchAheadSegments(readAheadBytes int64, segments []SegmentMeta) int {
 		// 4MB segments gives 16 connections; on a slow link that only matches
 		// playback and never builds a buffer.
 		minAhead = 32
-		maxAhead = 256 // matches the prefetch channel depth
+		maxAhead = prefetchQueueDepth
 	)
 	if readAheadBytes <= 0 {
 		return 0
@@ -198,6 +214,20 @@ func WithPrefetchAhead(n int) Option {
 func WithDownloadTimeout(d time.Duration) Option {
 	return func(c *Config) {
 		c.DownloadTimeout = d
+	}
+}
+
+// WithDiskBuffer adds the disk tier. See Config.DiskBuffer.
+func WithDiskBuffer(enabled bool) Option {
+	return func(c *Config) {
+		c.DiskBuffer = enabled
+	}
+}
+
+// WithReadAhead sets the read-ahead in bytes. See Config.ReadAhead.
+func WithReadAhead(bytes int64) Option {
+	return func(c *Config) {
+		c.ReadAhead = bytes
 	}
 }
 

@@ -223,6 +223,8 @@ func (f *FS) createNewReaderForVolume(vol *types.Volume) (PrefetchableReaderAt, 
 	readerConfig.MaxConnections = f.maxConcurrent
 	readerConfig.PrefetchAhead = reader.PrefetchAheadSegments(f.prefetchSize, segments)
 	readerConfig.DiskPath = cfg.Usenet.DiskBufferPath
+	readerConfig.DiskBuffer = cfg.Usenet.DiskBuffer
+	readerConfig.ReadAhead = f.prefetchSize
 	if f.downloadTimeoutSet {
 		readerConfig.DownloadTimeout = f.downloadTimeout
 	}
@@ -242,6 +244,8 @@ func (f *FS) createNewReaderForVolume(vol *types.Volume) (PrefetchableReaderAt, 
 			reader.WithPrefetchAhead(readerConfig.PrefetchAhead),
 			reader.WithDiskPath(readerConfig.DiskPath),
 			reader.WithDownloadTimeout(readerConfig.DownloadTimeout),
+			reader.WithDiskBuffer(readerConfig.DiskBuffer),
+			reader.WithReadAhead(readerConfig.ReadAhead),
 		)
 	} else {
 		streamReader, err = reader.NewStreamingReader(
@@ -253,6 +257,8 @@ func (f *FS) createNewReaderForVolume(vol *types.Volume) (PrefetchableReaderAt, 
 			reader.WithPrefetchAhead(readerConfig.PrefetchAhead),
 			reader.WithDiskPath(readerConfig.DiskPath),
 			reader.WithDownloadTimeout(readerConfig.DownloadTimeout),
+			reader.WithDiskBuffer(readerConfig.DiskBuffer),
+			reader.WithReadAhead(readerConfig.ReadAhead),
 		)
 	}
 
