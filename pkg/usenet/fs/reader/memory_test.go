@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/aes"
 	"crypto/cipher"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -87,6 +88,17 @@ func newTestStream(t *testing.T, reader *StreamingReader) *testStream {
 	return &testStream{t: t, reader: reader, ctx: ctx, end: cancel, buf: make([]byte, testSegment/2)}
 }
 
+// start begins to read. The segment has its room before the read-ahead starts. If the
+// read-ahead came first, it would be one more: see
+// TestReaderGetsItsSegmentDespiteAFullWindow.
+func (s *testStream) start() {
+	s.t.Helper()
+	if err := s.reader.fetcher.Fetch(s.ctx, 0); err != nil {
+		s.t.Fatal(err)
+	}
+	s.read(0, 1)
+}
+
 // read checks the bytes of [from, to).
 func (s *testStream) read(from, to int64, after ...func()) {
 	s.t.Helper()
@@ -148,8 +160,8 @@ func TestMemoryWindowHoldsTheReadAheadBack(t *testing.T) {
 	reader := f.openInMemory(t, pool)
 	stream := newTestStream(t, reader)
 
-	stream.read(0, 1)
-	eventually(t, "a full window", func() bool { return f.server.CompletedBodies.Load() == window })
+	stream.start()
+	eventually(t, "a full window", func() bool { return f.server.CompletedBodies.Load() >= window })
 	time.Sleep(3 * memoryRecheck)
 	if got := f.server.Bodies.Load(); got != window {
 		t.Fatalf("%d segments were downloaded for a reader that stands still, want %d", got, window)
@@ -166,6 +178,80 @@ func TestMemoryWindowHoldsTheReadAheadBack(t *testing.T) {
 	if got := pool.inUse(); got != 0 {
 		t.Errorf("a closed reader still holds %d bytes", got)
 	}
+}
+
+// The read-ahead can fill the window before the segment it runs ahead of has room.
+// The reader must still get that segment, and takes no more than its room on top.
+func TestReaderGetsItsSegmentDespiteAFullWindow(t *testing.T) {
+	const window = 10
+	f := newTestFile(t, 40, testSegment)
+	pool := newMemoryPool(0)
+	reader := f.openInMemory(t, pool)
+	stream := newTestStream(t, reader)
+
+	reader.cache.markReading(stream.ctx, 0, 1)()
+	reader.fetcher.QueuePrefetchRange(stream.ctx, 1, window)
+	eventually(t, "a full window", func() bool { return f.server.CompletedBodies.Load() >= window })
+	stream.read(0, 1)
+	time.Sleep(3 * memoryRecheck)
+	if got := f.server.Bodies.Load(); got != window+1 {
+		t.Fatalf("%d segments were downloaded, want %d", got, window+1)
+	}
+	wantAtMost(t, "memory", pool.inUse(), (window+1)*testSegment)
+}
+
+// A read-ahead can be held up between getting its room and its download. When a
+// reader has fetched, read and left the segment by then, nobody needs it again.
+func TestLateReadAheadDownloadsNothingTwice(t *testing.T) {
+	f := newTestFile(t, 10, testSegment)
+	pool := newMemoryPool(0)
+	// One connection means no read-ahead but the one below.
+	reader := f.open(t, WithMaxConnections(1), WithReadAhead(8*testSegment), withMemoryPool(pool))
+	stream := newTestStream(t, reader)
+	stream.readSegment(0)
+	release, ok := reader.cache.admitPrefetch(stream.ctx, 1)
+	if !ok {
+		t.Fatal("no room for the read-ahead")
+	}
+	stream.readSegment(1)
+	stream.readSegment(2)
+	if err := reader.fetcher.fetch(stream.ctx, 1, release); !errors.Is(err, errReadersMovedOn) {
+		t.Errorf("the late read-ahead ended with %v", err)
+	}
+	if got := f.server.Bodies.Load(); got != 3 {
+		t.Errorf("%d downloads for 3 segments", got)
+	}
+	wantAtMost(t, "memory", pool.inUse(), testSegment)
+	stream.read(0, f.size) // seeking back still works
+}
+
+// A reader can come back for a segment just when its read-ahead gives up. It must
+// neither fail nor wait out the delay before a retry.
+func TestReaderOutlivesAReadAheadThatGaveUp(t *testing.T) {
+	f := newTestFile(t, 4, testSegment)
+	reader := f.open(t, WithMaxConnections(1), withMemoryPool(newMemoryPool(0)), func(c *Config) { c.MaxRetries = 1 })
+	fetcher := reader.fetcher
+	promise := &fetchPromise{cancel: func() {}, done: make(chan struct{}), users: 1}
+	fetcher.inFlight[2] = promise
+
+	stream := newTestStream(t, reader)
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		if n, err := reader.ReadAtContext(stream.ctx, stream.buf, 2*testSegment); n != len(stream.buf) || err != nil {
+			t.Errorf("read = (%d, %v)", n, err)
+		}
+	})
+	eventually(t, "the reader to join", func() bool {
+		fetcher.inFlightMu.Lock()
+		defer fetcher.inFlightMu.Unlock()
+		return promise.users == 2
+	})
+	fetcher.inFlightMu.Lock()
+	promise.err, promise.finished = errReadersMovedOn, true
+	delete(fetcher.inFlight, 2)
+	close(promise.done)
+	fetcher.inFlightMu.Unlock()
+	wg.Wait()
 }
 
 func TestMemoryModeTouchesNoDisk(t *testing.T) {
@@ -210,7 +296,8 @@ func TestDistantStreamsDoNotEvictEachOther(t *testing.T) {
 	for i := range each {
 		head.readSegment(i)
 		tail.readSegment(40 + i)
-		wantAtMost(t, "memory of two streams", pool.inUse(), 2*ahead*testSegment)
+		// Each may hold the segment it waits for on top of its window.
+		wantAtMost(t, "memory of two streams", pool.inUse(), 2*(ahead+1)*testSegment)
 	}
 	if got, most := f.server.Bodies.Load(), int64(2*(each+ahead)); got > most {
 		t.Errorf("%d downloads, want at most %d: something was downloaded twice", got, most)
@@ -283,7 +370,7 @@ func TestIdleFileGivesItsMemoryUp(t *testing.T) {
 	pool := newMemoryPool((window + 2) * testSegment)
 	idleReader := idle.openInMemory(t, pool)
 	idleStream := newTestStream(t, idleReader)
-	idleStream.read(0, 1)
+	idleStream.start()
 	eventually(t, "a full window of the idle file", func() bool { return idle.server.CompletedBodies.Load() == window })
 
 	positions := &idleReader.cache.positions
@@ -294,7 +381,7 @@ func TestIdleFileGivesItsMemoryUp(t *testing.T) {
 	positions.mu.Unlock()
 
 	busyStream := newTestStream(t, busy.openInMemory(t, pool))
-	busyStream.read(0, 1)
+	busyStream.start()
 	eventually(t, "the memory of the idle file", func() bool {
 		return idleReader.cache.memory.inUse() <= 2*testSegment && busy.server.CompletedBodies.Load() == window
 	})

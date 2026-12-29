@@ -1,0 +1,119 @@
+package reader
+
+import (
+	"math/rand/v2"
+	"sync"
+	"testing"
+	"time"
+)
+
+var probe struct {
+	sync.Mutex
+	peak map[*memoryPool]int64
+}
+
+// probePeak is called under p.mu wherever the memory in use grows (see load.sh).
+func probePeak(p *memoryPool) {
+	probe.Lock()
+	defer probe.Unlock()
+	if probe.peak == nil {
+		probe.peak = map[*memoryPool]int64{}
+	}
+	probe.peak[p] = max(probe.peak[p], p.used)
+}
+
+func peakOf(p *memoryPool) int64 {
+	probe.Lock()
+	defer probe.Unlock()
+	defer delete(probe.peak, p)
+	return probe.peak[p]
+}
+
+func TestLoadOneStream(t *testing.T) {
+	f := newTestFile(t, 60, testSegment)
+	pool := newMemoryPool(0)
+	newTestStream(t, f.openInMemory(t, pool)).read(0, f.size)
+	peak := peakOf(pool)
+	t.Logf("PEAK one-stream window+%d segments", peak/testSegment-10)
+	if peak > 11*testSegment {
+		t.Errorf("OVER one-stream: %d segments", peak/testSegment)
+	}
+}
+
+// The bar, written down on 2026-12-29 at 17:15, before the first run:
+//   - peak: at most 2 segments per stream over the limit, because one read touches at
+//     most 2. A run four times as long has the same bar, so the use must not grow.
+//   - one stream alone: at most 1 over its window.
+//   - reads done, requests still open: at most the same 2 per stream.
+//   - requests ended: at or under the limit within 45 s.
+//   - readers closed: 0.
+func testLoadMany(t *testing.T, name string, steps int, near, anywhere float64, served bool) {
+	const files, streams, budget = 6, 2, 30
+	pool := newMemoryPool(budget * testSegment)
+	var wg sync.WaitGroup
+	var readers []*StreamingReader
+	var ends []func()
+	for range files {
+		f := newTestFile(t, 80, testSegment)
+		reader := f.openInMemory(t, pool)
+		readers = append(readers, reader)
+		for range streams {
+			stream := newTestStream(t, reader)
+			ends = append(ends, stream.end)
+			wg.Go(func() {
+				seg := rand.IntN(80)
+				for range steps {
+					switch x := rand.Float64(); {
+					case x < anywhere:
+						seg = rand.IntN(80)
+					case x < anywhere+near:
+						seg += rand.IntN(25) - 12
+					default:
+						seg++
+					}
+					seg = (seg + 80) % 80
+					n, err := reader.ReadAtContext(stream.ctx, stream.buf, int64(seg)*testSegment+int64(rand.IntN(testSegment/2)))
+					if err != nil || n == 0 {
+						t.Errorf("read: %d, %v", n, err)
+						return
+					}
+				}
+			})
+		}
+	}
+	wg.Wait()
+	peak := peakOf(pool)
+	t.Logf("PEAK %s budget%+d segments", name, peak/testSegment-budget)
+	if peak > (budget+files*streams*2)*testSegment {
+		t.Errorf("OVER %s: %d segments for a budget of %d and %d streams", name, peak/testSegment, budget, files*streams)
+	}
+	t.Logf("OPEN %s budget%+d segments", name, pool.inUse()/testSegment-budget)
+	if served {
+		for _, end := range ends {
+			end()
+		}
+		start := time.Now()
+		for pool.inUse() > budget*testSegment && time.Since(start) < 45*time.Second {
+			time.Sleep(10 * time.Millisecond)
+		}
+		under := time.Since(start).Round(time.Second)
+		if got := pool.inUse(); got > budget*testSegment {
+			t.Errorf("OVER %s: still %d segments 45 s after the last request", name, got/testSegment)
+		}
+		for pool.inUse() > 0 && time.Since(start) < 45*time.Second {
+			time.Sleep(10 * time.Millisecond)
+		}
+		t.Logf("SERVED %s under the limit after %s, %d segments left after %s", name, under, pool.inUse()/testSegment, time.Since(start).Round(time.Second))
+	}
+	for _, r := range readers {
+		_ = r.Close()
+	}
+	if got := pool.inUse(); got != 0 {
+		t.Errorf("LEAK %s: %d bytes after closing", name, got)
+	}
+}
+
+func TestLoadSequential(t *testing.T) { testLoadMany(t, "sequential", 150, 0, 0, false) }
+func TestLoadSeeks(t *testing.T)      { testLoadMany(t, "seeks", 150, 0.25, 0.1, false) }
+func TestLoadLong(t *testing.T)       { testLoadMany(t, "seeks-long", 600, 0.25, 0.1, false) }
+func TestServed(t *testing.T)         { testLoadMany(t, "served", 150, 0.25, 0.1, true) }

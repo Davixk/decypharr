@@ -1127,6 +1127,12 @@ func (sc *SegmentCache) admitPrefetch(ctx context.Context, segIdx int) (release 
 	}
 }
 
+// readAheadWanted reports whether a read-ahead that has its room should still start.
+// The disk tier keeps what was read, so there it always should.
+func (sc *SegmentCache) readAheadWanted(segIdx int) bool {
+	return sc.memory == nil || sc.positions.wants(segIdx)
+}
+
 func (sc *SegmentCache) segmentsOnDisk() []int {
 	var segments []int
 	for _, r := range sc.disk.Present(0, sc.totalSize) {

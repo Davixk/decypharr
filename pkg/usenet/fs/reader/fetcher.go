@@ -184,6 +184,7 @@ func (sf *SegmentFetcher) fetch(ctx context.Context, segIdx int, release func())
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	readAhead := release != nil
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -235,7 +236,11 @@ func (sf *SegmentFetcher) fetch(ctx context.Context, segIdx int, release func())
 			}
 			promise.users++
 			sf.inFlightMu.Unlock()
-			return sf.waitForFetch(ctx, promise)
+			err := sf.waitForFetch(ctx, promise)
+			if errors.Is(err, errReadersMovedOn) && !readAhead {
+				continue // one has come back for it: download it after all
+			}
+			return err
 		}
 
 		flightCtx, flightCancel := context.WithCancel(sf.ctx)
@@ -330,6 +335,14 @@ func (sf *SegmentFetcher) doFetch(ctx context.Context, segIdx int, admitted func
 			}
 			return sf.doFetch(ctx, segIdx, admitted)
 		}
+	}
+
+	// Since the read-ahead got its room, a reader may have fetched the segment
+	// itself, read it and let go of it. Nobody can do that from here on: the slot is
+	// ours, and a segment is only let go once no reader is at it any more.
+	if admitted != nil && !sf.cache.readAheadWanted(segIdx) {
+		sf.cache.ReleaseFetching(segIdx)
+		return errReadersMovedOn
 	}
 
 	// Start the attempt deadline before acquiring the local reader slot. This
@@ -624,6 +637,10 @@ func (sf *SegmentFetcher) prefetchOne(job *prefetchJob) {
 	err := sf.fetch(fetchCtx, segIdx, release)
 	cancel()
 
+	if errors.Is(err, errReadersMovedOn) {
+		sf.stats.PrefetchMisses.Add(1)
+		return
+	}
 	if err != nil && err != context.Canceled && err != context.DeadlineExceeded {
 		sf.logger.Debug().Err(err).Int("segment", segIdx).Msg("prefetch failed")
 	}
@@ -845,6 +862,9 @@ func (sf *SegmentFetcher) cancelAllPrefetch() {
 var (
 	ErrSegmentNotFound = &segmentError{msg: "segment not found"}
 	ErrCacheClosed     = &segmentError{msg: "cache closed"}
+
+	// errReadersMovedOn ends a read-ahead that no reader needs any more.
+	errReadersMovedOn = &segmentError{msg: "no reader needs the segment any more"}
 )
 
 type segmentError struct {
