@@ -1102,7 +1102,10 @@ func (m *Manager) SendToDebrid(ctx context.Context, importRequest *ImportRequest
 		m.pendingAdds.begin(providerName, debridTorrent.InfoHash)
 
 		dbt, err := db.SubmitMagnet(debridTorrent)
-		if err != nil {
+		// A refusal that certainly created nothing skips this. The lookup lists
+		// the whole account, which outlasts addSyncWindow: the arr was told the
+		// grab is accepted, saw it fail, and grabbed the same release again.
+		if err != nil && !customerror.IsAddNotCreated(err) {
 			// AMBIGUOUS OUTCOME. The provider may have created the transfer and
 			// lost the response on the way back — no retry required for that,
 			// one attempt is enough. Ask whether it has the hash we just sent
@@ -1112,7 +1115,7 @@ func (m *Manager) SendToDebrid(ctx context.Context, importRequest *ImportRequest
 			// submitted seconds ago, keyed by that exact hash. A transfer
 			// decypharr did not start can never match, because it was never
 			// written to the ledger.
-			if recovered := m.reconcileAmbiguousAdd(providerName, debridTorrent.InfoHash); recovered != "" {
+			if recovered := m.reconcileAmbiguousAdd(providerName, debridTorrent.InfoHash, err); recovered != "" {
 				m.pendingAdds.resolve(providerName, debridTorrent.InfoHash)
 				m.declines.clear(providerName, debridTorrent.InfoHash)
 				dbt = debridTorrent
@@ -1138,6 +1141,14 @@ func (m *Manager) SendToDebrid(ctx context.Context, importRequest *ImportRequest
 					Float64("rate_per_min", current).
 					Float64("budget_per_min", budget).
 					Msg("Provider signalled a rate limit; halving the add rate for this provider")
+			}
+			if customerror.IsAddNotCreated(err) {
+				held := m.heldLibraryCopy(db, providerName, newDebridAttempt(importRequest, downloadUncached), err)
+				if held != nil {
+					m.declines.clear(providerName, debridTorrent.InfoHash)
+					held.Arr = importRequest.Arr
+					return held, nil
+				}
 			}
 			cooldown := m.declines.record(providerName, debridTorrent.InfoHash,
 				classifyDecline(err), err, time.Now())

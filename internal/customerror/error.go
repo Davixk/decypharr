@@ -375,3 +375,22 @@ func IsProviderRefusal(err error) bool {
 	var refusal providerRefusal
 	return errors.As(err, &refusal)
 }
+
+// addNotCreated marks a failed add that certainly left nothing at the provider.
+type addNotCreated struct{ error }
+
+func (e addNotCreated) Unwrap() error { return e.error }
+
+// NewAddNotCreated marks err as a failed add that created no transfer: the
+// provider answered with a refusal, or the request was never sent. A timeout, a
+// lost connection or a 5xx must stay unmarked, because the provider may have
+// created the transfer anyway. The text and the wrapped types are unchanged.
+//
+// It says nothing about the content, and nothing about whether to try again.
+func NewAddNotCreated(err error) error { return addNotCreated{err} }
+
+// IsAddNotCreated reports whether err carries that mark.
+func IsAddNotCreated(err error) bool {
+	var mark addNotCreated
+	return errors.As(err, &mark)
+}

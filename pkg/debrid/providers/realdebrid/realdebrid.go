@@ -638,22 +638,22 @@ func (r *RealDebrid) addTorrent(t *types.Torrent) (*types.Torrent, error) {
 
 	resp, err := r.doPut("/torrents/addTorrent", t.Magnet.File, "application/x-bittorrent", &data)
 	if err != nil {
-		return nil, err
+		return nil, addFailure(nil, err)
 	}
 
 	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusCreated {
 		switch resp.StatusCode {
 		case 509:
-			return nil, customerror.TooManyActiveDownloadsError
+			return nil, addFailure(resp, customerror.TooManyActiveDownloadsError)
 		case http.StatusTooManyRequests:
 			// Belt and braces. The shared client retries 429 and types the
 			// give-up itself, so this branch is only reachable when retries are
 			// disabled or the policy changes — but an untyped 429 here would be
 			// answered with a 400 to the *arr, and that failure mode is too
 			// expensive to leave depending on a setting in another package.
-			return nil, customerror.RateLimitedError
+			return nil, addFailure(resp, customerror.RateLimitedError)
 		}
-		return nil, fmt.Errorf("unexpected status code: %d", resp.StatusCode)
+		return nil, addFailure(resp, fmt.Errorf("unexpected status code: %d", resp.StatusCode))
 	}
 
 	t.Id = data.Id
@@ -663,13 +663,31 @@ func (r *RealDebrid) addTorrent(t *types.Torrent) (*types.Torrent, error) {
 	return t, nil
 }
 
+// addFailure marks err as customerror.NewAddNotCreated when RealDebrid refused
+// the add or never got it. A repeated attempt stays unmarked: the first one may
+// have created the transfer before its answer was lost.
+func addFailure(resp *http.Response, err error) error {
+	if resp == nil {
+		if request.NotSent(err) {
+			return customerror.NewAddNotCreated(err)
+		}
+		return err
+	}
+	refused := resp.StatusCode == 509 ||
+		(resp.StatusCode >= 400 && resp.StatusCode < 500 && resp.StatusCode != http.StatusRequestTimeout)
+	if refused && !request.Retried(resp) {
+		return customerror.NewAddNotCreated(err)
+	}
+	return err
+}
+
 func (r *RealDebrid) addMagnet(t *types.Torrent) (*types.Torrent, error) {
 	var data AddMagnetSchema
 
 	formData := map[string]string{"magnet": t.Magnet.Link}
 	resp, err := r.doPostForm("/torrents/addMagnet", formData, &data)
 	if err != nil {
-		return nil, err
+		return nil, addFailure(nil, err)
 	}
 
 	switch resp.StatusCode {
@@ -680,15 +698,15 @@ func (r *RealDebrid) addMagnet(t *types.Torrent) (*types.Torrent, error) {
 		return t, nil
 
 	case 509:
-		return nil, customerror.TooManyActiveDownloadsError
+		return nil, addFailure(resp, customerror.TooManyActiveDownloadsError)
 
 	case http.StatusTooManyRequests:
 		// See addTorrent: the shared client normally types this before it gets
 		// here, and an untyped 429 costs the grab.
-		return nil, customerror.RateLimitedError
+		return nil, addFailure(resp, customerror.RateLimitedError)
 
 	default:
-		return nil, fmt.Errorf("realdebrid API error: Status: %d", resp.StatusCode)
+		return nil, addFailure(resp, fmt.Errorf("realdebrid API error: Status: %d", resp.StatusCode))
 	}
 }
 

@@ -163,6 +163,30 @@ func priorityOf(ctx context.Context) utils.Priority {
 	return utils.PriorityNormal
 }
 
+type retriedKey struct{}
+
+// Retried reports whether resp answers a repeated attempt. An earlier attempt
+// may then have reached the server, so the answer does not prove that a request
+// with side effects had none. Without that information it reports true.
+func Retried(resp *http.Response) bool {
+	if resp == nil || resp.Request == nil {
+		return true
+	}
+	retried, ok := resp.Request.Context().Value(retriedKey{}).(*atomic.Bool)
+	return !ok || retried.Load()
+}
+
+// notSentError marks a request that never left this process.
+type notSentError struct{ error }
+
+func (e notSentError) Unwrap() error { return e.error }
+
+// NotSent reports whether err means that not even a first attempt was sent.
+func NotSent(err error) bool {
+	var mark notSentError
+	return errors.As(err, &mark)
+}
+
 // awaitTurn blocks until this client may send one request to the provider. Every
 // attempt passes it, first tries and retries alike: an unmetered retry spends
 // the provider budget the limiter exists to protect.
@@ -282,8 +306,9 @@ func (c *Client) Do(req *http.Request) (*http.Response, error) {
 	c.headersMu.RUnlock()
 
 	if err := c.awaitTurn(req.Context(), req.URL.Host); err != nil {
-		return nil, err
+		return nil, notSentError{err}
 	}
+	req = req.WithContext(context.WithValue(req.Context(), retriedKey{}, new(atomic.Bool)))
 
 	// Convert to retryablehttp request
 	retryReq, err := retryablehttp.FromRequest(req)
@@ -432,6 +457,9 @@ func New(options ...ClientOption) *Client {
 	retryClient.Backoff = retryAfterBackoff
 
 	retryClient.PrepareRetry = func(req *http.Request) error {
+		if retried, ok := req.Context().Value(retriedKey{}).(*atomic.Bool); ok {
+			retried.Store(true)
+		}
 		return client.awaitTurn(req.Context(), req.URL.Host)
 	}
 
