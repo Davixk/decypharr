@@ -16,8 +16,11 @@ if [ "$1" = tests ]; then
 	go vet ./$P && result "vet: ok" || { result "vet: FAILED"; exit 1; }
 	go test -race -count=3 ./$P > "$O/race.log" 2>&1 && result "race, 3 rounds: ok" || { result "race: FAILED"; summary "$O/race.log"; rc=1; }
 	control nolimit memory.go 's/overWindow = m\.used \+ size - windows/overWindow = min(0, m.used+size-windows)/' '^TestMemoryWindowHolds'
-	control norecheck fetcher.go 's/if admitted != nil && !sf\.cache\.readAheadWanted\(segIdx\)/if false \&\& !sf.cache.readAheadWanted(segIdx)/' '^TestLateReadAhead'
-	control noretry fetcher.go 's/errors\.Is\(err, errReadersMovedOn\) && !readAhead/errors.Is(err, errReadersMovedOn) \&\& false \&\& !readAhead/' '^TestReaderOutlives'
+	control noroom fetcher.go 's/if admitted != nil && !sf\.cache\.roomUnused\(segIdx\)/if false \&\& !sf.cache.roomUnused(segIdx)/' '^TestLateReadAheadDownloadsNothingTwice'
+	control noroom2 fetcher.go 's/if admitted != nil && !sf\.cache\.roomUnused\(segIdx\)/if false \&\& !sf.cache.roomUnused(segIdx)/' '^TestLateReadAheadNeedsItsRoom'
+	control freebetween cache.go 's/if !w\.cache\.releasePartial \{/if !w.cache.releasePartial \&\& w.cache.memory == nil {/' '^TestRetryKeepsItsRoom'
+	control nodiscard fetcher.go 's/\t\tsf\.cache\.discardPartial\(segIdx\)\n//' '^TestFailedDownloadLeavesNoMemory'
+	control noretry fetcher.go 's/errors\.Is\(err, errReadAheadDropped\) && !readAhead/errors.Is(err, errReadAheadDropped) \&\& false \&\& !readAhead/' '^TestReaderOutlives'
 	control nooverdraft memory.go 's/\|\| nothingLeft \{/|| nothingLeft || true {/' '^TestPausedStream'
 	# The whole package again and again beside other packages, like the release run.
 	go test -c -o "$O/reader.test" ./$P; go test -c -o "$O/parser.test" ./pkg/usenet/parser; go test -c -o "$O/manager.test" ./pkg/manager
@@ -25,7 +28,7 @@ if [ "$1" = tests ]; then
 	(cd pkg/usenet/parser && while ((SECONDS < end)); do timeout 120 "$O/parser.test" > /dev/null 2>&1; done) &
 	(cd pkg/manager && while ((SECONDS < end)); do timeout 120 "$O/manager.test" > /dev/null 2>&1; done) &
 	for i in 1 2 3; do
-		(cd $P && n=0 && while ((SECONDS < end)); do timeout 300 "$O/reader.test" -test.run 'Memory|Reader|ReadAhead|Stream|Idle|Paused' 2>&1; echo "ROUND exit $?"; done > "$O/again.$i.log") &
+		(cd $P && n=0 && while ((SECONDS < end)); do timeout 300 "$O/reader.test" -test.run 'Memory|Reader|ReadAhead|Stream|Idle|Paused|Retry|Late' 2>&1; echo "ROUND exit $?"; done > "$O/again.$i.log") &
 	done
 	wait
 	cat "$O"/again.?.log > "$O/again.log"
@@ -39,9 +42,9 @@ else
 	go test -c -overlay "$O/load.json" -o "$O/load.test" ./$P && go test -c -race -overlay "$O/load.json" -o "$O/race.test" ./$P || { result "build: FAILED"; exit 1; }
 	cd $P || exit 1
 	go() { local n=$1; shift; timeout 900 "$@" -test.v > "$O/$n.log" 2>&1; echo $? > "$O/$n.exit"; }
-	go load1 "$O/load.test" -test.run '^TestLoad' -test.count 15 -test.cpu 1,2,4 &
-	go load2 "$O/load.test" -test.run '^TestLoad' -test.count 15 -test.cpu 1,2,4 &
-	go race "$O/race.test" -test.run '^TestLoad' -test.count 4 -test.cpu 1,2,4 &
+	go load1 "$O/load.test" -test.run '^TestLoad' -test.count 25 -test.cpu 1,2,4 &
+	go load2 "$O/load.test" -test.run '^TestLoad' -test.count 25 -test.cpu 1,2,4 &
+	go race "$O/race.test" -test.run '^TestLoad' -test.count 6 -test.cpu 1,2,4 &
 	go served "$O/load.test" -test.run '^TestServed' -test.count 3 -test.cpu 1,4 &
 	wait
 	for n in load1 load2 race served; do

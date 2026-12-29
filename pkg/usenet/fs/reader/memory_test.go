@@ -215,7 +215,7 @@ func TestLateReadAheadDownloadsNothingTwice(t *testing.T) {
 	}
 	stream.readSegment(1)
 	stream.readSegment(2)
-	if err := reader.fetcher.fetch(stream.ctx, 1, release); !errors.Is(err, errReadersMovedOn) {
+	if err := reader.fetcher.fetch(stream.ctx, 1, release); !errors.Is(err, errReadAheadDropped) {
 		t.Errorf("the late read-ahead ended with %v", err)
 	}
 	if got := f.server.Bodies.Load(); got != 3 {
@@ -223,6 +223,51 @@ func TestLateReadAheadDownloadsNothingTwice(t *testing.T) {
 	}
 	wantAtMost(t, "memory", pool.inUse(), testSegment)
 	stream.read(0, f.size) // seeking back still works
+}
+
+// The reader used the room of the read-ahead, and then the segment had to make room.
+// Another download would take memory that nobody granted.
+func TestLateReadAheadNeedsItsRoom(t *testing.T) {
+	f := newTestFile(t, 10, testSegment)
+	pool := newMemoryPool(0)
+	reader := f.open(t, WithMaxConnections(1), WithReadAhead(8*testSegment), withMemoryPool(pool))
+	stream := newTestStream(t, reader)
+	stream.read(0, 1)
+	release, ok := reader.cache.admitPrefetch(stream.ctx, 1)
+	if !ok {
+		t.Fatal("no room for the read-ahead")
+	}
+	stream.readSegment(1)
+	if reader.cache.reclaim([]int{1}, 1, true) == 0 {
+		t.Fatal("segment 1 did not make room")
+	}
+	before := pool.inUse()
+	if err := reader.fetcher.fetch(stream.ctx, 1, release); !errors.Is(err, errReadAheadDropped) {
+		t.Errorf("the late read-ahead ended with %v", err)
+	}
+	wantAtMost(t, "memory", pool.inUse(), before)
+}
+
+// Between two attempts the memory stays taken. Others could use it up otherwise, and
+// the second attempt would exceed the limit.
+func TestRetryKeepsItsRoom(t *testing.T) {
+	f := newTestFile(t, 2, testSegment)
+	pool := newMemoryPool(0)
+	cache := f.openInMemory(t, pool).cache
+	cache.MarkFetching(0)
+	defer cache.admit(t.Context(), 0)()
+	writer := cache.StreamWriter(0)
+	if _, err := writer.Write(make([]byte, 1000)); err != nil {
+		t.Fatal(err)
+	}
+	writer.Discard()
+	if got := pool.inUse(); got != testSegment {
+		t.Errorf("%d bytes in use between two attempts, want %d", got, testSegment)
+	}
+	cache.discardPartial(0)
+	if got := pool.inUse(); got != 0 {
+		t.Errorf("%d bytes in use after the last attempt", got)
+	}
 }
 
 // A reader can come back for a segment just when its read-ahead gives up. It must
@@ -247,7 +292,7 @@ func TestReaderOutlivesAReadAheadThatGaveUp(t *testing.T) {
 		return promise.users == 2
 	})
 	fetcher.inFlightMu.Lock()
-	promise.err, promise.finished = errReadersMovedOn, true
+	promise.err, promise.finished = errReadAheadDropped, true
 	delete(fetcher.inFlight, 2)
 	close(promise.done)
 	fetcher.inFlightMu.Unlock()

@@ -364,6 +364,14 @@ func (m *segmentMemory) admit(ctx context.Context, segIdx int, force bool) (rele
 	}
 }
 
+// hasRoomFor reports whether a segment has a reservation that is not used yet.
+func (m *segmentMemory) hasRoomFor(segIdx int) bool {
+	m.pool.mu.Lock()
+	defer m.pool.mu.Unlock()
+	_, ok := m.reserved[segIdx]
+	return ok
+}
+
 func (m *segmentMemory) reserveLocked(segIdx int, size int64) {
 	m.reserved[segIdx] = size
 	m.used += size

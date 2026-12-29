@@ -237,7 +237,7 @@ func (sf *SegmentFetcher) fetch(ctx context.Context, segIdx int, release func())
 			promise.users++
 			sf.inFlightMu.Unlock()
 			err := sf.waitForFetch(ctx, promise)
-			if errors.Is(err, errReadersMovedOn) && !readAhead {
+			if errors.Is(err, errReadAheadDropped) && !readAhead {
 				continue // one has come back for it: download it after all
 			}
 			return err
@@ -337,12 +337,12 @@ func (sf *SegmentFetcher) doFetch(ctx context.Context, segIdx int, admitted func
 		}
 	}
 
-	// Since the read-ahead got its room, a reader may have fetched the segment
-	// itself, read it and let go of it. Nobody can do that from here on: the slot is
-	// ours, and a segment is only let go once no reader is at it any more.
-	if admitted != nil && !sf.cache.readAheadWanted(segIdx) {
+	// Since the read-ahead got its room, a reader may have fetched the segment into
+	// it, and the segment is gone again. Most likely nobody needs it any more, and
+	// it has no room. This cannot happen from here on: the slot is ours.
+	if admitted != nil && !sf.cache.roomUnused(segIdx) {
 		sf.cache.ReleaseFetching(segIdx)
-		return errReadersMovedOn
+		return errReadAheadDropped
 	}
 
 	// Start the attempt deadline before acquiring the local reader slot. This
@@ -415,6 +415,7 @@ func (sf *SegmentFetcher) doFetch(ctx context.Context, segIdx int, admitted func
 	})
 
 	if err != nil {
+		sf.cache.discardPartial(segIdx)
 		sf.stats.DownloadErrors.Add(1)
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			sf.cache.ReleaseFetching(segIdx)
@@ -637,7 +638,7 @@ func (sf *SegmentFetcher) prefetchOne(job *prefetchJob) {
 	err := sf.fetch(fetchCtx, segIdx, release)
 	cancel()
 
-	if errors.Is(err, errReadersMovedOn) {
+	if errors.Is(err, errReadAheadDropped) {
 		sf.stats.PrefetchMisses.Add(1)
 		return
 	}
@@ -863,8 +864,8 @@ var (
 	ErrSegmentNotFound = &segmentError{msg: "segment not found"}
 	ErrCacheClosed     = &segmentError{msg: "cache closed"}
 
-	// errReadersMovedOn ends a read-ahead that no reader needs any more.
-	errReadersMovedOn = &segmentError{msg: "no reader needs the segment any more"}
+	// errReadAheadDropped ends a read-ahead that came too late.
+	errReadAheadDropped = &segmentError{msg: "the read-ahead came too late"}
 )
 
 type segmentError struct {
