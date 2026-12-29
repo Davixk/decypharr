@@ -4,6 +4,7 @@ import (
 	"context"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/sirrobot01/decypharr/pkg/mount/dfs/vfs/ranges"
@@ -214,67 +215,43 @@ func TestCacheItemReleaseStopsDownloadersOnZeroOpens(t *testing.T) {
 	}
 }
 
+// startTestWatchdog allows 160 ms without progress and looks every 20 ms. The tests run
+// in a synctest bubble: on a busy machine a real clock starves whoever reports progress.
+func startTestWatchdog(t *testing.T) (ctx context.Context, progress *atomic.Int64, timedOut *atomic.Bool) {
+	ctx, cancel := context.WithCancel(t.Context())
+	t.Cleanup(cancel)
+	progress, timedOut = new(atomic.Int64), new(atomic.Bool)
+	progress.Store(time.Now().UnixNano())
+	t.Cleanup(startNoProgressWatchdog(ctx, 160*time.Millisecond, 20*time.Millisecond, progress, cancel, timedOut))
+	return ctx, progress, timedOut
+}
+
 func TestNoProgressWatchdogCancelsStalledAttempt(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
-	var lastProgressNanos atomic.Int64
-	lastProgressNanos.Store(time.Now().Add(-300 * time.Millisecond).UnixNano())
-
-	var timedOut atomic.Bool
-	stop := startNoProgressWatchdog(
-		ctx,
-		120*time.Millisecond,
-		10*time.Millisecond,
-		&lastProgressNanos,
-		cancel,
-		&timedOut,
-	)
-	defer stop()
-
-	select {
-	case <-ctx.Done():
-	case <-time.After(500 * time.Millisecond):
-		t.Fatal("expected context cancellation from no-progress watchdog")
-	}
-
-	if !timedOut.Load() {
-		t.Fatal("expected watchdog timeout flag to be set")
-	}
+	synctest.Test(t, func(t *testing.T) {
+		ctx, _, timedOut := startTestWatchdog(t)
+		time.Sleep(100 * time.Millisecond)
+		synctest.Wait()
+		if ctx.Err() != nil {
+			t.Fatal("cancelled before the time without progress was up")
+		}
+		time.Sleep(100 * time.Millisecond)
+		synctest.Wait()
+		if ctx.Err() == nil || !timedOut.Load() {
+			t.Fatalf("a stalled attempt goes on: context %v, timed out %v", ctx.Err(), timedOut.Load())
+		}
+	})
 }
 
 func TestNoProgressWatchdogKeepsAliveWithProgress(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
-	var lastProgressNanos atomic.Int64
-	lastProgressNanos.Store(time.Now().UnixNano())
-
-	var timedOut atomic.Bool
-	stop := startNoProgressWatchdog(
-		ctx,
-		160*time.Millisecond,
-		20*time.Millisecond,
-		&lastProgressNanos,
-		cancel,
-		&timedOut,
-	)
-	defer stop()
-
-	deadline := time.Now().Add(300 * time.Millisecond)
-	ticker := time.NewTicker(30 * time.Millisecond)
-	defer ticker.Stop()
-
-	for time.Now().Before(deadline) {
-		select {
-		case <-ticker.C:
-			lastProgressNanos.Store(time.Now().UnixNano())
-		case <-ctx.Done():
-			t.Fatal("unexpected watchdog cancellation while progress was advancing")
+	synctest.Test(t, func(t *testing.T) {
+		ctx, progress, timedOut := startTestWatchdog(t)
+		for range 20 {
+			time.Sleep(100 * time.Millisecond)
+			progress.Store(time.Now().UnixNano())
 		}
-	}
-
-	if timedOut.Load() {
-		t.Fatal("watchdog timed out despite ongoing progress")
-	}
+		synctest.Wait()
+		if ctx.Err() != nil || timedOut.Load() {
+			t.Fatalf("cancelled an attempt that makes progress: context %v, timed out %v", ctx.Err(), timedOut.Load())
+		}
+	})
 }
