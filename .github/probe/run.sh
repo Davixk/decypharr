@@ -12,6 +12,14 @@ control() { # name file perl-expression test
 	elif [ $e = 0 ]; then result "control $1: PASSED, so its test proves nothing"; rc=1
 	else result "control $1: fails as it should"; summary "$O/$1.log"; fi
 }
+if [ "$1" = all ]; then
+	go vet ./... > "$O/vet.log" 2>&1 && result "vet, everything: ok" || { result "vet, everything: FAILED"; tail -5 "$O/vet.log"; rc=1; }
+	for i in 1 2 3; do
+		go test -count=1 ./... > "$O/all.log" 2>&1 && result "all tests, round $i: ok, $(grep -c '^ok' "$O/all.log") packages" || { result "all tests, round $i: FAILED"; summary "$O/all.log"; rc=1; }
+	done
+	go test -race -count=1 ./pkg/usenet/... ./internal/nntp/... > "$O/race.log" 2>&1 && result "race, usenet and nntp: ok" || { result "race, usenet and nntp: FAILED"; summary "$O/race.log"; rc=1; }
+	exit $rc
+fi
 if [ "$1" = tests ]; then
 	go vet ./$P && result "vet: ok" || { result "vet: FAILED"; exit 1; }
 	go test -race -count=3 ./$P > "$O/race.log" 2>&1 && result "race, 3 rounds: ok" || { result "race: FAILED"; summary "$O/race.log"; rc=1; }
