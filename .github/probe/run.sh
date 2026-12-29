@@ -52,6 +52,8 @@ else
 		[ "$(cat "$O/$n.exit")" = 0 ] || rc=1
 	done
 	grep -ahoE '(PEAK|OPEN|SERVED) .*' "$O"/*.log | sort | uniq -c | sed 's/^/RESULT /'
+	grep -ahE '^STUCK(INFO)? ' "$O"/*.log | sed 's/^/RESULT /'
+	sed -n '/^STUCKSTACKS/,/^STUCKEND/p' "$O"/*.log
 	grep -ahE 'OVER|LEAK|DATA RACE|read: |^panic|wrong bytes' "$O"/*.log | sort | uniq -c | sort -rn | head -20 | sed 's/^/RESULT MISS /'
 fi
 exit $rc

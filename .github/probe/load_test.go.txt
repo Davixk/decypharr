@@ -1,7 +1,9 @@
 package reader
 
 import (
+	"fmt"
 	"math/rand/v2"
+	"runtime"
 	"sync"
 	"testing"
 	"time"
@@ -40,6 +42,22 @@ func TestLoadOneStream(t *testing.T) {
 	}
 }
 
+var dumped sync.Once
+
+func dumpStuck(t *testing.T, name string, r *StreamingReader, seg int) {
+	fmt.Printf("STUCK %s: a read of segment %d takes 10 s, state %d, pins %d\n", name, seg, r.cache.GetState(seg), r.cache.pinCounts[seg].Load())
+	dumped.Do(func() {
+		r.fetcher.inFlightMu.Lock()
+		for idx, p := range r.fetcher.inFlight {
+			fmt.Printf("STUCKINFO in flight: segment %d, users %d, finished %v, state %d\n", idx, p.users, p.finished, r.cache.GetState(idx))
+		}
+		r.fetcher.inFlightMu.Unlock()
+		fmt.Printf("STUCKINFO positions: %+v, semaphore %d\n", r.cache.positions.snapshot(), len(r.fetcher.semaphore))
+		buf := make([]byte, 4<<20)
+		fmt.Printf("STUCKSTACKS\n%s\nSTUCKEND\n", buf[:runtime.Stack(buf, true)])
+	})
+}
+
 // The bar, written down on 2026-12-29 at 17:15, before the first run:
 //   - peak: at most 2 segments per stream over the limit, because one read touches at
 //     most 2. A run four times as long has the same bar, so the use must not grow.
@@ -72,7 +90,9 @@ func testLoadMany(t *testing.T, name string, steps int, near, anywhere float64, 
 						seg++
 					}
 					seg = (seg + 80) % 80
+					watchdog := time.AfterFunc(10*time.Second, func() { dumpStuck(t, name, reader, seg) })
 					n, err := reader.ReadAtContext(stream.ctx, stream.buf, int64(seg)*testSegment+int64(rand.IntN(testSegment/2)))
+					watchdog.Stop()
 					if err != nil || n == 0 {
 						t.Errorf("read: %d, %v", n, err)
 						return
