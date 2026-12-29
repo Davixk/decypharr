@@ -299,6 +299,53 @@ func TestReaderOutlivesAReadAheadThatGaveUp(t *testing.T) {
 	wg.Wait()
 }
 
+// A download can end well and its segment still be gone: it had to make room at once.
+// Whoever waited for that download then waited for a segment nobody was fetching.
+func TestJoinedDownloadWhoseSegmentIsGone(t *testing.T) {
+	f := newTestFile(t, 4, testSegment)
+	reader := f.open(t, WithMaxConnections(1), withMemoryPool(newMemoryPool(0)))
+	fetcher := reader.fetcher
+	promise := &fetchPromise{cancel: func() {}, done: make(chan struct{}), users: 1}
+	fetcher.inFlight[2] = promise
+
+	reader.cache.PinRange(2, 2)
+	defer reader.cache.UnpinRange(2, 2)
+	fetched := make(chan error, 1)
+	go func() { fetched <- fetcher.Fetch(t.Context(), 2) }()
+	eventually(t, "the reader to join", func() bool {
+		fetcher.inFlightMu.Lock()
+		defer fetcher.inFlightMu.Unlock()
+		return promise.users == 2
+	})
+	fetcher.inFlightMu.Lock()
+	promise.finished = true
+	delete(fetcher.inFlight, 2)
+	close(promise.done)
+	fetcher.inFlightMu.Unlock()
+	if err := <-fetched; err != nil {
+		t.Fatal(err)
+	}
+	if state := reader.cache.GetState(2); state != StateOnDisk {
+		t.Errorf("the fetch succeeded, but the segment is in state %d", state)
+	}
+}
+
+// Between the fetch and the copy, another reader can give a segment up whose bytes it
+// could not read.
+func TestReadFetchesASegmentThatWasGivenUp(t *testing.T) {
+	f := newTestFile(t, 4, testSegment)
+	reader := f.open(t, WithMaxConnections(1), withMemoryPool(newMemoryPool(0)))
+	reader.cache.PinRange(2, 2)
+	defer reader.cache.UnpinRange(2, 2)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	buf := make([]byte, 1000)
+	n, err := reader.readFromCache(ctx, buf, 2*testSegment, 2, 2)
+	if n != len(buf) || err != nil || !bytes.Equal(buf, nntpd.Pattern(2*testSegment, n)) {
+		t.Fatalf("read = (%d, %v)", n, err)
+	}
+}
+
 func TestMemoryModeTouchesNoDisk(t *testing.T) {
 	f := newTestFile(t, 20, testSegment)
 	folder := filepath.Join(t.TempDir(), "streams")

@@ -20,7 +20,9 @@ if [ "$1" = tests ]; then
 	control noroom2 fetcher.go 's/if admitted != nil && !sf\.cache\.roomUnused\(segIdx\)/if false \&\& !sf.cache.roomUnused(segIdx)/' '^TestLateReadAheadNeedsItsRoom'
 	control freebetween cache.go 's/if !w\.cache\.releasePartial \{/if !w.cache.releasePartial \&\& w.cache.memory == nil {/' '^TestRetryKeepsItsRoom'
 	control nodiscard fetcher.go 's/\t\tsf\.cache\.discardPartial\(segIdx\)\n//' '^TestFailedDownloadLeavesNoMemory'
-	control noretry fetcher.go 's/errors\.Is\(err, errReadAheadDropped\) && !readAhead/errors.Is(err, errReadAheadDropped) \&\& false \&\& !readAhead/' '^TestReaderOutlives'
+	control noretry fetcher.go 's/if errors\.Is\(err, errReadAheadDropped\) \|\| err == nil/if err == nil/' '^TestReaderOutlives'
+	control nojoincheck fetcher.go 's/ \|\| err == nil && sf\.cache\.GetState\(segIdx\) != StateOnDisk \{/ {/' '^TestJoinedDownload'
+	control onlywait reader.go 's/sr\.fetcher\.EnsureSegments\(ctx, segIdx, segIdx\)/sr.cache.WaitForSegment(ctx, segIdx)/' '^TestReadFetchesASegment'
 	control nooverdraft memory.go 's/\|\| nothingLeft \{/|| nothingLeft || true {/' '^TestPausedStream'
 	# The whole package again and again beside other packages, like the release run.
 	go test -c -o "$O/reader.test" ./$P; go test -c -o "$O/parser.test" ./pkg/usenet/parser; go test -c -o "$O/manager.test" ./pkg/manager
@@ -28,7 +30,7 @@ if [ "$1" = tests ]; then
 	(cd pkg/usenet/parser && while ((SECONDS < end)); do timeout 120 "$O/parser.test" > /dev/null 2>&1; done) &
 	(cd pkg/manager && while ((SECONDS < end)); do timeout 120 "$O/manager.test" > /dev/null 2>&1; done) &
 	for i in 1 2 3; do
-		(cd $P && n=0 && while ((SECONDS < end)); do timeout 300 "$O/reader.test" -test.run 'Memory|Reader|ReadAhead|Stream|Idle|Paused|Retry|Late' 2>&1; echo "ROUND exit $?"; done > "$O/again.$i.log") &
+		(cd $P && n=0 && while ((SECONDS < end)); do timeout 300 "$O/reader.test" -test.run 'Memory|Reader|ReadAhead|Stream|Idle|Paused|Retry|Late|Joined|GivenUp' 2>&1; echo "ROUND exit $?"; done > "$O/again.$i.log") &
 	done
 	wait
 	cat "$O"/again.?.log > "$O/again.log"
