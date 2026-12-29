@@ -54,6 +54,7 @@ type fakeDebridClient struct {
 	recorder        *fallbackCallRecorder
 	submitFn        func(*debridTypes.Torrent) (*debridTypes.Torrent, error)
 	checkFn         func(*debridTypes.Torrent) (*debridTypes.Torrent, error)
+	updateFn        func(*debridTypes.Torrent) error
 	deleteFn        func(string) error
 	slotsFn         func() (int, error)
 	allTorrentsFn   func() ([]*debridTypes.Torrent, error)
@@ -124,7 +125,12 @@ func (f *fakeDebridClient) SupportsCheck() bool    { return true }
 func (f *fakeDebridClient) GetDownloadLink(context.Context, string, *debridTypes.File) (debridTypes.DownloadLink, error) {
 	return debridTypes.DownloadLink{}, f.linkErr
 }
-func (f *fakeDebridClient) UpdateTorrent(*debridTypes.Torrent) error        { return nil }
+func (f *fakeDebridClient) UpdateTorrent(torrent *debridTypes.Torrent) error {
+	if f.updateFn != nil {
+		return f.updateFn(torrent)
+	}
+	return nil
+}
 func (f *fakeDebridClient) GetTorrent(string) (*debridTypes.Torrent, error) { return nil, nil }
 func (f *fakeDebridClient) GetTorrents() ([]*debridTypes.Torrent, error)    { return nil, nil }
 

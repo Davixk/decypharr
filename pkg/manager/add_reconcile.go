@@ -303,7 +303,7 @@ func (r *reconcileListing) lookup(name string, client debrid.Client, infoHash st
 // not ask — the two are deliberately collapsed for the CALLER's purposes,
 // because both mean "no ID to recover here"; they are distinguished in the log
 // so an unreachable provider is not mistaken for a clean failure.
-func (m *Manager) reconcileAmbiguousAdd(providerName, infoHash string) string {
+func (m *Manager) reconcileAmbiguousAdd(providerName, infoHash string, submitErr error) string {
 	if infoHash == "" {
 		return ""
 	}
@@ -323,6 +323,7 @@ func (m *Manager) reconcileAmbiguousAdd(providerName, infoHash string) string {
 		m.logger.Warn().
 			Str("provider", providerName).
 			Str("infohash", infoHash).
+			AnErr("submit_error", submitErr).
 			Msg("Add outcome is ambiguous and the provider could not be listed to settle it. If the add " +
 				"actually landed, that transfer is now untracked — the provider stall prune will reap it.")
 		return ""
@@ -369,7 +370,48 @@ func (m *Manager) reconcileAmbiguousAdd(providerName, infoHash string) string {
 		Str("infohash", infoHash).
 		Str("recovered_id", keep.id).
 		Int("matches", len(matches)).
+		AnErr("submit_error", submitErr).
 		Msg("Add reported failure but the provider HAS the transfer — the response was lost, not the request. " +
 			"Recovered its id instead of leaving it untracked.")
 	return keep.id
+}
+
+// heldLibraryCopy returns the finished copy of a refused release that the
+// library already has on this provider, or nil. RealDebrid can refuse to add a
+// torrent (451) that the account holds and still serves.
+//
+// The library sync keeps every finished torrent of the account in storage, so
+// this costs one status request where a listing costs one per 1,000 torrents.
+//
+// The copy belongs to the library. Nothing here may delete it, whatever the
+// status check says.
+func (m *Manager) heldLibraryCopy(client debrid.Client, providerName string, attempt *debridTypes.Torrent, submitErr error) *debridTypes.Torrent {
+	if m.storage == nil {
+		return nil
+	}
+	infoHash := strings.ToLower(attempt.InfoHash)
+	entry, err := m.storage.Get(infoHash)
+	if err != nil || entry == nil || entry.Bad {
+		return nil
+	}
+	placement := entry.Providers[providerName]
+	if placement == nil || placement.ID == "" || placement.RemovedAt != nil {
+		return nil
+	}
+	attempt.Id = placement.ID
+	attempt.Debrid = providerName
+	// Not CheckStatus: it waits before it asks, and the arr is waiting too.
+	err = client.UpdateTorrent(attempt)
+	usable := err == nil && attempt.Status == debridTypes.TorrentStatusDownloaded && len(attempt.Files) > 0
+	event := m.logger.Info().
+		Str("provider", providerName).
+		Str("infohash", infoHash).
+		Str("id", placement.ID).
+		AnErr("submit_error", submitErr)
+	if !usable {
+		event.AnErr("status_error", err).Msg("Provider refused the add, and the copy in the library is not usable")
+		return nil
+	}
+	event.Msg("Provider refused the add, but the library already has a finished copy there; using that one")
+	return attempt
 }
