@@ -184,6 +184,7 @@ func (sf *SegmentFetcher) fetch(ctx context.Context, segIdx int, release func())
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	readAhead := release != nil
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -235,7 +236,16 @@ func (sf *SegmentFetcher) fetch(ctx context.Context, segIdx int, release func())
 			}
 			promise.users++
 			sf.inFlightMu.Unlock()
-			return sf.waitForFetch(ctx, promise)
+			err := sf.waitForFetch(ctx, promise)
+			if readAhead {
+				return err
+			}
+			// This caller needs the segment. The read-ahead it joined may have given
+			// up, or the segment had to make room again before the download was over.
+			if errors.Is(err, errReadAheadDropped) || err == nil && sf.cache.GetState(segIdx) != StateOnDisk {
+				continue
+			}
+			return err
 		}
 
 		flightCtx, flightCancel := context.WithCancel(sf.ctx)
@@ -310,7 +320,7 @@ func (sf *SegmentFetcher) doFetch(ctx context.Context, segIdx int, admitted func
 	}
 
 	// Try to mark as fetching (atomic transition Empty -> Fetching)
-	if !sf.cache.MarkFetching(segIdx) {
+	for !sf.cache.MarkFetching(segIdx) {
 		// Someone else is fetching or it's already cached
 		state := sf.cache.GetState(segIdx)
 		switch state {
@@ -328,8 +338,16 @@ func (sf *SegmentFetcher) doFetch(ctx context.Context, segIdx int, admitted func
 			if err := sf.cache.WaitForEvictionRelease(ctx, segIdx); err != nil {
 				return err
 			}
-			return sf.doFetch(ctx, segIdx, admitted)
 		}
+		// Empty by now: claim the slot after all.
+	}
+
+	// Since the read-ahead got its room, a reader may have fetched the segment into
+	// it, and the segment is gone again. Most likely nobody needs it any more, and
+	// it has no room. This cannot happen from here on: the slot is ours.
+	if admitted != nil && !sf.cache.roomUnused(segIdx) {
+		sf.cache.ReleaseFetching(segIdx)
+		return errReadAheadDropped
 	}
 
 	// Start the attempt deadline before acquiring the local reader slot. This
@@ -402,6 +420,7 @@ func (sf *SegmentFetcher) doFetch(ctx context.Context, segIdx int, admitted func
 	})
 
 	if err != nil {
+		sf.cache.discardPartial(segIdx)
 		sf.stats.DownloadErrors.Add(1)
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			sf.cache.ReleaseFetching(segIdx)
@@ -624,6 +643,10 @@ func (sf *SegmentFetcher) prefetchOne(job *prefetchJob) {
 	err := sf.fetch(fetchCtx, segIdx, release)
 	cancel()
 
+	if errors.Is(err, errReadAheadDropped) {
+		sf.stats.PrefetchMisses.Add(1)
+		return
+	}
 	if err != nil && err != context.Canceled && err != context.DeadlineExceeded {
 		sf.logger.Debug().Err(err).Int("segment", segIdx).Msg("prefetch failed")
 	}
@@ -845,6 +868,9 @@ func (sf *SegmentFetcher) cancelAllPrefetch() {
 var (
 	ErrSegmentNotFound = &segmentError{msg: "segment not found"}
 	ErrCacheClosed     = &segmentError{msg: "cache closed"}
+
+	// errReadAheadDropped ends a read-ahead that came too late.
+	errReadAheadDropped = &segmentError{msg: "the read-ahead came too late"}
 )
 
 type segmentError struct {

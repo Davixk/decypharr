@@ -2,6 +2,8 @@ package reader
 
 import (
 	"context"
+	"maps"
+	"slices"
 	"sync"
 	"time"
 
@@ -81,12 +83,7 @@ func (p *memoryPool) notifyLocked() {
 // reclaim takes about want bytes for a file that needs them: first what no stream
 // is heading for, then the windows of files nobody is reading at the moment.
 func (p *memoryPool) reclaim(want int64, except *segmentMemory) (freed int64) {
-	p.mu.Lock()
-	members := make([]*segmentMemory, 0, len(p.members))
-	for m := range p.members {
-		members = append(members, m)
-	}
-	p.mu.Unlock()
+	members := p.files()
 	for _, m := range members {
 		if freed < want {
 			freed += m.cache.reclaim(m.held(), want-freed, false)
@@ -98,6 +95,31 @@ func (p *memoryPool) reclaim(want int64, except *segmentMemory) (freed int64) {
 		}
 	}
 	return freed
+}
+
+// reclaimAhead takes about want bytes of what streams have in memory for later.
+func (p *memoryPool) reclaimAhead(want int64) (freed int64) {
+	for _, m := range p.files() {
+		if freed < want {
+			freed += m.cache.reclaim(m.held(), want-freed, true)
+		}
+	}
+	return freed
+}
+
+func (p *memoryPool) files() []*segmentMemory {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return slices.Collect(maps.Keys(p.members))
+}
+
+// overdraft is how far segments that readers wait for may exceed the budget: two for
+// each stream, because a small read touches at most two.
+func (p *memoryPool) overdraft(segBytes int64) (bytes int64) {
+	for _, m := range p.files() {
+		bytes += int64(m.cache.positions.count()) * 2 * segBytes
+	}
+	return bytes
 }
 
 // segmentMemory stores the segments of one file in RAM, and nowhere else. Every
@@ -273,9 +295,13 @@ func (m *segmentMemory) Close() error {
 // has moved on.
 //
 // A segment a reader waits for (force) takes what it needs. It could otherwise wait
-// for memory that is only freed once that same read is done.
+// for memory that is only freed once that same read is done. But such segments stay
+// when another stream of the file is going to need them, for example a paused one.
+// So that they don't add up, the budget has a fixed overdraft, and beyond it the
+// read-ahead of any stream has to go.
 func (m *segmentMemory) admit(ctx context.Context, segIdx int, force bool) (release func(), ok bool) {
 	size := m.slotSize(segIdx)
+	nothingLeft := false
 	for {
 		if !force && !m.cache.positions.wants(segIdx) {
 			return nil, false
@@ -313,12 +339,19 @@ func (m *segmentMemory) admit(ctx context.Context, segIdx int, force bool) (rele
 		case freed > 0:
 			continue
 		case force:
+			overdraft := m.pool.overdraft(size)
 			m.pool.mu.Lock()
-			if _, pending := m.reserved[segIdx]; !pending {
-				m.reserveLocked(segIdx, size)
+			excess := m.pool.used + size - m.pool.budget - overdraft
+			if m.pool.budget == 0 || excess <= 0 || nothingLeft {
+				if _, pending := m.reserved[segIdx]; !pending {
+					m.reserveLocked(segIdx, size)
+				}
+				m.pool.mu.Unlock()
+				return m.releaser(segIdx), true
 			}
 			m.pool.mu.Unlock()
-			return m.releaser(segIdx), true
+			nothingLeft = m.pool.reclaimAhead(excess) == 0
+			continue
 		case m.cache.positions.count() == 0:
 			return nil, false // nobody is reading, so nobody would make room
 		}
@@ -329,6 +362,14 @@ func (m *segmentMemory) admit(ctx context.Context, segIdx int, force bool) (rele
 			return nil, false
 		}
 	}
+}
+
+// hasRoomFor reports whether a segment has a reservation that is not used yet.
+func (m *segmentMemory) hasRoomFor(segIdx int) bool {
+	m.pool.mu.Lock()
+	defer m.pool.mu.Unlock()
+	_, ok := m.reserved[segIdx]
+	return ok
 }
 
 func (m *segmentMemory) reserveLocked(segIdx int, size int64) {

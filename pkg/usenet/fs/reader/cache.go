@@ -70,8 +70,8 @@ type SegmentCache struct {
 	disk     *buffer.Buffer // buf, with the disk tier
 	memory   *segmentMemory // buf, without it
 	diskPath string         // remembered for RemoveAll on Close
-	// releasePartial: a failed download gives its bytes back at once. Otherwise
-	// they stay until the slot is written again.
+	// releasePartial, for the disk tier: a failed attempt gives its bytes back at
+	// once. Otherwise they stay until the slot is written again.
 	releasePartial bool
 
 	// Hard-disk budget. The sliding-window sweeper does the routine eviction
@@ -194,7 +194,6 @@ func NewSegmentCache(
 		}
 		sc.memory = newSegmentMemory(pool, sc, window)
 		sc.buf = sc.memory
-		sc.releasePartial = true
 		sc.sweepWg.Add(1)
 		go sc.sweepLoop()
 		return sc, nil
@@ -533,6 +532,7 @@ func (w *bufferStreamWriter) Write(p []byte) (int, error) {
 // gets overwritten in place on the next attempt. But the bytes of a segment that
 // never gets there belong to no segment, so nothing would evict them. Where that
 // matters they are released here, while the slot is still Fetching and thus ours.
+// In memory the next attempt keeps the room, and discardPartial ends it.
 func (w *bufferStreamWriter) Discard() {
 	if !w.cache.releasePartial {
 		return
@@ -1124,6 +1124,20 @@ func (sc *SegmentCache) admitPrefetch(ctx context.Context, segIdx int) (release 
 		return sc.disk.ReserveDisk(sc.segments[segIdx].Bytes, false)
 	default:
 		return func() {}, true
+	}
+}
+
+// roomUnused reports whether a read-ahead that was admitted still has its room. The
+// disk tier keeps what was read, so nothing has to be downloaded again there.
+func (sc *SegmentCache) roomUnused(segIdx int) bool {
+	return sc.memory == nil || sc.memory.hasRoomFor(segIdx)
+}
+
+// discardPartial gives the memory of a failed download back. The caller still owns
+// the slot.
+func (sc *SegmentCache) discardPartial(segIdx int) {
+	if sc.memory != nil && sc.GetState(segIdx) == StateFetching {
+		_ = sc.memory.Discard(sc.segOffsets[segIdx], 1)
 	}
 }
 

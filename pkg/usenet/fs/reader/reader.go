@@ -250,8 +250,9 @@ func (sr *StreamingReader) readFromCache(ctx context.Context, p []byte, off int6
 	filled := off
 
 	for segIdx := startSeg; segIdx <= endSeg; segIdx++ {
-		// Wait for segment to be ready
-		if err := sr.cache.WaitForSegment(ctx, segIdx); err != nil {
+		// It is there, unless another reader found its bytes unreadable and gave it
+		// up. Waiting is not enough then: nobody may be fetching it.
+		if err := sr.fetcher.EnsureSegments(ctx, segIdx, segIdx); err != nil {
 			return totalRead, err
 		}
 

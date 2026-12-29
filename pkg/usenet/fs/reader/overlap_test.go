@@ -29,7 +29,9 @@ func TestReadFromCacheRejectsOverlappingSegments(t *testing.T) {
 		}
 	}
 	cache.states[1].Store(uint32(StateOnDisk))
-	sr := &StreamingReader{cache: cache, stats: stats, logger: zerolog.Nop()}
+	fetcher := newSegmentFetcher(ctx, nil, cache, Config{MaxConnections: 1}, stats, zerolog.Nop())
+	t.Cleanup(fetcher.Close)
+	sr := &StreamingReader{cache: cache, fetcher: fetcher, stats: stats, logger: zerolog.Nop()}
 
 	p := make([]byte, 8)
 	n, err := sr.readFromCache(ctx, p, 0, 0, 2)
