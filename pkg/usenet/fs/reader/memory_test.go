@@ -364,6 +364,24 @@ func TestReaderNeverWaitsForMemory(t *testing.T) {
 	wg.Wait()
 }
 
+// What one stream reads is what a paused one needs next. With the memory used up,
+// keeping all of it would add the window of the paused stream on top of the limit.
+func TestPausedStreamDoesNotLiftTheLimit(t *testing.T) {
+	const budget = 4
+	f := newTestFile(t, 40, testSegment)
+	pool := newMemoryPool(budget * testSegment)
+	reader := f.openInMemory(t, pool)
+	newTestStream(t, reader).start()
+	eventually(t, "a full budget", func() bool { return f.server.CompletedBodies.Load() >= budget })
+
+	var peak int64
+	newTestStream(t, reader).read(0, f.size, func() { peak = max(peak, pool.inUse()) })
+	wantAtMost(t, "memory of two streams", peak, (budget+2*2)*testSegment)
+	if peak <= budget*testSegment {
+		t.Errorf("the memory never exceeded the budget, so this proves nothing")
+	}
+}
+
 func TestIdleFileGivesItsMemoryUp(t *testing.T) {
 	const window = 10
 	idle, busy := newTestFile(t, 40, testSegment), newTestFile(t, 40, testSegment)

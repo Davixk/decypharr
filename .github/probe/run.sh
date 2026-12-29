@@ -18,13 +18,14 @@ if [ "$1" = tests ]; then
 	control nolimit memory.go 's/overWindow = m\.used \+ size - windows/overWindow = min(0, m.used+size-windows)/' '^TestMemoryWindowHolds'
 	control norecheck fetcher.go 's/if admitted != nil && !sf\.cache\.readAheadWanted\(segIdx\)/if false \&\& !sf.cache.readAheadWanted(segIdx)/' '^TestLateReadAhead'
 	control noretry fetcher.go 's/errors\.Is\(err, errReadersMovedOn\) && !readAhead/errors.Is(err, errReadersMovedOn) \&\& false \&\& !readAhead/' '^TestReaderOutlives'
+	control nooverdraft memory.go 's/\|\| nothingLeft \{/|| nothingLeft || true {/' '^TestPausedStream'
 	# The whole package again and again beside other packages, like the release run.
 	go test -c -o "$O/reader.test" ./$P; go test -c -o "$O/parser.test" ./pkg/usenet/parser; go test -c -o "$O/manager.test" ./pkg/manager
 	end=$((SECONDS + 720))
 	(cd pkg/usenet/parser && while ((SECONDS < end)); do timeout 120 "$O/parser.test" > /dev/null 2>&1; done) &
 	(cd pkg/manager && while ((SECONDS < end)); do timeout 120 "$O/manager.test" > /dev/null 2>&1; done) &
 	for i in 1 2 3; do
-		(cd $P && n=0 && while ((SECONDS < end)); do timeout 300 "$O/reader.test" -test.run 'Memory|Reader|ReadAhead|Stream|Idle' 2>&1; echo "ROUND exit $?"; done > "$O/again.$i.log") &
+		(cd $P && n=0 && while ((SECONDS < end)); do timeout 300 "$O/reader.test" -test.run 'Memory|Reader|ReadAhead|Stream|Idle|Paused' 2>&1; echo "ROUND exit $?"; done > "$O/again.$i.log") &
 	done
 	wait
 	cat "$O"/again.?.log > "$O/again.log"
