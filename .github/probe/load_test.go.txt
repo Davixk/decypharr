@@ -1,10 +1,12 @@
 package reader
 
 import (
+	"context"
 	"fmt"
 	"math/rand/v2"
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -42,11 +44,11 @@ func TestLoadOneStream(t *testing.T) {
 	}
 }
 
-var dumped sync.Once
+var dumps atomic.Int32
 
 func dumpStuck(t *testing.T, name string, r *StreamingReader, seg int) {
 	fmt.Printf("STUCK %s: a read of segment %d takes 10 s, state %d, pins %d\n", name, seg, r.cache.GetState(seg), r.cache.pinCounts[seg].Load())
-	dumped.Do(func() {
+	if dumps.Add(1) <= 5 {
 		r.fetcher.inFlightMu.Lock()
 		for idx, p := range r.fetcher.inFlight {
 			fmt.Printf("STUCKINFO in flight: segment %d, users %d, finished %v, state %d\n", idx, p.users, p.finished, r.cache.GetState(idx))
@@ -55,7 +57,7 @@ func dumpStuck(t *testing.T, name string, r *StreamingReader, seg int) {
 		fmt.Printf("STUCKINFO positions: %+v, semaphore %d\n", r.cache.positions.snapshot(), len(r.fetcher.semaphore))
 		buf := make([]byte, 4<<20)
 		fmt.Printf("STUCKSTACKS\n%s\nSTUCKEND\n", buf[:runtime.Stack(buf, true)])
-	})
+	}
 }
 
 // The bar, written down on 2026-12-29 at 17:15, before the first run:
@@ -77,6 +79,10 @@ func testLoadMany(t *testing.T, name string, steps int, near, anywhere float64, 
 		readers = append(readers, reader)
 		for range streams {
 			stream := newTestStream(t, reader)
+			// Time for all reads of a stream together, not part of the bar: a hanging
+			// read is caught by the watchdog below.
+			stream.end()
+			stream.ctx, stream.end = context.WithTimeout(t.Context(), 20*time.Minute)
 			ends = append(ends, stream.end)
 			wg.Go(func() {
 				seg := rand.IntN(80)
@@ -90,9 +96,12 @@ func testLoadMany(t *testing.T, name string, steps int, near, anywhere float64, 
 						seg++
 					}
 					seg = (seg + 80) % 80
+					began := time.Now()
 					watchdog := time.AfterFunc(10*time.Second, func() { dumpStuck(t, name, reader, seg) })
 					n, err := reader.ReadAtContext(stream.ctx, stream.buf, int64(seg)*testSegment+int64(rand.IntN(testSegment/2)))
-					watchdog.Stop()
+					if !watchdog.Stop() {
+						fmt.Printf("STUCKINFO %s: that read of segment %d ended after %s: %d, %v\n", name, seg, time.Since(began).Round(time.Millisecond), n, err)
+					}
 					if err != nil || n == 0 {
 						t.Errorf("read: %d, %v", n, err)
 						return

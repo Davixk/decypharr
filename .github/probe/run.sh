@@ -52,6 +52,22 @@ else
 	go test -c -overlay "$O/load.json" -o "$O/load.test" ./$P && go test -c -race -overlay "$O/load.json" -o "$O/race.test" ./$P || { result "build: FAILED"; exit 1; }
 	cd $P || exit 1
 	go() { local n=$1; shift; timeout 900 "$@" -test.v > "$O/$n.log" 2>&1; echo $? > "$O/$n.exit"; }
+	if [ "$1" = starved ]; then # as on a machine with a load of 13 per core; $2 = nice level of the others
+		go() { local n=$1; shift; timeout 1500 nice -n 19 "$@" -test.v > "$O/$n.log" 2>&1; echo $? > "$O/$n.exit"; }
+		others=(); for ((i = 0; i < 12 * $(nproc); i++)); do nice -n "$2" bash -c 'while :; do :; done' & others+=($!); done
+		go served "$O/load.test" -test.run '^TestServed' -test.count 3 -test.cpu 1,4 & p1=$!
+		go seeks "$O/load.test" -test.run '^TestLoad' -test.count 2 -test.cpu 1,2,4 & p2=$!
+		go race "$O/race.test" -test.run '^TestLoad' -test.count 1 -test.cpu 1,2 & p3=$!
+		wait $p1 $p2 $p3; result "load average: $(cut -d' ' -f1-3 /proc/loadavg)"; kill "${others[@]}"
+		for n in served seeks race; do
+			result "$n: exit $(cat "$O/$n.exit"), $(grep -ac -- '--- PASS' "$O/$n.log") passed, $(grep -ac -- '--- FAIL' "$O/$n.log") failed, over 10 s: $(grep -ac '^STUCK ' "$O/$n.log"), of these ended: $(grep -ac 'ended after' "$O/$n.log")"
+		done
+		grep -ah 'ended after' "$O"/*.log | sed 's/^/RESULT /'
+		grep -ahoE 'PEAK .*' "$O"/*.log | sort | uniq -c | sed 's/^/RESULT /'
+		grep -ahE 'OVER|LEAK|DATA RACE|read: |^panic|wrong bytes' "$O"/*.log | sort | uniq -c | sed 's/^/RESULT MISS /'
+		sed -n '/^STUCKSTACKS/,/^STUCKEND/p' "$O"/*.log
+		exit 0
+	fi
 	go load1 "$O/load.test" -test.run '^TestLoad' -test.count 25 -test.cpu 1,2,4 &
 	go load2 "$O/load.test" -test.run '^TestLoad' -test.count 25 -test.cpu 1,2,4 &
 	go race "$O/race.test" -test.run '^TestLoad' -test.count 6 -test.cpu 1,2,4 &

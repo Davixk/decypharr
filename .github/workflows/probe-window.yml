@@ -16,10 +16,14 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {part: tests, runner: 1}
-          - {part: tests, runner: 2}
-          - {part: all, runner: 1}
-          - {part: all, runner: 2}
+          - {part: load, runner: 1}
+          - {part: load, runner: 2}
+          - {part: load, runner: 3}
+          - {part: load, runner: 4}
+          - {part: starved 19, runner: 1}
+          - {part: starved 19, runner: 2}
+          - {part: starved 10, runner: 1}
+          - {part: starved 10, runner: 2}
     steps:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
