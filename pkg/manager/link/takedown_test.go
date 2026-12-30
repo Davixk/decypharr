@@ -88,6 +88,7 @@ func TestOutageClassNeverCondemnsNoMatterHowManyCyclesFail(t *testing.T) {
 		if entry.Bad {
 			t.Fatalf("round %d: a transient provider failure condemned the entry", round)
 		}
+		svc.Clear() // the failure is remembered for a minute
 	}
 
 	if got := repairs.Load(); got != int32(3*MaxReinsertionAttempt) {
@@ -488,4 +489,40 @@ func TestTakedownIsAPermanentContentVerdict(t *testing.T) {
 	if customerror.IsContentTakedown(customerror.NewContentGoneError(nil)) {
 		t.Fatal("IsContentTakedown answered true for a plain content-gone error")
 	}
+}
+
+// A file that could not be repaired answers its next reads without the provider. They
+// would cost a mint and a refresh each, and the reader comes back within seconds.
+func TestFailedRepairAnswersTheNextReads(t *testing.T) {
+	entry := takedownEntry(strings.Repeat("3", 40), "Movie.mkv", "Extra.mkv")
+	client := &countingClient{err: customerror.HosterUnavailableError}
+	repairs := atomic.Int32{}
+	svc := newLinkService(t, client,
+		func(context.Context, *storage.Entry) error {
+			repairs.Add(1)
+			return customerror.HosterUnavailableError
+		}, nil)
+
+	read := func(filename string, wantAsks int32) {
+		t.Helper()
+		if _, err := svc.GetLink(context.Background(), entry, filename); !customerror.IsRetriableError(err) {
+			t.Fatalf("GetLink(%s) = %v, want a failure that may pass", filename, err)
+		}
+		if mints, tries := client.downloadLinkCalls.Load(), repairs.Load(); mints != wantAsks || tries != wantAsks {
+			t.Fatalf("after reading %s: %d mints and %d repairs, want %d", filename, mints, tries, wantAsks)
+		}
+	}
+	read("Movie.mkv", 1)
+	read("Movie.mkv", 1)
+	read("Extra.mkv", 2) // the other file may be fine
+
+	svc.validated.Range(func(key string, res validationResult) bool {
+		if left := time.Until(res.expires); left <= 0 || left > validationFailureTTL {
+			t.Errorf("the failure is remembered for another %s, want at most %s", left, validationFailureTTL)
+		}
+		res.expires = time.Now() // the minute is over
+		svc.validated.Store(key, res)
+		return true
+	})
+	read("Movie.mkv", 3)
 }

@@ -52,7 +52,8 @@ const (
 )
 
 // validationResult is one memoised HEAD verdict and the moment it stops
-// counting. err == nil means the URL served.
+// counting. err == nil means the URL served. Under the key of a file it is the
+// failure of its last read, see unresolved.
 type validationResult struct {
 	err     error
 	expires time.Time
@@ -258,6 +259,10 @@ func (s *Service) ceiling() time.Duration {
 func (s *Service) GetLink(ctx context.Context, entry *storage.Entry, filename string) (types.DownloadLink, error) {
 	// Use singleflight to deduplicate concurrent requests for the same file
 	key := entrySingleflightKey(entry, filename)
+
+	if err, ok := s.loadValidation(key); ok {
+		return emptyDownloadLink, err
+	}
 
 	ceiling := s.ceiling()
 	if ceiling <= 0 {
@@ -513,11 +518,11 @@ func (s *Service) handleBadLink(ctx context.Context, err error, entry *storage.E
 			Int("attempts", attempt).
 			Str("reason", reason).
 			Msg("Re-insertion exhausted on a transient provider failure; entry left unmarked")
-		return emptyDownloadLink, fmt.Errorf("%w: entry %s file %s still unresolvable (%s) after %d re-insertion attempts",
-			customerror.HosterUnavailableError, entry.GetFolder(), filename, reason, attempt)
+		return emptyDownloadLink, s.unresolved(ctx, entry, filename, fmt.Errorf("%w: entry %s file %s still unresolvable (%s) after %d re-insertion attempts",
+			customerror.HosterUnavailableError, entry.GetFolder(), filename, reason, attempt))
 	}
 	if repairErr := s.repairer.fn(ctx, entry); repairErr != nil {
-		return emptyDownloadLink, repairErr
+		return emptyDownloadLink, s.unresolved(ctx, entry, filename, repairErr)
 	}
 
 	if entry.Bad {
@@ -529,6 +534,19 @@ func (s *Service) handleBadLink(ctx context.Context, err error, entry *storage.E
 	// its error, so dl.Filename is "" and retrying with it resolved to a bogus
 	// "file not found" and logged a blank filename when marking the entry bad.
 	return s.fetchAndValidate(ctx, entry, filename, attempt+1)
+}
+
+// unresolved memoises err as the answer to the next reads of this file, and returns
+// it. The reader retries within seconds, and every read that reaches the provider
+// costs a mint and a refresh of the entry even while the re-insertion rests. Those
+// requests count toward the rate limit that healthy files need as well.
+//
+// failureTTL bounds it, so a file that comes back is served again within a minute.
+func (s *Service) unresolved(ctx context.Context, entry *storage.Entry, filename string, err error) error {
+	if ctx.Err() == nil && s.failureTTL > 0 {
+		s.validated.Store(entrySingleflightKey(entry, filename), validationResult{err: err, expires: time.Now().Add(s.failureTTL)})
+	}
+	return err
 }
 
 // handleTakedown is the confirmed-legal-takedown path: the provider has stated

@@ -360,7 +360,7 @@ func TestRepairWithAnotherScopeIsNotInherited(t *testing.T) {
 				owner := make(chan struct{})
 				go func() {
 					defer close(owner)
-					_, _ = f.m.fixer.FixTorrent(context.Background(), ownerEntry, tc.ownerSkips...)
+					_, _ = f.m.fixer.fixTorrent(context.Background(), ownerEntry, len(tc.ownerSkips) > 0, tc.ownerSkips)
 				}()
 				synctest.Wait()
 				type outcome struct {
@@ -369,7 +369,7 @@ func TestRepairWithAnotherScopeIsNotInherited(t *testing.T) {
 				}
 				waiter := make(chan outcome, 1)
 				go func() {
-					result, err := f.m.fixer.FixTorrent(context.Background(), waiterEntry, tc.waitSkips...)
+					result, err := f.m.fixer.fixTorrent(context.Background(), waiterEntry, len(tc.waitSkips) > 0, tc.waitSkips)
 					waiter <- outcome{result, err}
 				}()
 				synctest.Wait()

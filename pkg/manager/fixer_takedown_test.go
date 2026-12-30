@@ -15,6 +15,7 @@ import (
 	"github.com/rs/zerolog"
 	"github.com/sirrobot01/decypharr/internal/config"
 	"github.com/sirrobot01/decypharr/internal/customerror"
+	"github.com/sirrobot01/decypharr/internal/request"
 	debridTypes "github.com/sirrobot01/decypharr/pkg/debrid/types"
 	"github.com/sirrobot01/decypharr/pkg/manager/link"
 	"github.com/sirrobot01/decypharr/pkg/storage"
@@ -438,6 +439,7 @@ type takedownFixture struct {
 	m       *Manager
 	hash    string
 	submits map[string]int
+	mints   int
 	linkErr map[string]error
 	cdn     string // where a served link points
 	pruned  int
@@ -461,7 +463,7 @@ func newTakedownFixture(t *testing.T, closed []string) *takedownFixture {
 	f.add("a", func() error { return errors.New("already took it down") })
 	persistLifecycleEntry(t, m, lifecycleEntry(f.hash, "a", "a-old"))
 	m.linkService = link.New(m.clients, nil,
-		link.Repairer(m.ReinsertEntry), link.Reacquirer(m.ReacquireEntryElsewhere),
+		link.Repairer(m.ReinsertEntryForRead), link.Reacquirer(m.ReacquireEntryElsewhere),
 		link.BadMarker(m.persistLinkEntryBad), nil,
 		link.Pruner(func(*storage.Entry) error { f.pruned++; return nil }),
 		http.DefaultClient, 0, func() time.Duration { return 30 * time.Second }, zerolog.Nop())
@@ -480,7 +482,10 @@ func (f *takedownFixture) add(name string, submitErr func() error) {
 			return completedRemote(f.hash, name, name+"-new"), nil
 		},
 		getLink: func(string, *debridTypes.File) (debridTypes.DownloadLink, error) {
-			if err, ok := f.linkErr[name]; ok && err == nil {
+			f.mints++
+			if err, ok := f.linkErr[name]; ok && err != nil {
+				return debridTypes.DownloadLink{}, err
+			} else if ok {
 				return debridTypes.DownloadLink{Debrid: name, Token: "token", Filename: "file.mkv", Link: f.cdn, DownloadLink: f.cdn}, nil
 			}
 			return debridTypes.DownloadLink{}, customerror.NewContentTakedownError(nil)
@@ -525,5 +530,77 @@ func (f *takedownFixture) requireCondemned(t *testing.T, want bool) {
 	entry := f.entry(t)
 	if got := f.pruned == 1; entry.Bad != want || got != want || f.pruned > 1 {
 		t.Fatalf("bad = %t, pruned = %d; want condemned = %t", entry.Bad, f.pruned, want)
+	}
+}
+
+// 🔴 A BROKEN ENTRY IS NOT A REQUEST STORM EITHER. The debrid serves no link and fails
+// the re-insertion without a verdict about the content. The reader comes back every few
+// seconds, for hours.
+func TestReadsOfABrokenEntryLetTheDebridRest(t *testing.T) {
+	failed := fmt.Errorf("torrent has error status: error: %w", customerror.TorrentFailedError)
+	for _, tc := range []struct {
+		name   string
+		answer error
+		asks   []time.Duration // when each ask is due, after the first
+	}{
+		{"failed on the provider", failed, []time.Duration{10 * time.Minute, 30 * time.Minute, 70 * time.Minute, 150 * time.Minute}},
+		{"rate limited", customerror.RateLimitedError, []time.Duration{
+			time.Minute, 3 * time.Minute, 7 * time.Minute, 15 * time.Minute, 31 * time.Minute, 61 * time.Minute, 91 * time.Minute, 121 * time.Minute, 151 * time.Minute,
+		}},
+		{"rate limited for longer", &request.ThrottledError{RetryAfter: 50 * time.Minute}, []time.Duration{50 * time.Minute, 100 * time.Minute, 150 * time.Minute}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			inBubble(t, func(t *testing.T) {
+				f := newTakedownFixture(t, nil)
+				answer := tc.answer
+				f.m.fixer.providerOrder = nil
+				f.add("a", func() error { return answer })
+				f.linkErr["a"] = customerror.HosterUnavailableError
+
+				read := func() error {
+					_, err := f.m.linkService.GetLink(context.Background(), f.entry(t), "Movie.mkv")
+					return err
+				}
+				const every, length = 5 * time.Second, 160 * time.Minute
+				start := time.Now()
+				for time.Since(start) < length {
+					if err := read(); err == nil || !customerror.IsRetriableError(err) || customerror.IsContentPermanentlyGone(err) {
+						t.Fatalf("after %s: GetLink = %v, want a failure that may pass", time.Since(start), err)
+					}
+					want := 1
+					for _, due := range tc.asks {
+						// A failed read is remembered for a minute, so an ask may be that late.
+						if time.Since(start) >= due+time.Minute+every {
+							want++
+						}
+					}
+					if got := f.submits["a"]; got < want || got > len(tc.asks)+1 {
+						t.Fatalf("after %s: the magnet was submitted %d times, want %d", time.Since(start), got, want)
+					}
+					time.Sleep(every)
+				}
+				if most := int(length/time.Minute) + 1; f.mints > most {
+					t.Errorf("the debrid was asked for a link %d times in %s, want at most %d", f.mints, length, most)
+				}
+				f.requireCondemned(t, false)
+
+				// The repair run does not wait.
+				before := f.submits["a"]
+				if err := f.m.ReinsertEntry(context.Background(), f.entry(t)); err == nil {
+					t.Fatal("ReinsertEntry succeeded")
+				}
+				if got := f.submits["a"]; got != before+1 {
+					t.Fatalf("the repair run submitted %d times, want 1", got-before)
+				}
+				answer = nil
+				if err := f.m.ReinsertEntry(context.Background(), f.entry(t)); err != nil {
+					t.Fatal(err)
+				}
+				// One that worked ends the rest, so the next break is repaired at once.
+				if rests, _ := f.m.fixer.reasks.resting(f.hash, "a"); rests {
+					t.Error("the debrid still rests after a repair that worked")
+				}
+			})
+		})
 	}
 }

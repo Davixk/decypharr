@@ -12,6 +12,7 @@ import (
 	"github.com/puzpuzpuz/xsync/v4"
 	"github.com/sirrobot01/decypharr/internal/config"
 	"github.com/sirrobot01/decypharr/internal/customerror"
+	"github.com/sirrobot01/decypharr/internal/request"
 	"github.com/sirrobot01/decypharr/internal/utils"
 	debrid "github.com/sirrobot01/decypharr/pkg/debrid/common"
 	"github.com/sirrobot01/decypharr/pkg/debrid/types"
@@ -42,7 +43,7 @@ type Fixer struct {
 	providerOrder      []string                          // Order of providers to try (from config)
 	maxReinsertRetries int
 
-	// reasks spaces out what a held takedown asks each debrid.
+	// reasks spaces out what the reads of a broken entry ask each debrid.
 	reasks reaskBackoff
 }
 
@@ -85,16 +86,21 @@ var errRepairInProgress = errors.New("a repair is still in progress")
 // repairWaitLimit bounds how long a caller waits on someone else's repair.
 const repairWaitLimit = 5 * time.Minute
 
-// How long a debrid rests between two asks about the same taken-down entry: the
-// first wait, doubled by every further ask, up to the last.
+// How long a debrid rests between two asks about the same broken entry: the first
+// wait, doubled by every further ask, up to the last. The short waits are for an ask
+// that failed without an answer, such as a rate limit, which may soon be over.
 const (
 	reaskBackoffMin = 10 * time.Minute
 	reaskBackoffMax = 6 * time.Hour
+
+	reaskUnansweredMin = time.Minute
+	reaskUnansweredMax = 30 * time.Minute
 )
 
-// reaskBackoff keeps a held takedown from turning into a request storm. The entry
+// reaskBackoff keeps a broken entry from turning into a request storm. The entry
 // stays in the library while a debrid owes an answer, so every read of it wants to
-// ask again, and an ask is a magnet submission.
+// ask again, and an ask is a magnet submission. Without a rest, an entry that
+// RealDebrid had failed was submitted almost 400 times in two and a half hours.
 //
 // It is in memory only: a restart costs one extra ask. The zero value is ready.
 type reaskBackoff struct {
@@ -117,8 +123,10 @@ func (b *reaskBackoff) resting(infohash, provider string) (resting, refused bool
 	return ok && time.Now().Before(last.until), last.refused
 }
 
-// asked records an ask that did not re-acquire the entry.
-func (b *reaskBackoff) asked(infohash, provider string, refused bool) {
+// asked records an ask that did not re-acquire the entry. answered says that the
+// provider judged the torrent, so that asking again soon is pointless. retryAfter is
+// how long the provider itself wants to be left alone, or 0.
+func (b *reaskBackoff) asked(infohash, provider string, refused, answered bool, retryAfter time.Duration) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	now := time.Now()
@@ -131,8 +139,24 @@ func (b *reaskBackoff) asked(infohash, provider string, refused bool) {
 		b.asks = make(map[string]reask)
 	}
 	key := failureMarkerKey(infohash, provider)
-	wait := min(max(2*b.asks[key].wait, reaskBackoffMin), reaskBackoffMax)
-	b.asks[key] = reask{until: now.Add(wait), wait: wait, refused: refused}
+	first, last := reaskUnansweredMin, reaskUnansweredMax
+	if answered {
+		first, last = reaskBackoffMin, reaskBackoffMax
+	}
+	wait := min(max(2*b.asks[key].wait, first), last)
+	rest := max(wait, min(retryAfter, reaskBackoffMax))
+	b.asks[key] = reask{until: now.Add(rest), wait: wait, refused: refused}
+}
+
+// forget ends every rest of infohash.
+func (b *reaskBackoff) forget(infohash string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for key := range b.asks {
+		if strings.HasPrefix(key, infohash+":") {
+			delete(b.asks, key)
+		}
+	}
 }
 
 // NewFixer creates a new Fixer instance
@@ -160,10 +184,22 @@ func NewFixer(manager *Manager) *Fixer {
 // 3. Skip debrids where torrent already exists (unless they're also broken)
 // 4. Mark as completely failed if all debrids fail
 //
-// skip names the debrids that took the content down. Reads repeat such a repair,
-// so it leaves out a debrid that is still resting from the last ask and lets its
-// last answer stand. A completed copy there costs no request and is always tried.
-func (f *Fixer) FixTorrent(ctx context.Context, entry *storage.Entry, skip ...string) (*FixResult, error) {
+// It always asks. Reads must use FixTorrentForRead.
+func (f *Fixer) FixTorrent(ctx context.Context, entry *storage.Entry) (*FixResult, error) {
+	return f.fixTorrent(ctx, entry, false, nil)
+}
+
+// FixTorrentForRead is FixTorrent for a read that found the entry broken. Reads
+// repeat such a repair, so it leaves out a debrid that is still resting from the
+// last ask and lets its last answer stand. A completed copy on another debrid costs
+// no request and is always tried.
+//
+// skip names the debrids that took the content down.
+func (f *Fixer) FixTorrentForRead(ctx context.Context, entry *storage.Entry, skip ...string) (*FixResult, error) {
+	return f.fixTorrent(ctx, entry, true, skip)
+}
+
+func (f *Fixer) fixTorrent(ctx context.Context, entry *storage.Entry, forRead bool, skip []string) (*FixResult, error) {
 	if entry == nil {
 		return nil, fmt.Errorf("entry is nil")
 	}
@@ -179,7 +215,7 @@ func (f *Fixer) FixTorrent(ctx context.Context, entry *storage.Entry, skip ...st
 		AttemptedDebrids: make([]string, 0),
 		StartedAt:        time.Now(),
 		LastAttempt:      time.Now(),
-		scope:            strings.Join(slices.Compact(slices.Sorted(slices.Values(skip))), "\x00"),
+		scope:            fmt.Sprint(forRead, "\x00", strings.Join(slices.Compact(slices.Sorted(slices.Values(skip))), "\x00")),
 		done:             make(chan struct{}),
 	}
 	// Join a repair that is already in flight. One its owner cancelled was never
@@ -229,13 +265,13 @@ func (f *Fixer) FixTorrent(ctx context.Context, entry *storage.Entry, skip ...st
 	attemptOrder := f.buildAttemptOrder(entry, skip)
 
 	refused := make(map[string]bool)
+	answered := make(map[string]bool)
+	retryAfter := make(map[string]time.Duration)
 	var resting []string
 	defer func() {
 		if req.result != nil && !req.result.Success {
-			if len(skip) > 0 {
-				for _, name := range req.AttemptedDebrids {
-					f.reasks.asked(entry.InfoHash, name, refused[name])
-				}
+			for _, name := range req.AttemptedDebrids {
+				f.reasks.asked(entry.InfoHash, name, refused[name], refused[name] || answered[name] || len(skip) > 0, retryAfter[name])
 			}
 			for _, name := range attemptOrder {
 				if !refused[name] && !f.IsFailedToReinsert(entry.InfoHash, name) {
@@ -266,7 +302,7 @@ func (f *Fixer) FixTorrent(ctx context.Context, entry *storage.Entry, skip ...st
 		if f.IsFailedToReinsert(entry.InfoHash, debridName) {
 			continue
 		}
-		if len(skip) > 0 && !activatableCopy(entry, debridName) {
+		if forRead && (debridName == entry.ActiveProvider || !activatableCopy(entry, debridName)) {
 			if rests, saidNo := f.reasks.resting(entry.InfoHash, debridName); rests {
 				refused[debridName] = saidNo
 				resting = append(resting, debridName)
@@ -314,6 +350,7 @@ func (f *Fixer) FixTorrent(ctx context.Context, entry *storage.Entry, skip ...st
 
 			// Mark as successful
 			f.ResetFailureState(entry.InfoHash)
+			f.reasks.forget(entry.InfoHash)
 
 			result := &FixResult{
 				Success:       true,
@@ -326,6 +363,9 @@ func (f *Fixer) FixTorrent(ctx context.Context, entry *storage.Entry, skip ...st
 		}
 
 		lastErr = err
+		if throttled := (*request.ThrottledError)(nil); errors.As(err, &throttled) {
+			retryAfter[debridName] = throttled.RetryAfter
+		}
 		if customerror.IsBackendTimeout(err) {
 			// OUR ceiling fired; this provider never reached a verdict. Storing
 			// the marker below would exclude a perfectly healthy debrid from
@@ -365,6 +405,7 @@ func (f *Fixer) FixTorrent(ctx context.Context, entry *storage.Entry, skip ...st
 			// A definitive refusal ("not cached") is still no verdict about the
 			// content, but it is an answer, and AllRefused counts it.
 			refused[debridName] = customerror.IsProviderRefusal(err)
+			answered[debridName] = customerror.IsTerminalTorrentError(err)
 			inconclusive = true
 			f.manager.logger.Warn().Err(err).
 				Str("debrid", debridName).
@@ -389,7 +430,10 @@ func (f *Fixer) FixTorrent(ctx context.Context, entry *storage.Entry, skip ...st
 			AttemptsCount: 0,
 		}
 		if len(resting) > 0 {
-			result.Error = fmt.Errorf("%w (asked recently, resting: %s)", result.Error, strings.Join(resting, ", "))
+			// A 503 like that of the last ask, so that the reader does not take a
+			// rest for a different failure.
+			result.Error = fmt.Errorf("%w: %w (asked recently, resting: %s)",
+				customerror.HosterUnavailableError, result.Error, strings.Join(resting, ", "))
 		}
 		req.result = result
 		return result, result.Error

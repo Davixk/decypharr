@@ -397,7 +397,7 @@ func (m *Manager) initLinkService() {
 	m.linkService = link.New(
 		m.clients,
 		m.refreshTorrent,
-		link.Repairer(m.ReinsertEntry),
+		link.Repairer(m.ReinsertEntryForRead),
 		link.Reacquirer(m.ReacquireEntryElsewhere),
 		// Bad-marker: only ever reached from a confirmed content verdict.
 		link.BadMarker(m.persistLinkEntryBad),

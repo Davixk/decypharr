@@ -988,13 +988,23 @@ func repairUnanswered(err error, takenDownBy string) bool {
 }
 
 // ReinsertEntry attempts to fix a torrent by re-inserting it across debrids.
-// Used by the link service and by the repair auto-heal pass. See repairOutcome
-// for what its error says.
+// Used by the repair auto-heal pass, which tries an entry once per run. See
+// repairOutcome for what its error says.
 func (m *Manager) ReinsertEntry(ctx context.Context, entry *storage.Entry) error {
 	if m.fixer == nil {
 		return fmt.Errorf("fixer not initialized")
 	}
 	return repairOutcome(m.fixer.FixTorrent(ctx, entry))
+}
+
+// ReinsertEntryForRead is ReinsertEntry for the link service. Every read of a broken
+// entry calls it, so a debrid that was just asked is not asked again yet, see
+// reaskBackoff.
+func (m *Manager) ReinsertEntryForRead(ctx context.Context, entry *storage.Entry) error {
+	if m.fixer == nil {
+		return fmt.Errorf("fixer not initialized")
+	}
+	return repairOutcome(m.fixer.FixTorrentForRead(ctx, entry))
 }
 
 // ReacquireEntryElsewhere re-inserts an entry on every configured debrid EXCEPT
@@ -1017,7 +1027,7 @@ func (m *Manager) ReacquireEntryElsewhere(ctx context.Context, entry *storage.En
 	if m.fixer == nil {
 		return fmt.Errorf("fixer not initialized")
 	}
-	return repairOutcome(m.fixer.FixTorrent(ctx, entry, refusedBy...))
+	return repairOutcome(m.fixer.FixTorrentForRead(ctx, entry, refusedBy...))
 }
 
 // pruneTakenDownEntry deletes a confirmed-dead entry decypharr-side.
